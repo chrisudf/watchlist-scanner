@@ -8594,6 +8594,8 @@ class TestOfferingsClassify(unittest.TestCase):
         self.assertIn("5,092 万股", detail)
 
     def test_shelf_and_missing_cover(self):
+        self.assertIn("424B8", of.FORMS)        # 补交的招股书也要看 (PR #37 评审)
+        self.assertEqual(_offer(COVER_ATM, "424B8")[0], "important")
         self.assertEqual(of.classify("S-3ASR", None, "2026-06-01")[:2], ("headline", "储架注册"))
         tier, _l, detail = of.classify("424B5", None, "2026-06-01")
         self.assertEqual(tier, "headline")

@@ -33,7 +33,9 @@ from datetime import date, timedelta
 
 import offering_cover as oc
 
-PROSPECTUS_FORMS = ("424B1", "424B2", "424B3", "424B4", "424B5", "424B7")
+# 424B8 = 按 (b)(1)-(7) 本该交、补交晚了的招股书 —— 内容一样, 照样分级
+# (sec downloader 找"最近一次定价"时不看它; 这里是提醒, 不能漏)
+PROSPECTUS_FORMS = ("424B1", "424B2", "424B3", "424B4", "424B5", "424B7", "424B8")
 SHELF_FORMS = ("S-3", "S-3ASR", "F-3", "F-3ASR", "S-1", "F-1")
 FORMS = PROSPECTUS_FORMS + SHELF_FORMS
 
