@@ -8398,6 +8398,13 @@ class TestScanner8k(unittest.TestCase):
     def test_email_card_colors(self):
         self.assertEqual(sc._mark_style("🟠 🆕 **AAA** 8-K"), sc._MARK_COLORS["🟠"])
 
+    def test_email_links_clickable_http_only(self):
+        out = sc._md_inline("**AAA** 8-K — x [原文](https://www.sec.gov/a/b.htm)")
+        self.assertIn('<a href="https://www.sec.gov/a/b.htm"', out)
+        self.assertIn(">原文</a>", out)
+        self.assertNotIn("](", out)
+        self.assertNotIn("<a ", sc._md_inline("[x](javascript:alert(1))"))
+
 
 class TestFilings8kMain(unittest.TestCase):
     """main(): 两个模式都出 8-K 段; "已报过"只在定时扫描写报告后记; --no-8k 不拉。"""

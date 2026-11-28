@@ -4378,10 +4378,15 @@ _MARK_COLORS = {
 
 
 def _md_inline(text: str) -> str:
-    """**粗体** / `代码` -> HTML, 其余转义。"""
+    """**粗体** / `代码` / [文字](https://…) -> HTML, 其余转义。
+
+    链接只认 http(s): 8-K / 增发每行末尾的 [原文](SEC 链接), 不转的话邮件里
+    显示成一长串网址、点不了。"""
     import html as _html
     import re
     out = _html.escape(text)
+    out = re.sub(r"\[([^\]]+)\]\((https?://[^)\s\"<>]+)\)",
+                 r'<a href="\2" style="color:#2563eb">\1</a>', out)
     out = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", out)
     out = re.sub(
         r"`(.+?)`",
