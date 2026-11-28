@@ -40,7 +40,8 @@ PR #23 评审补的两个 (2026-10-05, 用 EDGAR 全文检索拉真实申报核�
      Table II 里证券名是普通股、没有行权价的代码 P 也收; 期权/认股权证/可转债
      这些有行权价或名字对不上的照旧不收。脚注写了 "convertible ... into N
      shares" 的按 N 折成标的股 (股数 ×N, 价格 ÷N), 这样能和 B 股日线比单位、
-     进均价; 折不出来的仍按坑 4 归到"单位不同"。
+     进均价; 折不出来的仍按坑 4 归到"单位不同"。4/A 覆盖 (坑 6) 按表分开算:
+     只更正衍生品表的 4/A 不作废原申报同一天的普通股买入 (PR #36 评审)。
 
 命令行 (部署时预热缓存 / 手工看一眼):
     SEC_EMAIL=you@example.com .venv/bin/python insider.py [SOFI HOOD ...]
@@ -72,7 +73,9 @@ TIMEOUT = 20
 #   1  2026-10-05 首版
 #   2  2026-10-05 加 txn_dates / orig_date (4/A 按交易日覆盖原申报)
 #   3  2026-11-27 收衍生品表里的可转换普通股买入 (坑 7)
-PARSE_VERSION = 3
+#   4  2026-11-29 两张表的交易日分开记 (deriv_txn_dates), 行带 table —— 3 只在开发机上
+#      缓存过、交易日是两表合并的口径, 跳一号免得混用
+PARSE_VERSION = 4
 
 FLOOR_USD = 25_000          # 单笔或同一人同一 ISO 周合计 (用户 2026-10-05 拍板)
 WINDOW_DAYS = 180           # 报告里的汇总窗口 (按交易日)
@@ -248,11 +251,12 @@ def parse_form4(xml: bytes) -> dict:
     root = ET.fromstring(xml)
     foot = {f.get("id"): " ".join((f.text or "").split())
             for f in root.findall("footnotes/footnote")}
-    rows, txn_dates = [], set()
+    rows, txn_dates, deriv_dates = [], set(), set()
     for t in root.findall("derivativeTable/derivativeTransaction"):
-        txn_dates.add(_text(t, "transactionDate/value")[:10])
+        deriv_dates.add(_text(t, "transactionDate/value")[:10])
         row = _deriv_equity_row(t, foot)
         if row:
+            row["table"] = "II"
             rows.append(row)
     owners = []
     remarks = " ".join(_text(root, "remarks").split())
@@ -274,7 +278,7 @@ def parse_form4(xml: bytes) -> dict:
         txn_dates.add(_text(t, "transactionDate/value")[:10])
         if _text(t, "transactionCoding/transactionCode") != "P":
             continue
-        rows.append(_txn_row(t, foot))
+        rows.append(dict(_txn_row(t, foot), table="I"))
     rows.sort(key=lambda r: r["date"])   # 两张表合起来按交易日排
     issuer = _text(root, "issuer/issuerCik").lstrip("0")
     return {
@@ -284,8 +288,11 @@ def parse_form4(xml: bytes) -> dict:
         "plan": _bool(_text(root, "aff10b5One")),
         "rows": rows,
         # 4/A 覆盖原申报用 (坑 6): 本份申报涉及的全部交易日 (任何代码 —— 4/A
-        # 可能把 A 改成 P, 也可能反过来), 以及它修正的是哪天提交的原申报
+        # 可能把 A 改成 P, 也可能反过来), 以及它修正的是哪天提交的原申报。
+        # 两张表分开记 (坑 7): 4/A 只更正衍生品表那一行 (比如期权授予) 时,
+        # 原申报同一天 Table I 的公开市场买入不能跟着作废, 反过来也一样
         "txn_dates": sorted(d for d in txn_dates if d),
+        "deriv_txn_dates": sorted(d for d in deriv_dates if d),
         "orig_date": _text(root, "dateOfOriginalSubmission")[:10],
     }
 
@@ -358,7 +365,7 @@ def open_market_buys(filings: list[dict], issuer_cik: int,
         for r in doc.get("rows", []):
             if r["ad"] != "A" or not r["shares"] or not r["date"]:
                 continue
-            if _superseded(f, key, r["date"], mine):
+            if _superseded(f, key, r["date"], mine, r.get("table", "I")):
                 continue
             text = " ".join(r["notes"]) + " " + r["nature"]
             if PLAN_RE.search(text):
@@ -395,8 +402,13 @@ def _owner_key(owners: list[dict]) -> str:
     return owners[0]["cik"] or owners[0]["name"]
 
 
-def _superseded(f: dict, owner_key: str, txn_date: str, filings: list[dict]) -> bool:
-    """f 里这一天的交易是否已被同一申报人更新的 4/A 覆盖 (坑 6).
+def _superseded(f: dict, owner_key: str, txn_date: str, filings: list[dict],
+                table: str = "I") -> bool:
+    """f 里这一天、这张表 (Table I / II) 的交易是否已被同一申报人更新的 4/A 覆盖 (坑 6).
+
+    只看 4/A 在**同一张表**里出现的日期 (坑 7): 只改衍生品表的 4/A 不作废原申报
+    同一天的普通股买入。代价: 4/A 把同一笔交易从一张表挪到另一张表时会重复计一次
+    —— 罕见, 且 A 股原样留在 Table I 的那行会被 units_ok 归到"单位不同", 看得出来。
 
     4/A 通常整份重报原申报再补漏/改错 (实测 6 份全是), 也有只重报改动那一行
     的, 所以按交易日覆盖而不是整份: 4/A 里出现的日期, 被它修正的申报里同一天
@@ -412,7 +424,8 @@ def _superseded(f: dict, owner_key: str, txn_date: str, filings: list[dict]) -> 
             continue                    # 只有更新的申报才能覆盖
         if _owner_key(a["doc"]["owners"]) != owner_key:
             continue
-        if txn_date not in a["doc"].get("txn_dates", ()):
+        dates_key = "deriv_txn_dates" if table == "II" else "txn_dates"
+        if txn_date not in a["doc"].get(dates_key, ()):
             continue
         orig = a["doc"].get("orig_date")
         if not orig:

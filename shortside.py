@@ -41,7 +41,8 @@ ETF/指数的空头含 AP 申赎和对冲盘, 只列数、不分档、不出旗�
 就能按背离方向和期限核对借券能解释多少 (carry_line) —— 费率高不等于背离就是借券
 造成的: 借券只会压低 forward, 5% 年化在 35 天也只有约 0.48%。
 
-代码按原样匹配两边 (BRK.B 这类带点的代码 IBKR 写成 "BRK B", watchlist 现在没有)。
+watchlist 用 Yahoo 写法 (BRK-B); 带单字母股份类别后缀的代码查 IBKR 借券文件时换成
+"BRK B"、查 FINRA 时换成 "BRKB" (source_code, 2026-11-29 两边实查), 其余代码原样匹配。
 
 命令行 (手工看一眼; 不写快照):
     .venv/bin/python shortside.py [SOFI QQQ ...]
@@ -68,6 +69,10 @@ FINRA_LOOKBACK_DAYS = 400
 BASE_DAYS = 365              # 自身基准的窗口: 最新结算日往前一年 (24 期)
 BASE_MIN_N = 12              # 不满半年 (12 期) 的不算基准, 显示 —
 SI_STALE_DAYS = 35           # 最新结算日老于此 = FINRA 可能断更
+# 流通股不到总股本这个比例 = 是别的股份类别的单位, 不当分母: Yahoo 给 BRK-B 的
+# floatShares 123 万是 A 股的数 (BRK-A 同值), B 股股本 14 亿 —— 拿它除空头股数
+# 得 1348%、进"拥挤"档。watchlist 其余个股 11-29 实测最低 0.53 (SPCX 新股锁定期)
+FLOAT_MIN_FRAC = 0.01
 BORROW_STALE_DAYS = 4        # IBKR 文件日期老于此 (周五晚 → 周一 + 一个假日) = 断更
 SNAPSHOT_NAME = "borrow_history.csv"
 SNAPSHOT_FIELDS = ["date", "symbol", "fee", "rebate", "avail", "avail_plus", "asof"]
@@ -229,12 +234,15 @@ def parse_finra(records: list[dict]) -> dict[str, dict]:
 
 def shares_basis(info: dict) -> tuple[float | None, str | None]:
     """yfinance info -> (分母股数, 口径 "float" / "out" / "aum") 或 (None, None)。
-    个股: 流通股; 流通股缺失或比总股本还大 (多股份类 / ADR 口径对不上) 时用总股本。
+    个股: 流通股; 流通股缺失、比总股本还大 (多股份类 / ADR 口径对不上), 或不到总股本
+    的 FLOAT_MIN_FRAC (另一个股份类别的单位) 时用总股本。
     ETF: 资产 ÷ 净值 (yfinance 给 ETF 的 sharesOutstanding 是旧数)。"""
     if (info.get("quoteType") or "").upper() == "ETF":
         ta, nav = info.get("totalAssets"), info.get("navPrice")
         return (ta / nav, "aum") if ta and nav else (None, None)
     out, flt = info.get("sharesOutstanding"), info.get("floatShares")
+    if flt and out and flt < out * FLOAT_MIN_FRAC:
+        flt = None
     if flt and (not out or flt <= out):
         return flt, "float"
     return (out, "out") if out else (None, None)
@@ -412,6 +420,18 @@ def squeeze_ready(info: dict | None, s: dict) -> bool:
 # run
 # --------------------------------------------------------------------------
 
+def source_code(sym: str, source: str) -> str:
+    """watchlist 代码 (Yahoo 写法) -> IBKR 借券文件 ("ibkr") / FINRA ("finra") 的写法。
+
+    只换单字母股份类别后缀 (2026-11-29 两边实查): Yahoo "BRK-B" = IBKR "BRK B" =
+    FINRA "BRKB", BF-B 同理。不换的话 BRK-B 两边都查不到, 报告天天说它"多半借不到"。
+    优先股/权证这类多字母后缀 (BAC-PL) 各源写法没核过, 照原样。"""
+    base, sep, cls = sym.partition("-")
+    if not (sep and base and len(cls) == 1 and cls.isalpha()):
+        return sym
+    return f"{base} {cls}" if source == "ibkr" else f"{base}{cls}"
+
+
 def run(symbols: list[str], today: date, timeout: float = 30.0,
         ibkr=fetch_ibkr, finra=fetch_finra, shares=fetch_shares) -> dict:
     """三个源各取一次 -> {
@@ -420,20 +440,24 @@ def run(symbols: list[str], today: date, timeout: float = 30.0,
         "borrow_asof": IBKR 文件时间 | None,
         "si_date": 所有标的里最新的结算日 | None (单只的在 si["date"]),
         "errors": {"borrow" / "si" / "shares": 原因}}  (只有失败的源才有键)。
-    代码不在文件/记录里 = 对应字段 None; 一个源失败不影响另外两个。"""
+    代码不在文件/记录里 = 对应字段 None; 一个源失败不影响另外两个。
+    查两个源时换成各自的写法 (source_code), 结果仍挂在 watchlist 代码下。"""
     meta = {"by_symbol": {s_: {"borrow": None, "si": None, "shares": None} for s_ in symbols},
             "borrow_asof": None, "si_date": None, "errors": {}}
+    ib = {s_: source_code(s_, "ibkr") for s_ in symbols}
+    fi = {s_: source_code(s_, "finra") for s_ in symbols}
     try:
         rows, meta["borrow_asof"] = ibkr(timeout)
         for s_ in symbols:
-            meta["by_symbol"][s_]["borrow"] = rows.get(s_)
+            meta["by_symbol"][s_]["borrow"] = rows.get(ib[s_])
     except Exception as e:      # noqa: BLE001
         meta["errors"]["borrow"] = _why(e)
     try:
-        si = parse_finra(finra(symbols, today, timeout))
+        asked = sorted(set(fi.values()))
+        si = parse_finra(finra(asked, today, timeout))
         for s_ in symbols:
-            meta["by_symbol"][s_]["si"] = si.get(s_)
-        dates = [v["date"] for s_, v in si.items() if s_ in meta["by_symbol"]]
+            meta["by_symbol"][s_]["si"] = si.get(fi[s_])
+        dates = [si[c]["date"] for c in asked if c in si]
         meta["si_date"] = max(dates) if dates else None
     except Exception as e:      # noqa: BLE001
         meta["errors"]["si"] = _why(e)

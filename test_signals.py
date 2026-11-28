@@ -4380,7 +4380,8 @@ class TestForm4DerivativeEquity(unittest.TestCase):
         self.assertIn("1,500", r["security"])
         self.assertIn("Class B Common Stock", r["security"])        # 从转换脚注里取
         self.assertEqual(r["notes"], [])          # 转换脚注不进交易脚注 (不碰计划/私募判定)
-        self.assertEqual(d["txn_dates"], ["2026-11-12"])
+        self.assertEqual(r["table"], "II")
+        self.assertEqual((d["txn_dates"], d["deriv_txn_dates"]), ([], ["2026-11-12"]))
 
     def test_ratio_from_underlying_shares_when_no_footnote(self):
         # Abel 2023-03-17: 55 股 A, 标的 82,500 股 B, 转换脚注只挂在 holding 行上
@@ -4443,7 +4444,9 @@ class TestForm4DerivativeEquity(unittest.TestCase):
                      rows=[buy(100, 594.0, date="2026-11-12",
                                security="Class B Common Stock")])
         self.assertEqual([r["date"] for r in d["rows"]], ["2026-11-12", "2026-11-13"])
-        self.assertEqual(d["txn_dates"], ["2026-11-12", "2026-11-13"])
+        self.assertEqual([r["table"] for r in d["rows"]], ["I", "II"])
+        # 两张表的交易日分开记, 4/A 只按同一张表覆盖
+        self.assertEqual((d["txn_dates"], d["deriv_txn_dates"]), (["2026-11-12"], ["2026-11-13"]))
 
 
 class TestOpenMarketBuys(unittest.TestCase):
@@ -4614,6 +4617,42 @@ class TestOpenMarketBuys(unittest.TestCase):
         fix = filing("f", "2026-08-07", form4_xml(
             orig="2026-07-29", rows=[dict(buy(30_000, 1.49, date="2026-07-27"), code="A")]), "4/A")
         self.assertEqual(ins.open_market_buys([orig, fix], SOFI), [])
+
+    def test_derivative_only_amendment_keeps_same_day_common_buy(self):
+        # PR #36 评审: 4/A 只更正衍生品表那一行 (期权授予), 原申报同一天 Table I 的
+        # 公开市场买入不能跟着作废 (两表交易日合在一起记时这笔买入会消失)
+        grant = dict(date="2026-04-29", shares=1_000, security="Stock Option (Right to Buy)",
+                     strike="50", code="A")
+        orig = filing("o", "2026-05-01", form4_xml(rows=[buy(5_000, 20.0, date="2026-04-29")],
+                                                   deriv=[grant]))
+        fix = filing("f", "2026-05-10", form4_xml(orig="2026-05-01",
+                                                  deriv=[dict(grant, shares=1_200)]), "4/A")
+        got = ins.open_market_buys([orig, fix], SOFI)
+        self.assertEqual([(b["acc"], b["shares"]) for b in got], [("o", 5_000)])
+
+    def test_common_only_amendment_keeps_same_day_class_a_buy(self):
+        # 反方向: 同一人同一天买了 B 股 (Table I) 和 A 股 (Table II), 4/A 只改 B 股那行
+        brk = dict(issuer="0001067983", footnotes=BRK_CONV)
+        a_buy = buy(2, 888869.52, date="2026-11-12", conv_fn=["F2"])
+        orig = filing("o", "2026-11-14", form4_xml(
+            **brk, rows=[buy(421, 594.32, date="2026-11-12", security="Class B Common Stock")],
+            deriv=[a_buy]))
+        fix = filing("f", "2026-11-20", form4_xml(
+            **brk, orig="2026-11-14",
+            rows=[buy(420, 594.32, date="2026-11-12", security="Class B Common Stock")]), "4/A")
+        got = sorted((b["acc"], b["shares"]) for b in ins.open_market_buys([orig, fix], BRK))
+        self.assertEqual(got, [("f", 420), ("o", 3_000)])
+
+    def test_amendment_of_class_a_buy_replaces_original_row(self):
+        # 坑 6 对衍生品表照样成立: 4/A 改了 A 股股数, 只算 4/A 那一行, 不重复计
+        brk = dict(issuer="0001067983", footnotes=BRK_CONV)
+        orig = filing("o", "2026-11-14", form4_xml(
+            **brk, deriv=[buy(2, 888869.52, date="2026-11-12", conv_fn=["F2"])]))
+        fix = filing("f", "2026-11-20", form4_xml(
+            **brk, orig="2026-11-14", deriv=[buy(3, 888869.52, date="2026-11-12", conv_fn=["F2"])]),
+            "4/A")
+        got = ins.open_market_buys([orig, fix], BRK)
+        self.assertEqual([(b["acc"], b["shares"]) for b in got], [("f", 4_500)])
 
     def test_amendment_repeat_is_deduped_but_two_originals_are_not(self):
         x = form4_xml(rows=[buy(30_000, 1.0)])
@@ -6700,6 +6739,34 @@ class TestShortsideFetch(unittest.TestCase):
         self.assertEqual(meta["by_symbol"]["COHR"]["borrow"]["avail"], 3_300_000)
         self.assertIsNone(meta["si_date"])
 
+    def test_class_share_codes_per_source(self):
+        # 2026-11-29 两边实查: Yahoo BRK-B = IBKR "BRK B" = FINRA "BRKB" (BF-B 同理)
+        self.assertEqual(ss.source_code("BRK-B", "ibkr"), "BRK B")
+        self.assertEqual(ss.source_code("BRK-B", "finra"), "BRKB")
+        self.assertEqual(ss.source_code("BF-B", "finra"), "BFB")
+        for sym in ("SOFI", "QQQ", "BAC-PL", "-B"):     # 不是单字母类别后缀的照原样
+            self.assertEqual((ss.source_code(sym, "ibkr"), ss.source_code(sym, "finra")),
+                             (sym, sym))
+
+    def test_class_share_found_under_watchlist_symbol(self):
+        # 修前 BRK-B 两边都查不到, 报告天天写 "IBKR 借券文件里没有: BRK-B (多半借不到)"
+        text = _IBKR_TXT.replace(
+            "#EOF|4", "BRK B|USD|BERKSHIRE HATHAWAY INC-CL B|72063|XXXXXXX|3.6|0.25|>10000000|BBG|"
+                      "\n#EOF|5")
+        asked = []
+
+        def finra(symbols, today, timeout):
+            asked.extend(symbols)
+            return [_finra_rec("BRKB", "2026-10-15", 25_000_000, 24_000_000, 5.0)]
+        meta = _SS_RUN(["BRK-B", "SOFI"], _SS_TODAY, ibkr=lambda t: ss.parse_ibkr(text),
+                       finra=finra, shares=lambda s: {})
+        self.assertEqual(asked, ["BRKB", "SOFI"])
+        b = meta["by_symbol"]["BRK-B"]
+        self.assertEqual((b["borrow"]["avail"], b["borrow"]["avail_plus"]), (10_000_000, True))
+        self.assertEqual(b["si"]["si"], 25_000_000)
+        self.assertEqual(meta["by_symbol"]["SOFI"]["borrow"]["fee"], 0.3325)
+        self.assertEqual(meta["si_date"], "2026-10-15")
+
     def test_missing_symbols_are_none(self):
         meta = _ss_meta(symbols=("SOFI", "ZZZZ"))
         self.assertIsNone(meta["by_symbol"]["ZZZZ"]["borrow"])
@@ -6758,6 +6825,12 @@ class TestShortsideShares(unittest.TestCase):
                                           "floatShares": 10_880e6}), (5_527e6, "out"))
         self.assertEqual(ss.shares_basis({"quoteType": "EQUITY", "sharesOutstanding": 404e6}),
                          (404e6, "out"))
+        # BRK-B (11-29 Yahoo 实数): floatShares 是 A 股的 123 万, B 股股本 14 亿 -> 用总股本
+        self.assertEqual(ss.shares_basis({"quoteType": "EQUITY", "sharesOutstanding": 1_403_805_594,
+                                          "floatShares": 1_230_285}), (1_403_805_594, "out"))
+        # SPCX: 新股锁定期流通股只有一半, 是真的流通股, 照用
+        self.assertEqual(ss.shares_basis({"quoteType": "EQUITY", "sharesOutstanding": 8_247e6,
+                                          "floatShares": 4_345e6}), (4_345e6, "float"))
         # ETF: sharesOutstanding 是旧数, 用资产 ÷ 净值
         n, basis = ss.shares_basis({"quoteType": "ETF", "sharesOutstanding": 393e6,
                                     "totalAssets": 498_946e6, "navPrice": 712.04})
