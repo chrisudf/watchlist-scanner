@@ -56,6 +56,7 @@ import pandas as pd
 import yfinance as yf
 
 import btcratio
+import calendar_events
 import filings8k
 import insider
 import mnav
@@ -2870,6 +2871,8 @@ def analyze_ticker(sym: str, cfg: dict, hist: pd.DataFrame | None,
         r["earnings"] = next_earnings(cc.tk)
         if r["earnings"] is None and cfg["kind"] in ("etf", "index"):
             r["earnings"] = ""  # ETF/指数无财报 — 404 是常态不是失败
+        # 事件表用 (calendar_events): 同一份 calendar 已缓存, 不多发请求
+        r["exdiv"] = calendar_events.next_exdiv(cc.tk, datetime.now(ET).date())
         id_note = identity_mismatch_note(cfg["kind"], r["earnings"])
         if id_note:
             r["notes"].append(id_note)
@@ -4083,9 +4086,46 @@ def zone_position(close: float, zone) -> str:
     return "区内"
 
 
+def _calendar_info(tk) -> dict | None:
+    """持仓里不在 watchlist 的票: 财报 + 除息。ETF 没有 calendar (404) = 没有, 不算失败。"""
+    e = next_earnings(tk)
+    return {"earnings": e or "", "exdiv": calendar_events.next_exdiv(
+        tk, datetime.now(ET).date())} if e is not None else None
+
+
+def events_block(results, tickers, today: date) -> list[str]:
+    """尾盘报告的"未来 10 个交易日"段。整段包在 try 里: 附加信息, 出错只降级。"""
+    try:
+        holdings = calendar_events.load_holdings(os.environ.get("SCAN_IBKR_DIR"))
+        stocks = [r for r in results if tickers.get(r["symbol"], {}).get("kind") == "stock"]
+        # analyze_ticker 在 --no-options / 数据不足时提前返回, 没抓日历 ("exdiv" 键不在)
+        # —— 这些票在这里补抓, 和持仓里不在 watchlist 的票一起
+        info = {r["symbol"]: {"earnings": r.get("earnings"), "exdiv": r.get("exdiv")}
+                for r in stocks if "exdiv" in r}
+        failed = [s_ for s_, v in info.items() if v["earnings"] is None]
+        prices = {r["symbol"]: r["tech"]["close"] for r in results if r.get("tech")}
+        extra = sorted((calendar_events.held_symbols(holdings) - set(tickers))
+                       | {r["symbol"] for r in stocks if "exdiv" not in r})
+        if extra:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                got = dict(zip(extra, pool.map(
+                    lambda s_: _calendar_info(yf.Ticker(s_.replace(".", "-"))), extra)))
+            for s_, v in got.items():
+                if v is not None:
+                    info[s_] = v
+                elif s_ in tickers:
+                    failed.append(s_)       # watchlist 个股: 取数失败要写出来
+                # 持仓里的 ETF 没有 calendar (404), 和真失败分不开 —— 不报, 只是不列
+        return calendar_events.block(today, NYSE_HOLIDAYS, NYSE_HALF_DAYS, info,
+                                     holdings, prices, failed)
+    except Exception as e:  # noqa: BLE001
+        return [f"## 未来 {calendar_events.WINDOW_TRADING_DAYS} 个交易日", "",
+                f"- ⚠️ 事件表异常: {type(e).__name__}: {e}", ""]
+
+
 def render_close(results, regime, ivdf, now_et, insider_meta=None,
                  revisions_meta=None, mnav_meta=None, shortside_meta=None,
-                 btcratio_meta=None, k8_meta=None) -> str:
+                 btcratio_meta=None, k8_meta=None, events_lines=None) -> str:
     d = now_et.strftime("%Y-%m-%d")
     lines = [f"# 左右侧 watchlist 扫描 — {d} 尾盘 "
              f"({now_et:%H:%M} ET)", ""]
@@ -4132,6 +4172,7 @@ def render_close(results, regime, ivdf, now_et, insider_meta=None,
         "≥2个✓且有真实回调前提才算确认。价值区: 上方+X% = 现价高于接货带"
         "上沿X%(等回落), 区内 = 可接货, 破下沿 = 检查论点。",
         ""]
+    lines += events_lines or []
     lines += insider_block(results, insider_meta)
     lines += k8_block(results, k8_meta)
     lines += revisions_block(results, revisions_meta)
@@ -4854,6 +4895,9 @@ def main() -> int:
                     help="skip FINRA short interest + IBKR borrow-fee fetch")
     ap.add_argument("--no-btcratio", action="store_true",
                     help="skip stock/BTC ratio fetch ([btcratio.*] in watchlist.toml)")
+    ap.add_argument("--no-events", action="store_true",
+                    help="skip the next-10-trading-days event table in the close report "
+                         "(calendar_events.py)")
     ap.add_argument("--workers", type=int, default=4)
     args = ap.parse_args()
 
@@ -5027,9 +5071,11 @@ def main() -> int:
             _n = append_journal(journal_rows(results, d, mode, regime))
             if _n:
                 print(f"  journal: +{_n} 条推荐记录 -> {JOURNAL.name}")
+        events_lines = (None if getattr(args, "no_events", False)
+                        else events_block(results, tickers, now_et.date()))
         report = render_close(results, regime, ivdf, now_et, insider_meta,
                               revisions_meta, mnav_meta, shortside_meta, btcratio_meta,
-                              k8_meta)
+                              k8_meta, events_lines)
     else:
         report = render_open(results, regime, now_et, settings, insider_meta,
                              revisions_meta, mnav_meta, shortside_meta, btcratio_meta,
