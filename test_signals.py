@@ -4579,6 +4579,44 @@ class TestInsiderSummary(unittest.TestCase):
         only_other = ins.summarize(rows[:1], self.TODAY)
         self.assertIsNone(only_other["avg_price"])
 
+    def test_other_units_listed_separately(self):
+        # TSM 台股普通股: 原始成交价 + 脚注里的 NT$ 原币价 + 约美股价 1/5
+        r1 = _b("2026-08-18", 1000, 74.5, units_ok=False, key="2")
+        r1.update(close=372.0, local=("NT$", 2380.0),
+                  security="Common Shares (2330.TW)")
+        r2 = _b("2026-07-02", 1000, 77.09, units_ok=False, key="3")
+        r2.update(close=386.0, local=("NT$", 2460.0),
+                  security="Common Shares (2330.TW)")
+        s = ins.summarize([r1, r2, _b("2026-11-05", 1000, 300.0)], self.TODAY.replace(month=11, day=16))
+        alt = s["alt"]
+        self.assertEqual((alt["n"], alt["lo"], alt["hi"]), (2, 74.5, 77.09))
+        self.assertEqual(alt["local"], ("NT$", 2380.0, 2460.0))
+        self.assertAlmostEqual(alt["ratio"], 0.2, places=2)
+        self.assertAlmostEqual(s["avg_price"], 300.0)
+        dig = sc.insider_digest_line("TSM", s, None)
+        self.assertIn("成交价 $75.80 (74.50-77.09)", dig)
+        self.assertIn("原币 NT$2,380-2,460", dig)
+        self.assertIn("1 ADR = 5 股, ×5 ≈ 378.98 (成交日 ADR 溢价约 +0%)", dig)
+        # 价格比 1/6 (ADR 溢价) 也按结构比例 5 折, 不按价格比凑整
+        r1["close"], r2["close"] = 74.5 * 6, 77.09 * 6
+        s = ins.summarize([r1, r2], self.TODAY.replace(month=11, day=16))
+        self.assertIn("×5 ≈ 378.98 (成交日 ADR 溢价约 +20%)",
+                      sc.insider_digest_line("TSM", s, None))
+        r1["security"] = r2["security"] = "Ordinary Shares"
+        s = ins.summarize([r1, r2], self.TODAY.replace(month=11, day=16))
+        self.assertIn("约成交日美股收盘的 0.17 倍", sc.insider_digest_line("X", s, None))
+        self.assertIn("未计入均价", dig)
+        self.assertIsNone(ins.summarize([_b("2026-08-01", 10, 20.0)], self.TODAY)["alt"])
+
+    def test_local_price_from_footnote(self):
+        lp = ins.local_price
+        self.assertEqual(lp(["translated from New Taiwan dollars, NT$2,380, at the rate"]),
+                         ("NT$", 2380.0))
+        self.assertEqual(lp(["New Taiwan dollars, NT2,460, at the rate"]), ("NT$", 2460.0))
+        self.assertEqual(lp(["average purchase price of NT$2,404.3453 in"]),
+                         ("NT$", 2404.3453))
+        self.assertIsNone(lp(["weighted average price of $18.06"]))
+
     def test_cluster_needs_two_people_within_30_days(self):
         a = _b("2026-06-01", 1000, 20, key="1")
         self.assertTrue(ins.summarize([a, _b("2026-07-01", 1000, 20, key="2")],
@@ -5004,6 +5042,15 @@ class TestInsiderEvening(unittest.TestCase):
                 raise RuntimeError("smtp down")
             self.sent.append((path.name, subject))
 
+        # 8-K: 默认没有新申报 (上面那些只测内部人的用例照旧); 8-K 用例改 self.k8_new
+        self.k8_new: dict[str, list[dict]] = {}
+
+        def fake_k8(symbols, today, **kw):
+            return {"enabled": True, "reason": None, "requests": 1, "by_symbol": {
+                s_: {"cik": 1, "events": list(self.k8_new.get(s_, [])),
+                     "new": list(self.k8_new.get(s_, [])), "missing": 0, "foreign": False}
+                for s_ in symbols}}
+
         cfg = lambda zone: {**sc.TICKER_DEFAULTS, "value_zone": zone}
         tickers = {"SOFI": cfg([13.0, 16.0]), "HOOD": cfg([85.0, 105.0]),
                    "QQQ": {**sc.TICKER_DEFAULTS, "kind": "index"}}
@@ -5012,6 +5059,7 @@ class TestInsiderEvening(unittest.TestCase):
                         mock_attr(sc, "batch_history", lambda syms: {s_: None for s_ in syms}),
                         mock_attr(sc, "load_state", lambda: {}),
                         mock_attr(sc.insider, "run", fake_run),
+                        mock_attr(sc.filings8k, "run", fake_k8),
                         mock_attr(sc, "send_email_report", fake_send)]
         for p_ in self.patches:
             p_.__enter__()
@@ -5077,6 +5125,59 @@ class TestInsiderEvening(unittest.TestCase):
         self.assertEqual(self._check(self._args(email=False), self.MON_2215), 0)
         self.assertEqual(self.sent, [])
         self.assertEqual(self._seen(), {})
+
+    # ---- 晚间检查里的 8-K -----------------------------------------------------
+
+    def _k8_seen(self):
+        p_ = self.data / k8.SEEN_NAME
+        return json.loads(p_.read_text(encoding="utf-8")) if p_.exists() else {}
+
+    def test_8k_alert_alone_sends_its_own_email(self):
+        self.news = False
+        self.k8_new = {"HOOD": [_k8ev("k-1", "important", ["1.01"])],
+                       "SOFI": [_k8ev("k-2", "headline", ["8.01"])]}
+        self.assertEqual(self._check(self._args(), self.MON_2215), 0)
+        self.assertEqual(self.sent, [("2026-10-05-insider.md",
+                                      "[watchlist] 2026-10-05 晚间 SEC — 8-K🟠 HOOD")])
+        text = (self.reports / "2026-10-05-insider.md").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# 重大事件 8-K — 2026-10-05 晚间"))
+        self.assertIn("- 🟠 🆕 **HOOD** 8-K: 1.01 签订重大协议", text)
+        # ⚪ 不进晚间邮件, 也不记已报过 —— 明早开盘报告带 🆕 出
+        self.assertNotIn("**SOFI**", text)
+        self.assertEqual(set(self._k8_seen()), {"k-1"})
+
+    def test_8k_headline_only_is_silent(self):
+        self.news = False
+        self.k8_new = {"SOFI": [_k8ev("k-2", "headline", ["8.01"])]}
+        self.assertEqual(self._check(self._args(), self.MON_2215), sc.SKIP)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self._k8_seen(), {})
+
+    def test_insider_and_8k_share_one_email(self):
+        self.k8_new = {"HOOD": [_k8ev("k-1", "urgent", ["4.02"])],
+                       "SOFI": [_k8ev("k-3", "important", ["5.02"])]}
+        self.assertEqual(self._check(self._args(), self.MON_2215), 0)
+        self.assertEqual(self.sent[0][1], "[watchlist] 2026-10-05 晚间 SEC — "
+                                          "内部人买入 SOFI · 8-K🔴 HOOD · 8-K🟠 SOFI")
+        text = (self.reports / "2026-10-05-insider.md").read_text(encoding="utf-8")
+        self.assertIn("## 内部人买入", text)
+        self.assertIn("## 重大事件 8-K", text)
+        # 🔴 排在 🟠 前面
+        self.assertLess(text.index("**HOOD** 8-K"), text.index("**SOFI** 8-K"))
+        self.assertIn("acc-1", self._seen())
+        self.assertEqual(set(self._k8_seen()), {"k-1", "k-3"})
+
+    def test_8k_email_failure_marks_nothing(self):
+        self.news = False
+        self.fail_email = True
+        self.k8_new = {"HOOD": [_k8ev("k-1", "urgent", ["4.02"])]}
+        self.assertEqual(self._check(self._args(), self.MON_2215), 1)
+        self.assertEqual(self._k8_seen(), {})
+
+    def test_no_8k_flag_skips_8k(self):
+        self.news = False
+        self.k8_new = {"HOOD": [_k8ev("k-1", "urgent", ["4.02"])]}
+        self.assertEqual(self._check(self._args(no_8k=True), self.MON_2215), sc.SKIP)
 
     def test_main_routes_insider_mode(self):
         calls = []
@@ -5729,7 +5830,7 @@ class TestRevisionsMain(unittest.TestCase):
 
     def _main(self, *argv):
         import contextlib
-        with mock_attr(sys, "argv", ["scanner.py", "--no-insider", "--no-options",
+        with mock_attr(sys, "argv", ["scanner.py", "--no-insider", "--no-8k", "--no-options",
                                      "--no-shortside", *argv]), \
                 contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -6381,7 +6482,7 @@ class TestMnavMain(unittest.TestCase):
 
     def _main(self, *argv):
         import contextlib
-        with mock_attr(sys, "argv", ["scanner.py", "--no-insider", "--no-options",
+        with mock_attr(sys, "argv", ["scanner.py", "--no-insider", "--no-8k", "--no-options",
                                      "--no-revisions", "--no-shortside", *argv]), \
                 contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -7199,7 +7300,7 @@ class TestShortsideMain(unittest.TestCase):
 
     def _main(self, *argv):
         import contextlib
-        with mock_attr(sys, "argv", ["scanner.py", "--no-insider", "--no-options",
+        with mock_attr(sys, "argv", ["scanner.py", "--no-insider", "--no-8k", "--no-options",
                                      "--no-revisions", *argv]), \
                 contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -7879,7 +7980,7 @@ class TestBtcratioMain(unittest.TestCase):
 
     def _main(self, *argv):
         import contextlib
-        with mock_attr(sys, "argv", ["scanner.py", "--no-insider", "--no-options",
+        with mock_attr(sys, "argv", ["scanner.py", "--no-insider", "--no-8k", "--no-options",
                                      "--no-revisions", "--no-mnav", "--no-shortside", *argv]), \
                 contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -7967,6 +8068,410 @@ class TestPremarket(unittest.TestCase):
         lines = [l for l in text.splitlines()
                  if "run_scan.sh premarket" in l and not l.startswith("#")]
         self.assertEqual([l.split()[:5] for l in lines], [["0", "22", "*", "*", "1-5"]])
+
+
+# ---------------------------------------------------------------------------
+# 非业绩 8-K 重大事件 (filings8k.py, 2026-11-16) — 只做提示, 不进门控
+# ---------------------------------------------------------------------------
+
+import filings8k as k8  # noqa: E402
+
+K8_CIK = 1234567
+
+
+def _k8ev(acc, tier, items, filed="2026-10-05", snippet="On October 5, 2026, X.",
+          form="8-K"):
+    """scanner 侧用的 8-K 事件 (filings8k.events_for 的输出形状)。"""
+    names = {**k8.URGENT_ITEMS, **k8.IMPORTANT_ITEMS, **k8.HEADLINE_ITEMS}
+    return {"acc": acc, "form": form, "filed": filed, "accepted": f"{filed[5:]} 16:05 ET",
+            "timing": "盘后", "items": items, "url": f"https://sec/{acc}.htm",
+            "amend": form.endswith("/A"), "tier": tier,
+            "labels": [(i, names.get(i, i), tier) for i in items], "cxo": False,
+            "snippet": snippet, "body_missing": False}
+
+
+def _doc8k(*sections):
+    """[(item, title, body)] -> 一份像样的 8-K HTML (封面 + 条目 + 签名)。"""
+    parts = ["<html><body><p>UNITED STATES SECURITIES AND EXCHANGE COMMISSION</p>",
+             "<p>FORM 8-K</p><p>&#9744; Written communications pursuant to Rule 425</p>"]
+    for item, title, body in sections:
+        parts.append(f"<p><b>Item&#160;{item}</b> <b>{title}.</b></p><p>{body}</p>")
+    parts.append("<p>SIGNATURES</p><p>Pursuant to the requirements ...</p></body></html>")
+    return "".join(parts).encode()
+
+
+def _subs8k(cik, entries):
+    """entries: [(acc, filingDate, form, items, acceptanceDateTime, doc)] 新的在前。"""
+    return {k8.SUBMISSIONS_URL.format(cik=cik): {"filings": {"recent": {
+        "accessionNumber": [e[0] for e in entries],
+        "filingDate": [e[1] for e in entries],
+        "form": [e[2] for e in entries],
+        "items": [e[3] for e in entries],
+        "acceptanceDateTime": [e[4] for e in entries],
+        "primaryDocument": [e[5] for e in entries]}, "files": []}}}
+
+
+NVDA_502 = ("On November 11, 2026, the Board of Directors of NVIDIA Corporation accepted "
+            "the resignation of Jen-Hsun Huang, as NVIDIA’s President, Chief Executive "
+            "Officer and member of the Board, effective immediately. Following Mr. Huang’s "
+            "resignation, the Board appointed Colette M. Kress to serve as interim CEO.")
+# 2026-11-16 实测的误报样本: 会计官退休, 另一句才提到 CFO (MSTR 7/6)
+MSTR_502 = ("Designation of Principal Accounting Officer As previously disclosed, on June 30, "
+            "2026, Jeanine Montgomery, Strategy’s Vice President & Chief Accounting Officer, "
+            "retired from Strategy. On June 29, 2026, the Board designated Andrew Kang, "
+            "Strategy’s Executive Vice President & Chief Financial Officer, as principal "
+            "accounting officer.")
+RKLB_701 = ("On October 14, 2026, Rocket Lab Corporation (the “Company”) issued a press release "
+            "providing an update relating to the development of its Neutron rocket. A copy of "
+            "the press release is furnished as Exhibit 99.1. The information set forth under "
+            "this Item 7.01 and in Exhibit 99.1 is not being filed for purposes of Section 18 "
+            "of the Securities Exchange Act of 1934.")
+
+
+class TestFilings8kParse(unittest.TestCase):
+
+    def test_classify_tiers(self):
+        self.assertIsNone(k8.classify(["2.02", "9.01"], {}))      # 业绩 = 不显示
+        self.assertIsNone(k8.classify(["5.07"], {}))
+        self.assertEqual(k8.classify(["7.01", "8.01", "9.01"], {})["tier"], "headline")
+        self.assertEqual(k8.classify(["1.01", "7.01"], {})["tier"], "important")
+        self.assertEqual(k8.classify(["8.01", "4.02"], {})["tier"], "urgent")
+        c = k8.classify(["1.01", "2.03", "9.01"], {})
+        self.assertEqual([i for i, _n, _l in c["labels"]], ["1.01", "2.03"])
+
+    def test_502_ceo_cfo_departure_same_sentence_only(self):
+        c = k8.classify(["5.02"], {"5.02": NVDA_502})
+        self.assertEqual((c["tier"], c["cxo"]), ("urgent", True))
+        self.assertEqual(c["labels"][0][1], "CEO/CFO 离任")
+        # 离任的是会计官, CFO 在另一句 —— 不升级
+        self.assertEqual(k8.classify(["5.02"], {"5.02": MSTR_502})["tier"], "important")
+        # 新董事履历里"曾任某公司 CEO" (AMZN 9/9 实测)
+        amzn = ("On September 8, 2026, the Board elected Kevin R. Mandia as a director. "
+                "Mr. Mandia has served as Chief Executive Officer of Armadin, Inc. since 2025.")
+        self.assertEqual(k8.classify(["5.02"], {"5.02": amzn})["tier"], "important")
+        # 正文没取到: 没法判断, 按 🟠
+        self.assertEqual(k8.classify(["5.02"], None)["tier"], "important")
+
+    def test_parse_items_mute(self):
+        self.assertEqual(k8.parse_items("7.01,8.01,9.01", ("7.01", "8.01")), ["9.01"])
+        self.assertEqual(k8.parse_items("", ()), [])
+        self.assertIsNone(k8.classify(k8.parse_items("7.01,8.01", ("7.01", "8.01")), {}))
+
+    def test_item_sections_skip_inline_refs_and_cut_signature(self):
+        text = k8.html_text(_doc8k(("7.01", "Regulation FD Disclosure", RKLB_701),
+                                   ("8.01", "Other Events", "On October 14, 2026, foo.")))
+        secs = k8.item_sections(text)
+        self.assertEqual(set(secs), {"7.01", "8.01"})
+        # "under this Item 7.01" 是句中引用, 不能把 7.01 切成后半截套话
+        self.assertIn("Neutron rocket", secs["7.01"])
+        self.assertNotIn("SIGNATURES", secs["8.01"])
+        self.assertNotIn("Item 8.01", secs["7.01"])
+
+    def test_heading_after_lowercase_sentence_end_is_a_heading(self):
+        text = "Item 7.01 Regulation FD. On X, a thing in any such filing. Item 8.01 Other Events. On Y, b."
+        secs = k8.item_sections(text)
+        self.assertEqual(set(secs), {"7.01", "8.01"})
+        self.assertTrue(secs["8.01"].startswith("Other Events"))
+
+    def test_snippet_strips_title_boilerplate(self):
+        body = k8.item_sections(k8.html_text(
+            _doc8k(("7.01", "Regulation FD Disclosure", RKLB_701))))["7.01"]
+        s = k8.snippet(body, "7.01")
+        self.assertTrue(s.startswith("On October 14, 2026, Rocket Lab"), s)
+        self.assertNotIn("Section 18", s)
+        self.assertNotIn("Exhibit 99.1", s)
+        # 公司写法与官方标题有出入 (少 Definitive) 也去得掉
+        self.assertTrue(k8.snippet("Entry into a Material Agreement. On June 25, 2026, X closed.",
+                                   "1.01").startswith("On June 25"))
+        # 标题后紧跟的正文首词不能被吃掉
+        self.assertTrue(k8.snippet("Other Events. Other matters were approved.", "8.01")
+                        .startswith("Other matters"))
+
+    def test_snippet_initials_headings_and_exhibit_only(self):
+        s = k8.snippet("(b) On November 4, 2026, Emma N. Walmsley, a director, informed the "
+                       "Company of her decision not to stand for re-election.", "5.02")
+        self.assertIn("Emma N. Walmsley, a director", s)
+        # 短小标题并入下一句, 不单独成摘要
+        s = k8.snippet("Chief Financial Officer Transition; On October 26, 2026, Andrew Kang "
+                       "informed the Company of his intention to resign.", "5.02")
+        self.assertIn("Andrew Kang", s)
+        # 只有"幻灯片作为附件随附"一句: 不去掉 (COHR 7.01 实测), 别留空
+        s = k8.snippet("A slide presentation regarding the results is furnished as Exhibit 99.2. "
+                       "The information shall not be deemed filed for purposes of Section 18.",
+                       "7.01")
+        self.assertTrue(s.startswith("A slide presentation"))
+        long = "On X, " + "word " * 100
+        self.assertTrue(k8.snippet(long, "8.01").endswith("…"))
+        self.assertLessEqual(len(k8.snippet(long, "8.01")), k8.SNIPPET_CHARS + 1)
+
+    def test_accepted_time_is_utc(self):
+        # SOFI 业绩 8-K 2026-10-27T11:02:59.000Z = 07:02 EDT 盘前 (实测)
+        self.assertEqual(k8.accepted_et("2026-10-27T11:02:59.000Z"), "10-27 07:02 ET")
+        self.assertEqual(k8.timing_label("2026-10-27T11:02:59.000Z"), "盘前")
+        self.assertEqual(k8.timing_label("2026-11-12T21:27:00.000Z"), "盘后")   # 16:27 EST
+        self.assertEqual(k8.timing_label("2026-11-12T15:00:00.000Z"), "盘中")
+        self.assertEqual(k8.accepted_et(""), "")
+
+    def test_event_line(self):
+        e = _k8ev("a", "urgent", ["4.02"], form="8-K/A")
+        line = k8.event_line("SOFI", e, new=True)
+        self.assertTrue(line.startswith("- 🔴 🆕 **SOFI** 8-K/A (修正): 4.02 以前的财报不可依赖"))
+        self.assertIn("[原文](https://sec/a.htm)", line)
+        miss = dict(_k8ev("b", "important", ["5.02"]), snippet="", body_missing=True)
+        self.assertIn("正文未取到(没法判断是否 CEO/CFO 离任)", k8.event_line("SOFI", miss))
+
+
+class TestFilings8kRun(unittest.TestCase):
+    TODAY = date(2026, 11, 16)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.subs = _subs8k(K8_CIK, [
+            ("a-5", "2026-11-14", "8-K", "5.02", "2026-11-14T13:52:00.000Z", "e.htm"),
+            ("a-4", "2026-11-13", "8-K", "2.02,9.01", "2026-11-13T21:05:00.000Z", "d.htm"),
+            ("a-3", "2026-11-12", "4", "", "2026-11-12T22:00:00.000Z", "f4.xml"),
+            ("a-2", "2026-11-11", "8-K", "7.01,8.01,9.01", "2026-11-11T21:30:00.000Z", "b.htm"),
+            ("a-1", "2026-11-02", "8-K", "1.01", "2026-11-02T21:00:00.000Z", "a.htm")])
+        self.docs = {"e.htm": _doc8k(("5.02", "Departure of Directors or Certain Officers",
+                                      NVDA_502)),
+                     "b.htm": _doc8k(("7.01", "Regulation FD Disclosure", RKLB_701))}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _client(self, subs=None, docs=None, **kw):
+        return _FakeSec(subs or self.subs, self.docs if docs is None else docs,
+                        tickers={"0": {"ticker": "NVDA", "cik_str": K8_CIK}}, **kw)
+
+    def _run(self, client, **kw):
+        return k8.run(["NVDA"], self.TODAY, data_dir=self.dir, client=client, **kw)
+
+    def test_events_window_and_fetch_only_what_is_shown(self):
+        c = self._client()
+        info = self._run(c)["by_symbol"]["NVDA"]
+        # 2.02 不显示、Form 4 不是 8-K、a-1 在 7 天窗口外
+        self.assertEqual([e["acc"] for e in info["events"]], ["a-5", "a-2"])
+        self.assertEqual([e["tier"] for e in info["events"]], ["urgent", "headline"])
+        self.assertEqual(info["events"][0]["timing"], "盘前")
+        self.assertTrue(info["events"][1]["snippet"].startswith("On October 14, 2026"))
+        # 代码表 + submissions + 2 份正文 (2.02 那份不拉)
+        self.assertEqual(c.requests, 4)
+        self.assertEqual({e["acc"] for e in info["new"]}, {"a-5", "a-2"})
+        self.assertFalse(info["foreign"])
+        c2 = self._client(docs={})                  # 第二次: 正文走缓存
+        self._run(c2)
+        self.assertEqual(c2.requests, 1)
+
+    def test_seen_only_after_mark(self):
+        out = self._run(self._client())
+        self.assertFalse((self.dir / k8.SEEN_NAME).exists())
+        self.assertEqual(k8.mark_seen(out, self.TODAY, self.dir), 2)
+        again = self._run(self._client())["by_symbol"]["NVDA"]
+        self.assertEqual(again["new"], [])
+        self.assertEqual(len(again["events"]), 2)   # 报告照常列, 只是不带 🆕
+
+    def test_mute(self):
+        info = self._run(self._client(), mutes={"NVDA": ["7.01", "8.01"]})["by_symbol"]["NVDA"]
+        self.assertEqual([e["acc"] for e in info["events"]], ["a-5"])
+
+    def test_body_failure_is_reported_not_swallowed(self):
+        info = self._run(self._client(docs={"b.htm": self.docs["b.htm"]}))
+        # e.htm 拉不到 (KeyError 不是网络错 —— 用网络错模拟)
+        self.assertIn("error", info["by_symbol"]["NVDA"])
+
+        class Flaky(_FakeSec):
+            def get(self, url):
+                if url.endswith("e.htm"):
+                    self._hit(url)
+                    raise _urlerr.URLError("timeout")
+                return super().get(url)
+        c = Flaky(self.subs, self.docs, tickers={"0": {"ticker": "NVDA", "cik_str": K8_CIK}})
+        info = self._run(c)["by_symbol"]["NVDA"]
+        e = info["events"][0]
+        self.assertEqual((e["tier"], e["body_missing"]), ("important", True))
+        self.assertEqual(info["missing"], 1)
+        # 没拉到的不进缓存, 下次重拉
+        cache = json.loads((self.dir / k8.CACHE_NAME).read_text(encoding="utf-8"))
+        self.assertNotIn("a-5", cache)
+
+    def test_sec_down_degrades_every_symbol(self):
+        out = self._run(self._client(fail=True))
+        self.assertIn("SEC 代码表取数失败", out["by_symbol"]["NVDA"]["error"])
+
+    def test_foreign_issuer(self):
+        subs = _subs8k(K8_CIK, [("t-1", "2026-11-10", "6-K", "", "2026-11-10T10:00:00.000Z",
+                                 "t.htm")])
+        info = self._run(self._client(subs=subs))["by_symbol"]["NVDA"]
+        self.assertTrue(info["foreign"])
+        self.assertEqual(info["events"], [])
+
+    def test_disabled_without_email(self):
+        with mock_env("SEC_EMAIL", None):
+            out = k8.run(["NVDA"], self.TODAY, data_dir=self.dir)
+        self.assertEqual((out["enabled"], out["reason"]), (False, "未配置 SEC_EMAIL"))
+
+    def test_sec_client_memoizes_submissions_only(self):
+        c = ins.SecClient("a@b.c", gap=0)
+        hits = []
+        c.get = lambda url: hits.append(url) or b"{}"
+        sub = k8.SUBMISSIONS_URL.format(cik=1)
+        c.get_json(sub), c.get_json(sub)
+        c.get_json(ins.TICKERS_URL), c.get_json(ins.TICKERS_URL)
+        self.assertEqual(hits, [sub, ins.TICKERS_URL, ins.TICKERS_URL])
+
+
+class TestScanner8k(unittest.TestCase):
+    """scanner 侧: 配置校验、报告段、🔴 的票据提示、模块异常降级。"""
+
+    def _results(self, infos: dict):
+        return [{"symbol": s_, "notes": [], "8k": info} for s_, info in infos.items()]
+
+    def test_mute_8k_config_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            p_ = Path(d) / "w.toml"
+            p_.write_text('[tickers.MSTR]\nmute_8k = ["7.01", "8.01"]\n', encoding="utf-8")
+            _s, t = sc.load_config(p_)
+            self.assertEqual(t["MSTR"]["mute_8k"], ["7.01", "8.01"])
+            p_.write_text('[tickers.MSTR]\nmute_8k = ["7.1"]\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "mute_8k"):
+                sc.load_config(p_)
+            p_.write_text('[tickers.MSTR]\nmute_8k = "7.01"\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "mute_8k"):
+                sc.load_config(p_)
+
+    def test_block_order_new_marks_and_status(self):
+        u, i, h = (_k8ev("u", "urgent", ["4.02"], filed="2026-11-10"),
+                   _k8ev("i", "important", ["1.01"], filed="2026-11-14"),
+                   _k8ev("h", "headline", ["8.01"], filed="2026-11-15"))
+        res = self._results({
+            "AAA": {"events": [h, i], "new": [i], "missing": 0, "foreign": False},
+            "BBB": {"events": [u], "new": [], "missing": 1, "foreign": False},
+            "TSM": {"events": [], "new": [], "missing": 0, "foreign": True},
+            "CCC": {"error": "取数失败: URLError: x"}})
+        lines = sc.k8_block(res, {"enabled": True})
+        body = "\n".join(lines)
+        self.assertEqual(lines[0], "## 重大事件 8-K (近 7 天)")
+        order = [l for l in lines if l.startswith("- 🔴") or l.startswith("- 🟠")
+                 or l.startswith("- ⚪")]
+        self.assertEqual([l.split("**")[1] for l in order], ["BBB", "AAA", "AAA"])
+        self.assertTrue(order[1].startswith("- 🟠 🆕 **AAA**"))
+        self.assertFalse(order[0].startswith("- 🔴 🆕"))
+        self.assertIn("8-K 数据获取失败: CCC", body)
+        self.assertIn("8-K 正文没拉全: BBB", body)
+        self.assertIn("TSM: 外国发行人交 6-K", body)
+
+    def test_block_empty_disabled_and_off(self):
+        self.assertIn("- 无", sc.k8_block(self._results({"A": {"events": [], "new": []}}),
+                                          {"enabled": True}))
+        self.assertIn("8-K 数据未启用", "\n".join(
+            sc.k8_block([], {"enabled": False, "reason": "未配置 SEC_EMAIL"})))
+        self.assertEqual(sc.k8_block([], None), [])
+
+    def test_attach_adds_urgent_note_and_degrades(self):
+        tickers = {"SOFI": dict(sc.TICKER_DEFAULTS, mute_8k=["8.01"]),
+                   "QQQ": {**sc.TICKER_DEFAULTS, "kind": "index"}}
+        seen_kw = {}
+
+        def fake(symbols, today, **kw):
+            seen_kw.update(kw, symbols=symbols)
+            return {"enabled": True, "requests": 0, "by_symbol": {"SOFI": {
+                "events": [_k8ev("u", "urgent", ["2.06"], filed="2026-11-12")],
+                "new": [], "missing": 0, "foreign": False}}}
+        res = [{"symbol": "SOFI", "notes": []}, {"symbol": "QQQ", "notes": []}]
+        with mock_attr(sc.filings8k, "run", fake):
+            sc.attach_8k(res, tickers, date(2026, 11, 16))
+        self.assertEqual(seen_kw["symbols"], ["SOFI"])            # ETF/指数不查
+        self.assertEqual(seen_kw["mutes"], {"SOFI": ["8.01"]})
+        self.assertEqual(res[0]["notes"], ["🔴 近 7 天有重大 8-K: 资产减值 (申报 11-12) "
+                                           "— 新开 CSP/LEAP 前先读原文"])
+        self.assertIsNone(res[1]["8k"])
+
+        def boom(*a, **kw):
+            raise RuntimeError("bug")
+        res = [{"symbol": "SOFI", "notes": []}]
+        with mock_attr(sc.filings8k, "run", boom):
+            meta = sc.attach_8k(res, {"SOFI": dict(sc.TICKER_DEFAULTS)}, date(2026, 11, 16))
+        self.assertIn("8-K 模块异常", res[0]["8k"]["error"])
+        self.assertIn("8-K 数据获取失败", "\n".join(sc.k8_block(res, meta)))
+
+    def test_email_card_colors(self):
+        self.assertEqual(sc._mark_style("🟠 🆕 **AAA** 8-K"), sc._MARK_COLORS["🟠"])
+
+
+class TestFilings8kMain(unittest.TestCase):
+    """main(): 两个模式都出 8-K 段; "已报过"只在定时扫描写报告后记; --no-8k 不拉。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.reports, self.data = root / "reports", root / "data"
+        self.calls = []
+
+        def fake_run(symbols, today, **kw):
+            self.calls.append(kw)
+            ev = _k8ev("k-9", "important", ["1.01"], filed="2026-11-14")
+            return {"enabled": True, "reason": None, "requests": 1, "by_symbol": {
+                "SOFI": {"cik": 1, "events": [ev], "new": [ev], "missing": 0,
+                         "foreign": False}}}
+        tickers = {"SOFI": dict(sc.TICKER_DEFAULTS)}
+        self.patches = [
+            mock_attr(sc, "REPORTS", self.reports), mock_attr(sc, "DATA", self.data),
+            mock_attr(sc, "IV_HISTORY", self.data / "iv_history.csv"),
+            mock_attr(sc, "load_config", lambda: (dict(sc.SETTINGS_DEFAULTS), dict(tickers))),
+            mock_attr(sc, "fetch_regime", lambda s: dict(TestRenderOpenZoneAlert.REGIME)),
+            mock_attr(sc, "batch_history", lambda syms: {s_: None for s_ in syms}),
+            mock_attr(sc, "market_is_live", lambda: True),
+            mock_attr(sc, "next_earnings", lambda tk: None),
+            mock_attr(sc, "load_state", lambda: {}),
+            mock_attr(sc, "save_state", lambda st: None),
+            mock_attr(sc, "append_journal", lambda rows, path=None: 0),
+            mock_attr(sc.filings8k, "run", fake_run)]
+        for p_ in self.patches:
+            p_.__enter__()
+
+    def tearDown(self):
+        for p_ in reversed(self.patches):
+            p_.__exit__()
+        self.tmp.cleanup()
+
+    def _main(self, *argv):
+        import contextlib
+        with mock_attr(sys, "argv", ["scanner.py", "--no-insider", "--no-options",
+                                     "--no-revisions", "--no-mnav", "--no-shortside",
+                                     "--no-btcratio", *argv]), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return sc.main()
+
+    def _seen(self):
+        p_ = self.data / k8.SEEN_NAME
+        return json.loads(p_.read_text(encoding="utf-8")) if p_.exists() else {}
+
+    def _scheduled(self, mode, hm):
+        t = datetime(2026, 11, 16, *hm, tzinfo=sc.ET)
+
+        class FakeDT(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return t
+        return mock_attr(sc, "datetime", FakeDT)
+
+    def test_close_and_open_have_block_and_mark_seen(self):
+        for mode, hm in (("close", (15, 45)), ("open", (9, 45))):
+            with self._scheduled(mode, hm):
+                self.assertEqual(self._main("--mode", mode), 0)
+            md = next(self.reports.glob(f"*-{mode}.md")).read_text(encoding="utf-8")
+            self.assertIn("## 重大事件 8-K (近 7 天)", md)
+            self.assertIn("**SOFI** 8-K: 1.01 签订重大协议", md)
+        self.assertIn("k-9", self._seen())
+
+    def test_manual_does_not_mark_and_flag_skips(self):
+        self.assertEqual(self._main("--mode", "close", "--force"), 0)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self._seen(), {})
+        self.assertEqual(self._main("--mode", "close", "--force", "--no-8k"), 0)
+        self.assertEqual(len(self.calls), 1)
 
 
 if __name__ == "__main__":

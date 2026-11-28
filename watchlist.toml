@@ -171,6 +171,9 @@ notes = "SpaceX Class A (2026-06-12 IPO $135, Nasdaq); 10/16 收 146.03 (10/6 �
 # MSTR (2026-10-19 增补): 故意不设 value_zone — 左侧接货阶梯在文件末尾 [mnav.MSTR] (按当天 BTC 换算)
 [tickers.MSTR]
 high_beta = true
+# 8-K 提醒屏蔽 7.01/8.01: 一年 70 份 8-K 几乎全是每周 BTC 买入/ATM 公告
+# (mNAV 模块已在用这些数), 不屏蔽会天天刷 ⚪。1.01/3.02/5.02 等照常提醒
+mute_8k = ["7.01", "8.01"]
 notes = "Strategy (原 MicroStrategy), BTC 财库公司; 10/16 持币 848,250 BTC、基本股本 4.22 亿 / 稀释 4.52 亿; 10/16 收 136.83 = 稀释 mNAV 0.894 (4 月以来首次收盘破 0.9; 0.8-0.9 是历史最坏桶, 不入场) / 企业价值 mNAV 1.05; 不设 value_zone: 接货价 = 稀释 mNAV × (持币 ÷ 稀释股本) × BTC, 跟着 BTC 和每周 8-K 的持币/股本走, 写死区间几天就过期 → 左侧看报告 mNAV 段的 T1/T2/T3 (10/16 @BTC 81.5k ≈ $122 / $107 / $96, 另给 BTC -10%/-20% 的价), 这里只出技术面/右侧信号; 进 [tickers] 是为了让 mNAV 段用扫描器自己的收盘 (网站价约 15 分钟延迟, todo #11); 低 mNAV 时对 BTC 的 20 日 beta 1.2-1.5, 和 IBIT/BTC 同一因子, 合并管敞口; IV30 约 73% (CBOE 10/16)"
 
 [tickers.COIN]

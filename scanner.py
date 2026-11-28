@@ -56,6 +56,7 @@ import pandas as pd
 import yfinance as yf
 
 import btcratio
+import filings8k
 import insider
 import mnav
 import revisions
@@ -128,7 +129,10 @@ TICKER_DEFAULTS = {"kind": "stock", "options": True, "high_beta": False,
                    "notes": "",
                    # 空头面的手工备注 (shortside.report_block): 自动判断不出的结构性
                    # 空头 —— 可转债、远期出售的对冲盘 —— 记一句, 报告里跟在那只后面
-                   "short_note": ""}
+                   "short_note": "",
+                   # 8-K 提醒里屏蔽的条目号 (filings8k.py), 如 MSTR 每周 BTC 买入
+                   # 公告 ["7.01", "8.01"]。元组: 默认值共享, 不能是可变 list
+                   "mute_8k": ()}
 
 SETTINGS_DEFAULTS = {
     "gap_alert_pct": 1.5,        # open pass: flag |gap| above this
@@ -398,6 +402,15 @@ def load_config(path: Path = CONFIG_FILE) -> tuple[dict, dict]:
                 continue                      # 下面单独校验 (都可为 None,
                                               # zone_asof 还收裸 date)
             default = TICKER_DEFAULTS[k]
+            if k == "mute_8k":
+                # 拼错的条目号 ("7.1") 不报错就等于没屏蔽 —— 每周刷屏照旧
+                ok = (isinstance(v, (list, tuple))
+                      and all(isinstance(x, str) and filings8k.ITEM_RE.match(x)
+                              for x in v))
+                if not ok:
+                    raise ValueError(f"[tickers.{sym}] mute_8k 必须是条目号列表, "
+                                     f'如 ["7.01", "8.01"], 得到 {v!r}')
+                continue
             if isinstance(default, bool):     # options / high_beta
                 ok = isinstance(v, bool)
             elif isinstance(default, str):    # kind / notes
@@ -3089,7 +3102,14 @@ def _close_lookup(hist):
     return at
 
 
-def attach_insider(results, tickers, hist, today: date) -> dict:
+def sec_client():
+    """内部人与 8-K 共用一个 SEC 客户端 (同一份 submissions 只拉一次)。
+    没配 SEC_EMAIL = None, 两个模块各自降级成"未启用"。"""
+    email = insider.sec_email()
+    return insider.SecClient(email) if email else None
+
+
+def attach_insider(results, tickers, hist, today: date, client=None) -> dict:
     """给每个个股结果挂上 r["insider"] (ETF/指数 = None), 返回运行概况.
 
     整段包在 try 里: 内部人数据是附加信息, 它自己出 bug 也只能降级成
@@ -3099,7 +3119,8 @@ def attach_insider(results, tickers, hist, today: date) -> dict:
     try:
         meta = insider.run(
             stocks, today, data_dir=DATA,
-            ref_closes={s_: _close_lookup(hist.get(s_)) for s_ in stocks})
+            ref_closes={s_: _close_lookup(hist.get(s_)) for s_ in stocks},
+            client=client)
     except Exception as e:      # noqa: BLE001
         meta = {"enabled": True, "reason": None, "requests": 0,
                 "by_symbol": {s_: {"error": f"内部人模块异常: "
@@ -3127,6 +3148,39 @@ def _live_zone(r):
     return None if r.get("zone_invalid") else (r.get("cfg") or {}).get("value_zone")
 
 
+def _ratio_hint(alt) -> str:
+    """换算提示。已知 ADR 比例 (TSM 1 ADR = 5 股) 按比例折 ADR, 再给成交日
+    ADR 的实际溢价; 不知道比例就只给"约美股收盘的几倍", 不硬凑整数 ——
+    TSM 价格比约 1/6 (ADR 溢价), 四舍五入会折错。"""
+    px, ratio, n = alt.get("avg_price"), alt.get("ratio"), alt.get("adr_shares")
+    if n and px:
+        out = f"1 ADR = {n} 股, ×{n} ≈ {px * n:.2f}"
+        if ratio:
+            out += f" (成交日 ADR 溢价约 {1 / (ratio * n) - 1:+.0%})"
+        return out
+    return f"约成交日美股收盘的 {ratio:.2f} 倍" if ratio else ""
+
+
+def _local_text(loc) -> str:
+    if not loc:
+        return ""
+    cur, lo, hi = loc
+    fmt = (lambda v: f"{v:,.0f}") if hi >= 100 else (lambda v: f"{v:,.2f}")
+    return f"原币 {cur}{fmt(lo)}" + (f"-{fmt(hi)}" if hi - lo > 0.005 else "")
+
+
+def insider_alt_text(alt) -> str:
+    """单位不同的成交: 原始成交价 + 原币价 + 换算提示, 不进均价、不比价值区。"""
+    rng = f" ({alt['lo']:.2f}-{alt['hi']:.2f})" if alt["hi"] - alt["lo"] > 0.005 else ""
+    sec = f" {alt['security']}" if alt.get("security") else ""
+    bits = [f"另 {alt['n']} 笔{sec} 成交价 ${alt['avg_price']:.2f}{rng}"]
+    for extra in (_local_text(alt.get("local")),
+                  _ratio_hint(alt)):
+        if extra:
+            bits.append(extra)
+    return ", ".join(bits) + " — 单位不同, 未计入均价"
+
+
 def insider_event_line(sym: str, e: dict, zone) -> str:
     """一份新申报 = 一行。"""
     when = (e["date_hi"][5:] if e["date_lo"] == e["date_hi"]
@@ -3146,6 +3200,12 @@ def insider_event_line(sym: str, e: dict, zone) -> str:
                      f"{zone_position(e['avg_price'], zone)}")
         elif e["units_ok"] is False:
             line += " · 成交价与美股报价单位不同 (如台股普通股 vs ADR), 不对比价值区"
+            alt = e.get("alt")
+            if alt:
+                extra = [x for x in (_local_text(alt.get("local")),
+                                     _ratio_hint(alt)) if x]
+                if extra:
+                    line += " (" + ", ".join(extra) + ")"
         else:
             line += " · 查不到成交日收盘价, 无法确认价格单位, 不对比价值区"
     return line
@@ -3163,11 +3223,13 @@ def insider_digest_line(sym: str, s: dict, zone) -> str:
                     f"{zone_position(s['avg_price'], zone)}")
         parts.append(avg)
         if s["units_mismatch"]:
-            parts.append("部分成交单位不同, 未计入均价")
+            parts.append(insider_alt_text(s["alt"]) if s.get("alt")
+                         else "部分成交单位不同, 未计入均价")
         if s["units_unknown"]:
             parts.append("部分成交查不到当天收盘价, 未计入均价")
     elif s["units_mismatch"] and not s["units_unknown"]:
-        parts.append("成交价与美股报价单位不同, 不算均价")
+        parts.append(insider_alt_text(s["alt"]).replace("另 ", "", 1)
+                     if s.get("alt") else "成交价与美股报价单位不同, 不算均价")
     elif s["units_unknown"] and not s["units_mismatch"]:
         parts.append("查不到成交日收盘价, 不算均价")
     elif s["units_mismatch"]:
@@ -3229,6 +3291,98 @@ def insider_block(results, meta) -> list[str]:
               f"≥{usd_short(insider.FLOOR_USD)}, 已剔除员工购股计划和私募/认购; 卖出不统计。"
               "🆕 = 上次扫描以来的新申报。只做参考, 不影响任何信号和票据。",
               ""]
+    return lines
+
+
+# --------------------------------------------------------------------------
+# 非业绩 8-K 重大事件 (filings8k.py) — 只做提示, 不进状态机/门控/票据
+# --------------------------------------------------------------------------
+
+def attach_8k(results, tickers, today: date, client=None) -> dict:
+    """给每个个股结果挂上 r["8k"] (ETF/指数 = None), 返回运行概况.
+
+    近 7 天有 🔴 的标的在 notes 里加一句"开仓前先读原文" —— 尾盘报告的
+    详情段会带上它 (2026-11-16 用户拍板: 只提示, 不暂停开仓)。整段包在
+    try 里, 同 attach_insider。"""
+    stocks = [r["symbol"] for r in results
+              if tickers[r["symbol"]]["kind"] == "stock"]
+    try:
+        meta = filings8k.run(
+            stocks, today, data_dir=DATA, client=client,
+            mutes={s_: list(tickers[s_].get("mute_8k") or ()) for s_ in stocks})
+    except Exception as e:      # noqa: BLE001
+        meta = {"enabled": True, "reason": None, "requests": 0,
+                "by_symbol": {s_: {"error": f"8-K 模块异常: "
+                                            f"{type(e).__name__}: {e}"}
+                              for s_ in stocks}}
+    for r in results:
+        info = meta["by_symbol"].get(r["symbol"])
+        r["8k"] = info
+        urgent = [e for e in (info or {}).get("events", []) if e["tier"] == "urgent"]
+        if urgent and isinstance(r.get("notes"), list):
+            e = urgent[0]
+            what = "、".join(n for _i, n, lv in e["labels"] if lv == "urgent")
+            r["notes"].append(f"🔴 近 {filings8k.WINDOW_DAYS} 天有重大 8-K: {what} "
+                              f"(申报 {e['filed'][5:]}) — 新开 CSP/LEAP 前先读原文")
+    return meta
+
+
+def k8_status_lines(results, meta) -> list[str]:
+    """取数失败 / 正文没拉全 / 外国发行人 —— 失败不等于没有 8-K。"""
+    if meta is None:
+        return []
+    if not meta.get("enabled"):
+        return [f"- ⚠️ 8-K 数据未启用 ({meta.get('reason')})"]
+    failed: dict[str, list[str]] = {}
+    partial, foreign = [], []
+    for r in results:
+        info = r.get("8k") or {}
+        if info.get("error"):
+            failed.setdefault(info["error"], []).append(r["symbol"])
+        elif info.get("foreign"):
+            foreign.append(r["symbol"])
+        elif info.get("missing"):
+            partial.append(r["symbol"])
+    lines = [f"- ⚠️ 8-K 数据获取失败: {', '.join(syms)} — {why}; "
+             "不等于没有申报, 下次扫描重试" for why, syms in failed.items()]
+    if partial:
+        lines.append(f"- ⚠️ 8-K 正文没拉全: {', '.join(partial)} — 条目照列, "
+                     "5.02 没法判断是否 CEO/CFO 离任, 下次扫描补齐")
+    if foreign:
+        lines.append(f"- {', '.join(foreign)}: 外国发行人交 6-K (没有条目编号), 不在覆盖范围")
+    return lines
+
+
+def k8_event_lines(results, only_new: bool = False,
+                   tiers=("urgent", "important", "headline")) -> list[str]:
+    """按级别 (🔴 → 🟠 → ⚪)、再按申报日新到旧。"""
+    rows = []
+    for r in results:
+        info = r.get("8k") or {}
+        new = {e["acc"] for e in info.get("new", [])}
+        for e in info.get("events", []):
+            if e["tier"] not in tiers or (only_new and e["acc"] not in new):
+                continue
+            rows.append((filings8k.TIER_ORDER[e["tier"]], e["filed"], r["symbol"],
+                         e, e["acc"] in new))
+    rows.sort(key=lambda x: (x[0], [-ord(c) for c in x[1]]))
+    return [filings8k.event_line(sym, e, is_new) for _t, _f, sym, e, is_new in rows]
+
+
+K8_FOOTER = ("> 🔴 紧急 (破产/减值/退市/换审计/财报不可依赖/控制权变更/CEO·CFO 离任) · "
+             "🟠 重要 (重大协议/并购/新增债务/未登记增发/重组/高管董事变动) · "
+             "⚪ 其他事项与 Reg FD, 只列正文第一句。业绩 8-K (2.02)、投票结果 (5.07) 不列。"
+             "🆕 = 上次扫描以来的新申报。只做参考, 不影响任何信号和票据。")
+
+
+def k8_block(results, meta) -> list[str]:
+    """开盘/尾盘报告的 8-K 段。meta=None (--no-8k) 整段不出。"""
+    if meta is None:
+        return []
+    lines = [f"## 重大事件 8-K (近 {filings8k.WINDOW_DAYS} 天)", ""]
+    body = k8_event_lines(results) + k8_status_lines(results, meta)
+    lines += body or ["- 无"]
+    lines += ["", K8_FOOTER, ""]
     return lines
 
 
@@ -3481,11 +3635,24 @@ def zone_invalid_for(cfg: dict, hist, prev_state: dict | None) -> str | None:
     return None
 
 
-def render_insider_evening(results, meta, now_et) -> str:
-    """晚间邮件: 只在有新买入时才发, 所以正文就是新申报 + 这几只的汇总。"""
+def render_insider_evening(results, meta, now_et, k8_meta=None) -> str:
+    """晚间邮件: 只在有新内部人买入或新的 🔴/🟠 8-K 时才发 —— 正文就是这些
+    新申报 (+ 买入那几只的 180 天汇总)。只有内部人的晚上, 版式与加 8-K 前一样。"""
     d = now_et.strftime("%Y-%m-%d")
-    lines = [f"# 内部人买入 — {d} 晚间 ({now_et:%H:%M} ET)", ""]
-    lines += insider_new_lines(results)
+    k8_new = (k8_event_lines(results, only_new=True, tiers=("urgent", "important"))
+              if k8_meta is not None and k8_has_alert(results) else [])
+    ins_new = insider_new_lines(results)
+    if k8_new and not ins_new:
+        lines = [f"# 重大事件 8-K — {d} 晚间 ({now_et:%H:%M} ET)", ""]
+        lines += k8_new + k8_status_lines(results, k8_meta)
+        lines += ["", K8_FOOTER]
+        return "\n".join(lines)
+    if k8_new:
+        lines = [f"# 晚间 SEC 申报 — {d} ({now_et:%H:%M} ET)", "",
+                 "## 内部人买入", ""]
+    else:
+        lines = [f"# 内部人买入 — {d} 晚间 ({now_et:%H:%M} ET)", ""]
+    lines += ins_new
     lines += insider_status_lines(results, meta)
     digest = [insider_digest_line(r["symbol"], r["insider"]["summary"], _live_zone(r))
               for r in results
@@ -3496,7 +3663,14 @@ def render_insider_evening(results, meta, now_et) -> str:
               f"> SEC 每天美东 22:00 停止收件, 以上是今天新收到的公开市场买入 "
               f"(单笔或同一人同一周合计 ≥{usd_short(insider.FLOOR_USD)}, 已剔除员工"
               "购股计划和私募/认购)。明早开盘报告不再重复。只做参考, 不影响任何信号和票据。"]
+    if k8_new:
+        lines += ["", "## 重大事件 8-K", ""] + k8_new + k8_status_lines(results, k8_meta)
+        lines += ["", K8_FOOTER]
     return "\n".join(lines)
+
+
+def k8_has_alert(results) -> bool:
+    return any(filings8k.has_alert(r.get("8k")) for r in results)
 
 
 def run_insider_check(args, now_et: datetime) -> int:
@@ -3529,27 +3703,43 @@ def run_insider_check(args, now_et: datetime) -> int:
             r["zone_invalid"] = why
         results.append(r)
 
-    meta = attach_insider(results, tickers, hist, now_et.date())
+    client = sec_client()
+    meta = attach_insider(results, tickers, hist, now_et.date(), client=client)
     print(f"insider {d} {now_et:%H:%M} ET — {len(stocks)} tickers, "
           f"{meta.get('requests', 0)} SEC 请求"
           + ("" if meta.get("enabled") else f" (未启用: {meta.get('reason')})"))
+    # 8-K 与内部人共用这次的 submissions —— 只多出几份正文请求
+    k8_meta = None
+    if not getattr(args, "no_8k", False):   # 测试里手搓的 Namespace 没这个键
+        k8_meta = attach_8k(results, tickers, now_et.date(), client=client)
+        print(f"8-K: {k8_meta.get('requests', 0)} SEC 请求"
+              + ("" if k8_meta.get("enabled") else f" (未启用: {k8_meta.get('reason')})"))
     hits = [r["symbol"] for r in results if (r.get("insider") or {}).get("new")]
-    if not hits:
-        for line in insider_status_lines(results, meta):
+    k8_hits = {lv: [r["symbol"] for r in results
+                    if any(e["tier"] == lv for e in (r.get("8k") or {}).get("new", []))]
+               for lv in ("urgent", "important")}
+    if not hits and not any(k8_hits.values()):
+        for line in insider_status_lines(results, meta) + k8_status_lines(results, k8_meta):
             print(line)
-        print("no new insider buys — skip")
+        print("no new insider buys / 8-K alerts — skip")
         return SKIP
 
     report_path = REPORTS / f"{d}-insider{'-manual' if manual else ''}.md"
-    report = render_insider_evening(results, meta, now_et)
+    report = render_insider_evening(results, meta, now_et, k8_meta)
     REPORTS.mkdir(exist_ok=True)
     report_path.write_text(report + "\n", encoding="utf-8")
     print(report)
     print(f"\nREPORT {report_path}")
     if not args.email:
         return 0            # 没发信就不算报过, 明早开盘报告照常报
-    subject = (f"[watchlist] {d} 内部人买入 — {', '.join(hits)}"
-               + (" manual" if manual else ""))
+    if any(k8_hits.values()):
+        parts = ([f"内部人买入 {', '.join(hits)}"] if hits else []) + [
+            f"8-K{filings8k.TIER_MARK[lv]} {', '.join(syms)}"
+            for lv, syms in k8_hits.items() if syms]
+        subject = f"[watchlist] {d} 晚间 SEC — " + " · ".join(parts)
+    else:
+        subject = f"[watchlist] {d} 内部人买入 — {', '.join(hits)}"
+    subject += " manual" if manual else ""
     try:
         send_email_report(report_path, subject)
         _sent_marker(report_path).write_text(now_et.isoformat(), encoding="utf-8")
@@ -3563,7 +3753,21 @@ def run_insider_check(args, now_et: datetime) -> int:
             insider.mark_seen(meta, now_et.date(), DATA)
         except OSError as e:
             print(f"  insider: 记录已报过失败 ({e}) — 明早会重报", file=sys.stderr)
+        # 只记邮件里报过的 🔴/🟠; ⚪ 没进邮件, 留给明早开盘报告带 🆕 出
+        if k8_meta is not None and any(k8_hits.values()):
+            try:
+                filings8k.mark_seen(_only_alerts(k8_meta), now_et.date(), DATA)
+            except OSError as e:
+                print(f"  8-K: 记录已报过失败 ({e}) — 明早会重报", file=sys.stderr)
     return 0
+
+
+def _only_alerts(k8_meta: dict) -> dict:
+    """k8_meta 里每只的 new 只留 🔴/🟠 (晚间邮件只报了这些)。"""
+    return {"by_symbol": {
+        s_: {**info, "new": [e for e in info.get("new", [])
+                             if e["tier"] in ("urgent", "important")]}
+        for s_, info in k8_meta.get("by_symbol", {}).items()}}
 
 
 def fmt(x, spec=".2f", suffix=""):
@@ -3858,7 +4062,7 @@ def zone_position(close: float, zone) -> str:
 
 def render_close(results, regime, ivdf, now_et, insider_meta=None,
                  revisions_meta=None, mnav_meta=None, shortside_meta=None,
-                 btcratio_meta=None) -> str:
+                 btcratio_meta=None, k8_meta=None) -> str:
     d = now_et.strftime("%Y-%m-%d")
     lines = [f"# 左右侧 watchlist 扫描 — {d} 尾盘 "
              f"({now_et:%H:%M} ET)", ""]
@@ -3906,6 +4110,7 @@ def render_close(results, regime, ivdf, now_et, insider_meta=None,
         "上沿X%(等回落), 区内 = 可接货, 破下沿 = 检查论点。",
         ""]
     lines += insider_block(results, insider_meta)
+    lines += k8_block(results, k8_meta)
     lines += revisions_block(results, revisions_meta)
     lines += mnav_block(mnav_meta)
     lines += btcratio_block(btcratio_meta)
@@ -4047,7 +4252,7 @@ def render_close(results, regime, ivdf, now_et, insider_meta=None,
 
 def render_open(results, regime, now_et, s: dict, insider_meta=None,
                 revisions_meta=None, mnav_meta=None, shortside_meta=None,
-                btcratio_meta=None) -> str:
+                btcratio_meta=None, k8_meta=None) -> str:
     d = now_et.strftime("%Y-%m-%d")
     lines = [f"# 开盘异动 — {d} ({now_et:%H:%M} ET)", ""]
     lines += regime_block(regime)
@@ -4093,6 +4298,11 @@ def render_open(results, regime, now_et, s: dict, insider_meta=None,
     lines += alerts or [("- 无异动 (gap/波动/价值区/财报/内部人买入 均未触发)"
                          if insider_meta is not None else
                          "- 无异动 (gap/波动/价值区/财报 均未触发)")]
+    # 8-K 紧跟异动列表单独成节: 近 7 天每天都可能有 ⚪, 混进异动列表"无异动"就
+    # 永远不出了; 盘前受理的 (约三成) 只有开盘报告能第一时间接上
+    k8 = k8_block(results, k8_meta)
+    if k8:
+        lines += [""] + k8[:-1]
     # 空头面紧跟市场状态 (这里市场状态下面就是异动列表, 不能插在两者之间, 否则异动会
     # 落进空头面的标题下)。和修正段一样单独成节、不进异动列表
     ss = shortside_block(results, shortside_meta, now_et.date())
@@ -4140,6 +4350,7 @@ _MARK_COLORS = {
     "🔵": ("#eff6ff", "#2563eb"),   # CSP 票 — 蓝
     "👀": ("#f5f3ff", "#7c3aed"),   # 关注 — 紫
     "🆕": ("#ecfeff", "#0891b2"),   # 内部人买入新申报 — 青
+    "🟠": ("#fffbeb", "#d97706"),   # 重要 8-K — 琥珀
 }
 
 
@@ -4604,6 +4815,8 @@ def main() -> int:
                     help="email the report after writing it (SCAN_SMTP_* env)")
     ap.add_argument("--no-insider", action="store_true",
                     help="skip SEC Form 4 insider-buy fetch")
+    ap.add_argument("--no-8k", action="store_true",
+                    help="skip SEC 8-K material-event fetch (filings8k.py)")
     ap.add_argument("--no-revisions", action="store_true",
                     help="skip Yahoo analyst EPS-revision fetch")
     ap.add_argument("--no-mnav", action="store_true",
@@ -4687,12 +4900,23 @@ def main() -> int:
 
     # 内部人买入: 两个模式都拉 (新申报哪次扫描先看到就哪次报), 顺序请求遵守
     # SEC 限速; 缓存后每次只有十几个请求。"已报过"在报告写盘后才记 (见下)
+    client = sec_client()
     insider_meta = None
     if not args.no_insider:
-        insider_meta = attach_insider(results, tickers, hist, now_et.date())
+        insider_meta = attach_insider(results, tickers, hist, now_et.date(),
+                                      client=client)
         print(f"  insider: {insider_meta.get('requests', 0)} SEC 请求"
               + ("" if insider_meta.get("enabled")
                  else f" (未启用: {insider_meta.get('reason')})"))
+
+    # 非业绩 8-K: 两个模式都拉, 与内部人共用 client (submissions 已在手, 只多几份
+    # 正文)。要在渲染之前: 🔴 的"开仓前先读原文"是加在 notes 里的
+    k8_meta = None
+    if not args.no_8k:
+        k8_meta = attach_8k(results, tickers, now_et.date(), client=client)
+        print(f"  8-K: {k8_meta.get('requests', 0)} SEC 请求"
+              + ("" if k8_meta.get("enabled")
+                 else f" (未启用: {k8_meta.get('reason')})"))
 
     # 分析师预期修正: 两个模式都拉 (报告都有这一段), 只有个股 (ETF/指数没有)
     revisions_meta = None
@@ -4775,10 +4999,12 @@ def main() -> int:
             if _n:
                 print(f"  journal: +{_n} 条推荐记录 -> {JOURNAL.name}")
         report = render_close(results, regime, ivdf, now_et, insider_meta,
-                              revisions_meta, mnav_meta, shortside_meta, btcratio_meta)
+                              revisions_meta, mnav_meta, shortside_meta, btcratio_meta,
+                              k8_meta)
     else:
         report = render_open(results, regime, now_et, settings, insider_meta,
-                             revisions_meta, mnav_meta, shortside_meta, btcratio_meta)
+                             revisions_meta, mnav_meta, shortside_meta, btcratio_meta,
+                             k8_meta)
 
     REPORTS.mkdir(exist_ok=True)
     report_path.write_text(report + "\n", encoding="utf-8")
@@ -4790,6 +5016,11 @@ def main() -> int:
         except OSError as e:
             print(f"  insider: 记录已报过失败 ({e}) — 下次扫描会重报",
                   file=sys.stderr)
+    if k8_meta and k8_meta.get("enabled") and not manual:
+        try:
+            filings8k.mark_seen(k8_meta, now_et.date(), DATA)
+        except OSError as e:
+            print(f"  8-K: 记录已报过失败 ({e}) — 下次扫描会重报", file=sys.stderr)
     latest = {
         "mode": mode, "generated_et": now_et.isoformat(), "regime": regime,
         "results": [{k: v for k, v in r.items() if k != "cfg"} for r in results],

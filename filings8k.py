@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""非业绩 8-K 重大事件提醒 — 取数 / 分级 / 正文摘要.
+
+只做提示, 不进状态机/门控/票据 (同 insider.py)。2026-11-16 用户拍板的默认:
+  1. 只提示; 🔴 只在票据旁加一句"开仓前先读原文", 不暂停开仓。
+  2. 7.01 / 8.01 只列一句正文摘要, 不触发晚间邮件 —— 光看 item 分不出
+     回购/发债 和 产品新闻稿, 按正文分级要 LLM, droplet 上没有。
+  3. 外国发行人的 6-K (TSM) 没有 item 编号, 第一版不覆盖, 报告里写一行。
+
+分级 (item 是 SEC 8-K 表格的条目号, submissions JSON 的 items 字段直接给):
+  🔴 紧急  1.03 破产 · 2.04 债务加速到期 · 2.06 减值 · 3.01 退市/不符合上市标准 ·
+           4.01 换审计师 · 4.02 以前的财报不可依赖 · 5.01 控制权变更 ·
+           5.02 里 CEO / CFO 离任 (读正文判断)
+  🟠 重要  1.01 / 1.02 重大协议签订/终止 · 2.01 并购/处置完成 · 2.03 新增债务 ·
+           2.05 重组/裁员 · 3.02 未登记增发 · 3.03 股东权利变更 · 5.02 其他高管/董事变动
+  ⚪ 摘要  7.01 Reg FD · 8.01 其他事项 —— 报告里一句正文, 不发邮件
+  不显示   2.02 业绩 (财报日历 + sec-filing-downloader 已覆盖) · 5.07 投票结果 ·
+           只有 9.01 附件 · 5.03 章程 等其余条目
+
+2026-11-16 实测 watchlist 16 只个股近 365 天: 8-K 共 247 份, 2.02 有 65 次、
+7.01/8.01 二百多次 (MSTR 一家 70 份, 几乎全是每周 BTC 买入公告 —— watchlist.toml
+里 mute_8k 屏蔽, mNAV 模块已经在用这些数), 🔴 那一档一次都没出现。约 59% 在美东
+收盘后受理、28% 在开盘前 —— 晚间 22:15 ET 那次检查能接住大头, 次日开盘报告兜底。
+
+数据源 (与 insider.py 共用 SecClient / 代码表 / 同一份 submissions):
+  - https://data.sec.gov/submissions/CIK##########.json   (items / 受理时间)
+  - https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/{doc}  (8-K 正文, 只在要摘要时拉)
+
+命令行:
+    SEC_EMAIL=you@example.com .venv/bin/python filings8k.py [SOFI MSTR ...]
+"""
+from __future__ import annotations
+
+import html
+import re
+import sys
+import urllib.error
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import insider
+from insider import SecClient, SecUnavailable, _load_json, _save_json
+
+ET = ZoneInfo("America/New_York")
+
+DOC_URL = insider.DOC_URL
+SUBMISSIONS_URL = insider.SUBMISSIONS_URL
+
+URGENT_ITEMS = {
+    "1.03": "破产/接管",
+    "2.04": "债务加速到期",
+    "2.06": "资产减值",
+    "3.01": "退市/不符合上市标准",
+    "4.01": "更换审计师",
+    "4.02": "以前的财报不可依赖",
+    "5.01": "控制权变更",
+}
+IMPORTANT_ITEMS = {
+    "1.01": "签订重大协议",
+    "1.02": "终止重大协议",
+    "2.01": "并购/处置完成",
+    "2.03": "新增直接债务",
+    "2.05": "重组/裁员",
+    "3.02": "未登记增发",
+    "3.03": "股东权利变更",
+    "5.02": "高管/董事变动",
+}
+HEADLINE_ITEMS = {
+    "7.01": "Reg FD 披露",
+    "8.01": "其他事项",
+}
+TIER_ORDER = {"urgent": 0, "important": 1, "headline": 2}
+TIER_MARK = {"urgent": "🔴", "important": "🟠", "headline": "⚪"}
+ITEM_RE = re.compile(r"^\d\.\d\d$")
+
+FORMS = ("8-K", "8-K/A")
+FOREIGN_FORMS = ("6-K", "6-K/A", "20-F", "40-F")
+WINDOW_DAYS = 7             # 报告里列近 7 天的; 新申报也只认 7 天内的
+FETCH_LOOKBACK_DAYS = 10    # 按申报日拉正文: 窗口 + 周末/假日余量
+MAX_FETCH_PER_RUN = 40      # 单次运行最多拉多少份正文 (首次跑约 5-10 份)
+MAX_CONSECUTIVE_FAILS = 3
+SNIPPET_CHARS = 220
+CACHE_KEEP_DAYS = 60
+SEEN_KEEP_DAYS = 60
+PARSE_VERSION = 3          # 改了 item_sections 的切法就加 1, 旧缓存自动重拉
+
+CACHE_NAME = "8k_cache.json"
+SEEN_NAME = "8k_seen.json"
+
+# 5.02 里 CEO / CFO 离任 -> 升 🔴。离任动词和 CEO/CFO 必须在**同一句**里:
+# 2026-11-16 用近 150 天真实申报校过 —— 按整段判, 6 条命中里 4 条是误报
+# (首席会计官退休、正文另一句提到 CFO / 新董事履历里"曾任某公司 CEO" /
+# CFO 卸下兼任的会计官 / CEO 交接后补报薪酬); 按句判只剩 NVDA (CEO 辞职)
+# 和 MSTR (CFO 辞职) 两条真的
+_DEPART_RE = re.compile(
+    r"\bresign|\bretire|\bdepart|\bterminat|\bstep(?:s|ped|ping)?\s+down"
+    r"|\bwill\s+not\s+stand|\bseparat(?:e|ion)\s+from", re.I)
+_CXO_RE = re.compile(r"chief\s+executive|chief\s+financial|\bCEO\b|\bCFO\b", re.I)
+
+# 官方条目标题 —— 摘要前去掉 (公司写法有出入: 大小写、"Material Agreement"
+# 少个 Definitive, 所以按词表匹配, 不按全文)
+ITEM_TITLES = {
+    "1.01": "Entry into a Material Definitive Agreement",
+    "1.02": "Termination of a Material Definitive Agreement",
+    "1.03": "Bankruptcy or Receivership",
+    "2.01": "Completion of Acquisition or Disposition of Assets",
+    "2.03": "Creation of a Direct Financial Obligation or an Obligation under an "
+            "Off-Balance Sheet Arrangement of a Registrant",
+    "2.04": "Triggering Events That Accelerate or Increase a Direct Financial "
+            "Obligation or an Obligation under an Off-Balance Sheet Arrangement",
+    "2.05": "Costs Associated with Exit or Disposal Activities",
+    "2.06": "Material Impairments",
+    "3.01": "Notice of Delisting or Failure to Satisfy a Continued Listing Rule "
+            "or Standard; Transfer of Listing",
+    "3.02": "Unregistered Sales of Equity Securities",
+    "3.03": "Material Modification to Rights of Security Holders",
+    "4.01": "Changes in Registrant's Certifying Accountant",
+    "4.02": "Non-Reliance on Previously Issued Financial Statements or a Related "
+            "Audit Report or Completed Interim Review",
+    "5.01": "Changes in Control of Registrant",
+    "5.02": "Departure of Directors or Certain Officers; Election of Directors; "
+            "Appointment of Certain Officers; Compensatory Arrangements of Certain Officers",
+    "7.01": "Regulation FD Disclosure",
+    "8.01": "Other Events",
+}
+
+# 套话句: 7.01 几乎每份都有"本条及附件 99.1 不视为已提交 (Section 18)..."。
+# 两档: 硬套话一律去掉; "附件 99.x 随附"那句只在还有别的句子时才去掉 ——
+# COHR 的 7.01 除了"业绩说明会幻灯片作为 99.2 附上"就没别的话了
+_BOILER_RE = re.compile(
+    r"Section\s+18|incorporated\s+by\s+reference|shall\s+not\s+be\s+deemed"
+    r"|forward[- ]looking", re.I)
+_EXHIBIT_RE = re.compile(
+    r"(?:is|are)\s+(?:being\s+)?furnished|attached\s+(?:hereto\s+)?as\s+Exhibit"
+    r"|filed\s+(?:herewith\s+)?as\s+Exhibit", re.I)
+HEADING_CHARS = 60          # 短于这个的"句子"多半是小标题 ("CFO Transition;"), 并入下一句
+_ABBR = {"inc", "corp", "co", "ltd", "mr", "ms", "mrs", "dr", "no", "jr", "sr",
+         "st", "llc", "plc", "u.s", "n.a", "l.p", "vs", "etc", "approx"}
+
+
+# --------------------------------------------------------------------------
+# Parsing (pure)
+# --------------------------------------------------------------------------
+
+_TAG_RE = re.compile(r"<(script|style)\b.*?</\1\s*>|<[^>]+>", re.I | re.S)
+_WS_RE = re.compile(r"\s+")
+_ITEM_HEAD_RE = re.compile(r"\bItem\s*(\d)\s*\.\s*(\d\d)\b\.?", re.I)
+_END_RE = re.compile(r"\bSIGNATURES?\b|\bForward[- ]Looking\s+Statements\b")
+
+
+def html_text(raw: bytes) -> str:
+    """8-K 正文 (HTML / iXBRL) -> 单行纯文本。不引第三方解析库: 只要文字。"""
+    s = raw.decode("utf-8", errors="replace")
+    s = _TAG_RE.sub(" ", s)
+    return _WS_RE.sub(" ", html.unescape(s)).strip()
+
+
+def _inline_ref(text: str, start: int) -> bool:
+    """"this Item 7.01" / "under Item 2.03" —— 前一个词小写开头 = 句中引用,
+    不是条目标题 (标题前面是复选框 ☐、句号或另一段的结尾)。RKLB 的 7.01
+    就是这样被切成了"…and in Exhibit 99.1 is not being filed…"套话。"""
+    m = re.search(r"([^\s]+)\s*$", text[max(0, start - 40):start])
+    if not m:
+        return False
+    prev = m.group(1)
+    # "…any such filing. Item 8.01" —— 前一句以小写词结尾, 但有句号 = 新标题
+    return prev[0].islower() and prev[-1] not in ".;:"
+
+
+def item_sections(text: str) -> dict[str, str]:
+    """{'5.02': 这一条下面的正文, ...}。
+
+    同一个 item 号出现多次 (目录、交叉引用 "see Item 2.03 above") 时取最长
+    那段 —— 真正的正文段落总比引用长。每段截到下一个 Item 标题 / 签名为止。"""
+    heads = [m for m in _ITEM_HEAD_RE.finditer(text)
+             if not _inline_ref(text, m.start())]
+    out: dict[str, str] = {}
+    for k, m in enumerate(heads):
+        num = f"{m.group(1)}.{m.group(2)}"
+        end = heads[k + 1].start() if k + 1 < len(heads) else len(text)
+        body = text[m.end():end]
+        stop = _END_RE.search(body)
+        if stop:
+            body = body[:stop.start()]
+        body = body.strip(" .:-—–")
+        if len(body) > len(out.get(num, "")):
+            out[num] = body
+    return out
+
+
+def strip_title(body: str, item: str) -> str:
+    """去掉开头的官方条目标题 ("Other Events." / "Departure of Directors or …")。
+
+    按标题的词表逐词吃 (每个词最多用标题里出现的次数, 不分大小写, 跳过标点),
+    遇到不在词表里的词或标题后的句号就停 —— 公司写法有出入也能去干净, 又
+    不会把正文第一句 "On November 11, …" 吃掉。"""
+    title = ITEM_TITLES.get(item)
+    if not title:
+        return body
+    budget: dict[str, int] = {}
+    for w in re.findall(r"[A-Za-z'’-]+", title):
+        budget[w.lower()] = budget.get(w.lower(), 0) + 1
+    pos = matched = 0
+    for m in re.finditer(r"[A-Za-z'’-]+|\S", body):
+        tok = m.group()
+        if tok[0].isalpha():
+            k = tok.lower()
+            if budget.get(k, 0) <= 0:
+                break
+            budget[k] -= 1
+            matched += 1
+            pos = m.end()
+        elif tok in ".;:,-—–":
+            pos = m.end()
+            if tok == "." and matched >= 2:
+                break
+        else:
+            break
+    return body[pos:].lstrip(" .;:,-—–") if matched >= 2 else body
+
+
+def sentences(text: str) -> list[str]:
+    """按句号/分号切句; 人名缩写 ("Emma N.")、Inc. / Mr. 之类不算句末。"""
+    out, start = [], 0
+    for m in re.finditer(r"[.;]\s+(?=[(“\"A-Z0-9•])", text):
+        w = re.search(r"([A-Za-z.]+)$", text[start:m.start()])
+        word = (w.group(1) if w else "").lower().strip(".")
+        if len(word) == 1 or word in _ABBR:
+            continue
+        out.append(text[start:m.start() + 1].strip())
+        start = m.end()
+    tail = text[start:].strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+def snippet(body: str, item: str = "", n: int = SNIPPET_CHARS) -> str:
+    """正文的头一两句 (去标题、去套话), 不超过 n 字符。"""
+    sents = [s for s in sentences(strip_title(body, item)) if not _BOILER_RE.search(s)]
+    sents = [s for s in sents if not _EXHIBIT_RE.search(s)] or sents
+    acc = ""
+    for s in sents:
+        if len(acc) < HEADING_CHARS:
+            acc = f"{acc} {s}".strip()
+        elif len(acc) + 1 + len(s) <= n:
+            acc += " " + s
+        else:
+            break
+    if len(acc) <= n:
+        return acc
+    cut = acc[:n]
+    sp = cut.rfind(" ")
+    return (cut[:sp] if sp > n * 0.6 else cut).rstrip(" ,;:") + "…"
+
+
+def cxo_departure(body: str) -> bool:
+    """同一句里既有离任动词, 又有 CEO/CFO。"""
+    return any(_DEPART_RE.search(s) and _CXO_RE.search(s)
+               for s in sentences(body))
+
+
+def parse_items(raw: str, mute=()) -> list[str]:
+    return [x.strip() for x in (raw or "").split(",")
+            if x.strip() and x.strip() not in mute]
+
+
+def classify(items: list[str], sections: dict[str, str] | None) -> dict | None:
+    """-> {"tier", "labels": [(item, 中文名, 级别)], "cxo": bool} 或 None (不显示)。
+
+    sections=None = 正文没取到: 5.02 没法判断 CEO/CFO, 按 🟠 处理并由调用方
+    标"正文未取到"。"""
+    labels = []
+    cxo = False
+    for it in items:
+        if it in URGENT_ITEMS:
+            labels.append((it, URGENT_ITEMS[it], "urgent"))
+        elif it == "5.02":
+            cxo = bool(sections) and cxo_departure(sections.get("5.02", ""))
+            labels.append((it, "CEO/CFO 离任" if cxo else IMPORTANT_ITEMS[it],
+                           "urgent" if cxo else "important"))
+        elif it in IMPORTANT_ITEMS:
+            labels.append((it, IMPORTANT_ITEMS[it], "important"))
+        elif it in HEADLINE_ITEMS:
+            labels.append((it, HEADLINE_ITEMS[it], "headline"))
+    if not labels:
+        return None
+    tier = min((lv for _i, _n, lv in labels), key=TIER_ORDER.__getitem__)
+    return {"tier": tier, "labels": labels, "cxo": cxo}
+
+
+def pick_snippet(labels, sections: dict[str, str] | None) -> str:
+    """优先最高级别那条 item 的正文; 都没有正文 = ''。"""
+    if not sections:
+        return ""
+    for it, _n, _lv in sorted(labels, key=lambda x: TIER_ORDER[x[2]]):
+        body = sections.get(it)
+        if body:
+            s = snippet(body, it)
+            if s:
+                return s
+    return ""
+
+
+def accepted_et(raw: str) -> str:
+    """'2026-10-27T11:02:59.000Z' (UTC) -> '10-27 07:02 ET'。解析失败 = ''。"""
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(ET)
+    except (ValueError, AttributeError):
+        return ""
+    return f"{dt:%m-%d %H:%M} ET"
+
+
+def timing_label(raw: str) -> str:
+    """盘前 / 盘中 / 盘后 —— 决定价格反应在哪个交易日。"""
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(ET)
+    except (ValueError, AttributeError):
+        return ""
+    hm = dt.hour * 60 + dt.minute
+    if hm < 9 * 60 + 30:
+        return "盘前"
+    if hm < 16 * 60:
+        return "盘中"
+    return "盘后"
+
+
+# --------------------------------------------------------------------------
+# Persistence
+# --------------------------------------------------------------------------
+
+def prune_cache(cache: dict, today: date, keep_days: int | None = None) -> dict:
+    cut = (today - timedelta(days=keep_days or CACHE_KEEP_DAYS)).isoformat()
+    return {k: v for k, v in cache.items() if v.get("filed", "") >= cut}
+
+
+def prune_seen(seen: dict, today: date, keep_days: int = SEEN_KEEP_DAYS) -> dict:
+    cut = (today - timedelta(days=keep_days)).isoformat()
+    return {k: v for k, v in seen.items() if v >= cut}
+
+
+# --------------------------------------------------------------------------
+# Fetch
+# --------------------------------------------------------------------------
+
+def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
+               mute=()) -> tuple[list[dict], dict]:
+    """一个发行人近 WINDOW_DAYS 天、要显示的 8-K (新的在前).
+
+    -> (events, status); status = {"missing": 正文没拉到的份数,
+    "foreign": 窗口内只有 6-K/20-F 没有 8-K (外国发行人, 本模块不覆盖)}。"""
+    subs = client.get_json(SUBMISSIONS_URL.format(cik=cik))
+    rec = subs["filings"]["recent"]
+    start = (today - timedelta(days=WINDOW_DAYS)).isoformat()
+    fstart = (today - timedelta(days=365)).isoformat()
+    n = len(rec["form"])
+    col = lambda k, i, d="": (rec.get(k) or [d] * n)[i]
+    any_8k = any(f in FORMS and rec["filingDate"][i] >= fstart
+                 for i, f in enumerate(rec["form"]))
+    any_foreign = any(f in FOREIGN_FORMS and rec["filingDate"][i] >= fstart
+                      for i, f in enumerate(rec["form"]))
+    events, missing, fails = [], 0, 0
+    for i, form in enumerate(rec["form"]):
+        filed = rec["filingDate"][i]
+        if form not in FORMS or filed < start:
+            continue
+        items = parse_items(col("items", i), mute)
+        if classify(items, {}) is None:
+            continue            # 2.02 / 5.07 / 只有 9.01 / 被 mute 掉的 —— 不拉正文
+        acc = rec["accessionNumber"][i]
+        doc = col("primaryDocument", i)
+        url = DOC_URL.format(cik=cik, acc=acc.replace("-", ""), doc=doc) if doc else ""
+        ent = cache.get(acc)
+        if ent is None or ent.get("v") != PARSE_VERSION:
+            ent = None
+            if doc and budget[0] > 0:
+                budget[0] -= 1
+                try:
+                    secs = item_sections(html_text(client.get(url)))
+                    ent = {"v": PARSE_VERSION, "filed": filed,
+                           "sections": {k: v[:4000] for k, v in secs.items()}}
+                    cache[acc] = ent
+                    fails = 0
+                except (urllib.error.URLError, TimeoutError, OSError) as e:
+                    fails += 1
+                    if fails >= MAX_CONSECUTIVE_FAILS:
+                        raise SecUnavailable(f"连续 {fails} 份 8-K 正文取数失败") from e
+            if ent is None:
+                missing += 1
+        secs = ent["sections"] if ent else None
+        cls = classify(items, secs)
+        events.append({
+            "acc": acc, "form": form, "filed": filed,
+            "accepted": accepted_et(col("acceptanceDateTime", i)),
+            "timing": timing_label(col("acceptanceDateTime", i)),
+            "items": items, "url": url, "amend": form.endswith("/A"),
+            "tier": cls["tier"], "labels": cls["labels"], "cxo": cls["cxo"],
+            "snippet": pick_snippet(cls["labels"], secs),
+            "body_missing": ent is None,
+        })
+    return events, {"missing": missing, "foreign": any_foreign and not any_8k}
+
+
+def new_events(events: list[dict], seen: dict) -> list[dict]:
+    return [e for e in events if e["acc"] not in seen]
+
+
+def run(symbols: list[str], today: date, *, data_dir: Path,
+        mutes: dict[str, list[str]] | None = None,
+        email: str | None = None, client=None) -> dict:
+    """scanner 的入口 -> {"enabled", "reason", "requests", "by_symbol": {sym: info}}.
+
+    info = {"cik", "events", "new", "missing", "foreign"} 或 {"error": "..."}。
+    取数失败不等于没有 8-K —— 失败的标的带 error, 报告必须写出来。这里只读
+    "已报过", 不写 —— 写由调用方在报告落盘 / 邮件发出之后调 mark_seen()。
+
+    client 可以和 insider.run 共用同一个 SecClient: 它在单次运行内缓存
+    submissions, 两个模块一份请求。"""
+    email = email or insider.sec_email()
+    if client is None:
+        if not email:
+            return {"enabled": False, "reason": "未配置 SEC_EMAIL",
+                    "requests": 0, "by_symbol": {}}
+        client = SecClient(email)
+    mutes = mutes or {}
+    req0 = client.requests
+    cache_path = data_dir / CACHE_NAME
+    cache = _load_json(cache_path, {})
+    seen = _load_json(data_dir / SEEN_NAME, {})
+    out: dict = {"enabled": True, "reason": None, "by_symbol": {}}
+    try:
+        ciks = insider.ticker_ciks(client, data_dir, symbols, today)
+    except Exception as e:      # noqa: BLE001 — 任何失败都只降级
+        out["by_symbol"] = {s: {"error": f"SEC 代码表取数失败: {e}"} for s in symbols}
+        out["requests"] = client.requests - req0
+        return out
+
+    budget = [MAX_FETCH_PER_RUN]
+    down: str | None = None
+    net_fails = 0
+    for sym in symbols:
+        if down:
+            out["by_symbol"][sym] = {"error": f"未尝试 ({down})"}
+            continue
+        cik = ciks.get(sym)
+        if cik is None:
+            out["by_symbol"][sym] = {"error": "SEC 代码表里没有这个代码"}
+            continue
+        try:
+            events, status = events_for(client, cik, today, cache, budget,
+                                        mute=tuple(mutes.get(sym) or ()))
+        except SecUnavailable as e:
+            down = str(e)
+            out["by_symbol"][sym] = {"error": down}
+            continue
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            net_fails += 1
+            out["by_symbol"][sym] = {"error": f"取数失败: {type(e).__name__}: {e}"}
+            if net_fails >= MAX_CONSECUTIVE_FAILS:
+                down = f"连续 {net_fails} 个标的连不上 SEC"
+            continue
+        except Exception as e:  # noqa: BLE001
+            out["by_symbol"][sym] = {"error": f"取数失败: {type(e).__name__}: {e}"}
+            continue
+        net_fails = 0
+        out["by_symbol"][sym] = {"cik": cik, "events": events,
+                                 "new": new_events(events, seen), **status}
+
+    _save_json(cache_path, prune_cache(cache, today))
+    out["requests"] = client.requests - req0
+    return out
+
+
+def has_alert(info: dict | None) -> bool:
+    """新申报里有 🔴/🟠 —— 晚间检查只为这些发信。"""
+    return any(e["tier"] in ("urgent", "important")
+               for e in (info or {}).get("new", []))
+
+
+def mark_seen(out: dict, today: date, data_dir: Path) -> int:
+    """把 run() 标出的新申报记为"已报过" -> 新记的份数。必须在报告写盘 (晚间:
+    邮件发出) 之后调; 手工运行不调。同 insider.mark_seen。"""
+    seen_path = data_dir / SEEN_NAME
+    seen = _load_json(seen_path, {})
+    stamp, n = today.isoformat(), 0
+    for info in out.get("by_symbol", {}).values():
+        for e in info.get("new", []):
+            if e["acc"] not in seen:
+                seen[e["acc"]] = stamp
+                n += 1
+    _save_json(seen_path, prune_seen(seen, today))
+    return n
+
+
+# --------------------------------------------------------------------------
+# Rendering (scanner 和 CLI 共用)
+# --------------------------------------------------------------------------
+
+def event_line(sym: str, e: dict, new: bool = False) -> str:
+    mark = TIER_MARK[e["tier"]]
+    labels = " · ".join(f"{it} {name}" for it, name, _lv in e["labels"])
+    # 级别标记放行首: 邮件 HTML 按行首标记给卡片上色 (scanner._MARK_COLORS)
+    head = (f"- {mark} {'🆕 ' if new else ''}**{sym}** {e['form']}"
+            f"{' (修正)' if e['amend'] else ''}: {labels}")
+    when = e["accepted"] or e["filed"][5:]
+    tail = f" · {when}" + (f" {e['timing']}" if e["timing"] else "")
+    line = head + tail
+    if e["snippet"]:
+        line += f" — {e['snippet']}"
+    elif e["body_missing"]:
+        line += " — 正文未取到" + ("(没法判断是否 CEO/CFO 离任)" if "5.02" in e["items"] else "")
+    if e["url"]:
+        line += f" [原文]({e['url']})"
+    return line
+
+
+def _usage() -> str:
+    return __doc__.split("命令行:")[1].strip()
+
+
+def main(argv: list[str]) -> int:
+    import tomllib
+    email = insider.sec_email()
+    if not email:
+        print("需要 SEC_EMAIL 环境变量 (SEC 要求 User-Agent 带联系邮箱)\n" + _usage())
+        return 2
+    base = Path(__file__).resolve().parent
+    with open(base / "watchlist.toml", "rb") as f:
+        raw = tomllib.load(f)
+    cfgs = {k.upper(): v for k, v in raw.get("tickers", {}).items()}
+    syms = [s.upper() for s in argv] or [s for s, c in cfgs.items()
+                                         if c.get("kind", "stock") == "stock"]
+    mutes = {s: cfgs.get(s, {}).get("mute_8k", []) for s in syms}
+    today = datetime.now(ET).date()
+    out = run(syms, today, data_dir=base / "data", mutes=mutes, email=email)
+    print(f"{len(syms)} 只, {out['requests']} 次 SEC 请求, 近 {WINDOW_DAYS} 天:")
+    for sym in syms:
+        info = out["by_symbol"].get(sym, {})
+        if info.get("error"):
+            print(f"- ⚠️ {sym}: {info['error']}")
+            continue
+        if info.get("foreign"):
+            print(f"- {sym}: 外国发行人 (交 6-K), 不覆盖")
+        new = {e["acc"] for e in info.get("new", [])}
+        for e in info.get("events", []):
+            print(event_line(sym, e, e["acc"] in new))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
