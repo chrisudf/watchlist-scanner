@@ -8917,5 +8917,118 @@ class TestScannerOfferingSubject(unittest.TestCase):
                                                  ("8-K", "important"): ["SOFI"],
                                                  ("增发", "important"): ["RKLB", "HOOD"]})
 
+
+# ---------------------------------------------------------------------------
+# 未来 10 个交易日事件表 (calendar_events.py, 2026-11-29) — 只做提示
+# ---------------------------------------------------------------------------
+
+import calendar_events as ce  # noqa: E402
+
+
+def _ibkr_file(folder, name, options=(), stocks=()):
+    Path(folder, name).write_text(json.dumps({
+        "options": [{"symbol": f"{u} {e} {k} {r}", "underlying": u, "expiry": e,
+                     "strike": k, "right": r, "multiplier": 100.0, "quantity": q}
+                    for u, e, k, r, q in options],
+        "stocks": [{"symbol": s_, "quantity": q, "close_price": px} for s_, q, px in stocks]}),
+        encoding="utf-8")
+
+
+class TestCalendarEvents(unittest.TestCase):
+    H, HALF = sc.NYSE_HOLIDAYS, sc.NYSE_HALF_DAYS
+
+    def test_trading_days_skip_weekend_and_holiday(self):
+        days = ce.trading_days(date(2026, 11, 25), 3, self.H)   # 感恩节 11/26 休市
+        self.assertEqual(days, [date(2026, 11, 27), date(2026, 11, 30), date(2026, 12, 1)])
+
+    def test_opex_third_friday_and_holiday_shift(self):
+        self.assertEqual(ce.opex_date(2026, 12, self.H), date(2026, 12, 18))
+        # 2027-03-19 是第三个周五 (耶稣受难日是 3/26, 不影响)
+        self.assertEqual(ce.opex_date(2027, 3, self.H), date(2027, 3, 19))
+        # 第三个周五撞休市 (2026-06-19 六月节) -> 提前到周四
+        self.assertEqual(ce.opex_date(2026, 6, self.H), date(2026, 6, 18))
+
+    def test_market_events_window(self):
+        days = ce.trading_days(date(2026, 11, 28), 15, self.H)
+        ev = dict((d, t) for d, t in ce.market_events(days, self.H, self.HALF))
+        self.assertIn("非农", ev[date(2026, 12, 4)])
+        self.assertIn("FOMC", ev[date(2026, 12, 9)])
+        self.assertIn("SEP", ev[date(2026, 12, 9)])
+        self.assertIn("CPI", ev[date(2026, 12, 10)])
+        self.assertIn("四巫日", ev[date(2026, 12, 18)])
+        days = ce.trading_days(date(2026, 12, 20), 5, self.H)
+        texts = [t for _d, t in ce.market_events(days, self.H, self.HALF)]
+        self.assertTrue(any("半日市" in t for t in texts))     # 12/24
+        self.assertTrue(any("休市" in t for t in texts))       # 12/25
+
+    def test_coverage_warning_when_window_passes_hand_copied_schedule(self):
+        self.assertEqual(ce.coverage_warnings(ce.trading_days(date(2026, 11, 28), 10, self.H)), [])
+        w = ce.coverage_warnings(ce.trading_days(date(2027, 12, 20), 10, self.H))
+        self.assertTrue(any("CPI" in x for x in w) and any("FOMC" in x for x in w))
+
+    def test_holdings_expiries_and_early_assignment(self):
+        with tempfile.TemporaryDirectory() as d:
+            _ibkr_file(d, "U1.json", options=[("XYZ", "18DEC26", 40.0, "P", -3.0),
+                                              ("KO", "18DEC26", 60.0, "C", -1.0)],
+                       stocks=[("KO", 100.0, 71.5)])
+            _ibkr_file(d, "U2.json", options=[("XYZ", "18DEC26", 40.0, "P", -2.0)])
+            h = ce.load_holdings(d)
+        self.assertEqual(ce.held_symbols(h), {"XYZ", "KO"})
+        days = ce.trading_days(date(2026, 11, 28), 15, self.H)
+        (d18, text), = ce.expiry_events(h, days)
+        self.assertEqual(d18, date(2026, 12, 18))
+        self.assertIn("XYZ 40P 卖 put ×5", text)            # 两户合计
+        self.assertIn("KO 60C 卖 call ×1", text)
+        (dx, warn), = ce.early_assignment_warnings(h, {"KO": "2026-12-01"}, h["prices"])
+        self.assertEqual(dx, date(2026, 12, 1))
+        self.assertIn("**实值**", warn)
+        # 除息在 call 到期之后 = 不提醒
+        self.assertEqual(ce.early_assignment_warnings(h, {"KO": "2027-01-04"}, {}), [])
+
+    def test_holdings_missing_or_broken(self):
+        self.assertIsNone(ce.load_holdings(None))
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIn("error", ce.load_holdings(d))
+            Path(d, "U1.json").write_text("{not json", encoding="utf-8")
+            self.assertIn("error", ce.load_holdings(d))
+
+    def test_block(self):
+        info = {"KO": {"earnings": "2027-02-09", "exdiv": "2026-12-01"},
+                "ABC": {"earnings": "2026-12-10", "exdiv": None}}
+        lines = ce.block(date(2026, 11, 28), self.H, self.HALF, info,
+                         {"options": [], "stocks": {"ABC": 10.0}, "prices": {},
+                          "asof": "2026-11-29 09:27"}, failed=["NVDA"])
+        body = "\n".join(lines)
+        self.assertEqual(lines[0], "## 未来 10 个交易日 (11-30 → 12-11)")
+        self.assertIn("**12-01 周二** · KO 除息", body)
+        self.assertIn("ABC 财报 (持仓)", body)
+        self.assertNotIn("KO 财报", body)                    # 2/9 在窗口外
+        self.assertIn("财报/除息日没取到: NVDA", body)
+        self.assertIn("ibkr-portfolio 快照", body)
+        no_h = "\n".join(ce.block(date(2026, 11, 28), self.H, self.HALF, {}, None))
+        self.assertIn("没配 SCAN_IBKR_DIR", no_h)
+
+    def test_next_exdiv_only_future(self):
+        class Tk:
+            calendar = {"Ex-Dividend Date": date(2026, 12, 1)}
+        self.assertEqual(ce.next_exdiv(Tk(), date(2026, 11, 28)), "2026-12-01")
+        self.assertIsNone(ce.next_exdiv(Tk(), date(2026, 12, 2)))
+
+        class Bad:
+            @property
+            def calendar(self):
+                raise RuntimeError("404")
+        self.assertIsNone(ce.next_exdiv(Bad(), date(2026, 11, 28)))
+
+    def test_events_block_degrades_and_flag(self):
+        res = [{"symbol": "KO", "earnings": "", "exdiv": "2026-12-01", "tech": {"close": 70.0}}]
+        tickers = {"KO": dict(sc.TICKER_DEFAULTS)}
+        with mock_env("SCAN_IBKR_DIR", None):
+            body = "\n".join(sc.events_block(res, tickers, date(2026, 11, 28)))
+        self.assertIn("KO 除息", body)
+        with mock_attr(sc.calendar_events, "block", lambda *a, **k: 1 / 0):
+            body = "\n".join(sc.events_block(res, tickers, date(2026, 11, 28)))
+        self.assertIn("事件表异常", body)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

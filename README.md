@@ -69,6 +69,7 @@ launchd 每天在 8 个固定布里斯班时点触发 (23:45/00:45/01:30 开盘�
 .venv/bin/python scanner.py --mode close --force --no-mnav      # 不拉 StrategyTracker mNAV
 .venv/bin/python scanner.py --mode close --force --no-shortside # 不拉 FINRA 空头 / IBKR 借券费
 .venv/bin/python scanner.py --mode close --force --no-btcratio  # 不拉 COIN/BTC 比值
+.venv/bin/python scanner.py --mode close --force --no-events   # 不出未来 10 个交易日事件表
 .venv/bin/python insider.py SOFI HOOD                          # 单看内部人买入 (也用来预热缓存)
 .venv/bin/python filings8k.py NVDA MSTR                        # 单看近 7 天 8-K + 增发申报 (不记已报过)
 .venv/bin/python revisions.py MCD NVDA                         # 单看分析师预期修正 (不写快照)
@@ -452,6 +453,24 @@ watchlist 个股 (ETF/指数跳过) 近 7 天的**非业绩** 8-K, 按条目号�
 SOFI 12/5); 发债 38 份全是 ⚪。8-K 融资公告: 非 MSTR 的 64 份 7.01/8.01 里升了 7 份,
 全是真的融资 (HOOD、SOFI、RKLB 三次 ATM、GOOG、META 超额配售), 没有误升。合计每年约
 10 个晚上因为增发发信。增发不进 🔴, 不加票据提示。
+
+## 未来 10 个交易日事件表 (2026-11-29)
+
+尾盘报告在"概览"之后有一段"未来 10 个交易日", 按日列出 (只列有事的天):
+
+- **宏观**: FOMC 决议 (14:00 ET, 标 SEP)、CPI、非农 (08:30 ET)。日程手抄在
+  `calendar_events.py` 顶部 (Fed / BLS 官网, 2026-11-29 读), 录到 2027-11 / 2027-12;
+  窗口超出时报告里会出 ⚠️ 提醒去官网补。FOMC 2027 的会期在上一次会议确认前是暂定。
+- **期权到期**: 月度 OPEX (第三个周五, 休市提前一天)、四巫日 (3/6/9/12 月)。
+- **个股**: watchlist 和持仓的财报日、已公布的除息日 (yfinance calendar, 和财报
+  同一次请求)。持仓里不在 watchlist 的票另外拉, 标"(持仓)"。
+- **你自己的期权**: 窗口内到期的合约 (两户合计), 以及**卖出 call 的提前行权提醒** ——
+  除息日在 call 到期之前时提醒, 知道现价就标实值/虚值 (除息前一天收盘实值、时间价值
+  小于股息就可能被提前行权)。读 ibkr-portfolio 的持仓快照, 要配 `SCAN_IBKR_DIR`
+  (droplet: `/var/lib/docker/volumes/deploy_app_data/_data`); 不配就不列这两项。
+- **休市 / 半日市**: scanner 的 NYSE 日历。
+
+只做提示, 不进状态机、门控和票据; 整段出错只降级成一行 ⚠️。
 
 ## 分析师预期修正 (Yahoo, 2026-10)
 
