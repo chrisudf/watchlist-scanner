@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""非业绩 8-K 重大事件提醒 — 取数 / 分级 / 正文摘要.
+"""非业绩 8-K 重大事件 + 增发/融资申报提醒 — 取数 / 分级 / 正文摘要.
 
 只做提示, 不进状态机/门控/票据 (同 insider.py)。2026-11-16 用户拍板的默认:
   1. 只提示; 🔴 只在票据旁加一句"开仓前先读原文", 不暂停开仓。
   2. 7.01 / 8.01 只列一句正文摘要, 不触发晚间邮件 —— 光看 item 分不出
      回购/发债 和 产品新闻稿, 按正文分级要 LLM, droplet 上没有。
+     例外 (2026-11-28): 正文里写明在卖股票 / 可转债 / 签 ATM 协议的升 🟠 (FINANCING_RE)。
   3. 外国发行人的 6-K (TSM) 没有 item 编号, 第一版不覆盖, 报告里写一行。
+
+2026-11-28 增发提醒 (offerings.py 分级): 同一份 submissions 里的 424B 招股书补充和
+S-3 储架注册也进这一段, 同一个"已报过"、同一封晚间邮件。分级见 offerings.py;
+封面按申报编号缓存在 data/offering_cache.json。
 
 分级 (item 是 SEC 8-K 表格的条目号, submissions JSON 的 items 字段直接给):
   🔴 紧急  1.03 破产 · 2.04 债务加速到期 · 2.06 减值 · 3.01 退市/不符合上市标准 ·
@@ -40,6 +45,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import insider
+import offerings
 from insider import SecClient, SecUnavailable, _load_json, _save_json
 
 ET = ZoneInfo("America/New_York")
@@ -86,7 +92,34 @@ SEEN_KEEP_DAYS = 60
 PARSE_VERSION = 3          # 改了 item_sections 的切法就加 1, 旧缓存自动重拉
 
 CACHE_NAME = "8k_cache.json"
-SEEN_NAME = "8k_seen.json"
+SEEN_NAME = "8k_seen.json"          # 8-K 和增发申报共用 (都按申报编号)
+OFFER_CACHE_NAME = "offering_cache.json"
+
+# 7.01/8.01 里的融资公告 -> 升 🟠 (2026-11-28 增发提醒)。144A 可转债、"先发 8-K 后补
+# 招股书"的增发, 最早 (有时唯一) 的 SEC 信号就是这两条: HOOD 2026-06-23 盘前的 8.01
+# "commencement and pricing of a private offering of $2.0 billion ... convertible senior
+# notes" (没有 424B); SOFI 2025-12-04 晚上的 8.01 宣布并定价 $1.5B 增发, 424B3 到次日
+# 收盘后才交。只认股票类 (普通股 / 可转债 / 强制可转换优先股 / ATM 协议), 纯发债不升
+# (交割那份 2.03 照样 🟠)。按句判: 同一句里有回购 / 要约 / 分红 / 已完成 / IPO 的不算。
+# 2026-11-28 用近一年 watchlist 个股的 64 份 7.01/8.01 校过 (MSTR 屏蔽了这两条, 不算):
+# 升了 7 份, 全是真的 —— 上面两份 + RKLB 三次 ATM 协议 + GOOG 6/4 承销协议 + META 11/5
+# 远期增发超额配售; 发债、并购、诉讼、迁址的 57 份都没升。不排除"已完成"会多出 SOFI
+# 12/8 的交割通知 (同一笔增发报第二遍), 不排除 IPO 会多出 SPCX 6/15 上市后那份
+_FIN_ACT = (r"(?:public|underwritten|registered|private|proposed|secondary|follow-on|direct)"
+            r"\s+offering|offering\s+of|intends?\s+to\s+offer|offer\s+(?:and\s+sell|for\s+sale)"
+            r"|(?:commencement|launch|pricing)\s+of|priced\s+(?:its|the|an|a)\b"
+            r"|agreed\s+to\s+(?:issue\s+and\s+)?sell")
+_FIN_SEC = (r"convertible\s+(?:senior\s+)?(?:notes|debentures)|exchangeable\s+(?:senior\s+)?notes"
+            r"|common\s+stock|ordinary\s+shares|depositary\s+shares|mandatory\s+convertible"
+            r"|preferred\s+stock|capital\s+stock")
+# 动作和证券之间允许数字里的小数点 ("$2.0 billion" / "0.00% convertible"), 不许跨句号
+FINANCING_RE = re.compile(
+    rf"(?:{_FIN_ACT})(?:[^.;]|(?<=\d)\.(?=\d)){{0,160}}?(?:{_FIN_SEC})"
+    r"|equity\s+distribution\s+agreement|at[- ]the[- ]market\s+(?:offering|program|equity|sales)"
+    r"|open\s+market\s+sale\s+agreement", re.I)
+_FIN_EXCL_RE = re.compile(
+    r"tender\s+offer|exchange\s+offer|repurchas|buyback|redemption|redeem|dividend"
+    r"|\b(?:completed|closed|closing|consummated)\b|\bIPO\b|initial\s+public\s+offering", re.I)
 
 # 5.02 里 CEO / CFO 离任 -> 升 🔴。离任动词和 CEO/CFO 必须在**同一句**里:
 # 2026-11-16 用近 150 天真实申报校过 —— 按整段判, 6 条命中里 4 条是误报
@@ -261,18 +294,28 @@ def cxo_departure(body: str) -> bool:
                for s in sentences(body))
 
 
+def financing_sentence(body: str) -> str | None:
+    """7.01/8.01 正文里第一句股票类融资公告; 没有 = None。"""
+    for s in sentences(body):
+        if FINANCING_RE.search(s) and not _FIN_EXCL_RE.search(s):
+            return s
+    return None
+
+
 def parse_items(raw: str, mute=()) -> list[str]:
     return [x.strip() for x in (raw or "").split(",")
             if x.strip() and x.strip() not in mute]
 
 
 def classify(items: list[str], sections: dict[str, str] | None) -> dict | None:
-    """-> {"tier", "labels": [(item, 中文名, 级别)], "cxo": bool} 或 None (不显示)。
+    """-> {"tier", "labels": [(item, 中文名, 级别)], "cxo": bool,
+    "fin": {item: 融资公告那一句}} 或 None (不显示)。
 
     sections=None = 正文没取到: 5.02 没法判断 CEO/CFO, 按 🟠 处理并由调用方
-    标"正文未取到"。"""
+    标"正文未取到"; 7.01/8.01 也没法判断是不是融资公告, 照 ⚪。"""
     labels = []
     cxo = False
+    fin: dict[str, str] = {}
     for it in items:
         if it in URGENT_ITEMS:
             labels.append((it, URGENT_ITEMS[it], "urgent"))
@@ -283,19 +326,26 @@ def classify(items: list[str], sections: dict[str, str] | None) -> dict | None:
         elif it in IMPORTANT_ITEMS:
             labels.append((it, IMPORTANT_ITEMS[it], "important"))
         elif it in HEADLINE_ITEMS:
-            labels.append((it, HEADLINE_ITEMS[it], "headline"))
+            s = financing_sentence(sections.get(it, "")) if sections else None
+            if s:
+                fin[it] = s
+                labels.append((it, "融资公告", "important"))
+            else:
+                labels.append((it, HEADLINE_ITEMS[it], "headline"))
     if not labels:
         return None
     tier = min((lv for _i, _n, lv in labels), key=TIER_ORDER.__getitem__)
-    return {"tier": tier, "labels": labels, "cxo": cxo}
+    return {"tier": tier, "labels": labels, "cxo": cxo, "fin": fin}
 
 
-def pick_snippet(labels, sections: dict[str, str] | None) -> str:
-    """优先最高级别那条 item 的正文; 都没有正文 = ''。"""
+def pick_snippet(labels, sections: dict[str, str] | None,
+                 fin: dict[str, str] | None = None) -> str:
+    """优先最高级别那条 item 的正文; 升级成融资公告的条目用命中的那一句
+    (第一句常是 "As previously disclosed …" 的背景交代)。都没有正文 = ''。"""
     if not sections:
         return ""
     for it, _n, _lv in sorted(labels, key=lambda x: TIER_ORDER[x[2]]):
-        body = sections.get(it)
+        body = (fin or {}).get(it) or sections.get(it)
         if body:
             s = snippet(body, it)
             if s:
@@ -344,12 +394,28 @@ def prune_seen(seen: dict, today: date, keep_days: int = SEEN_KEEP_DAYS) -> dict
 # Fetch
 # --------------------------------------------------------------------------
 
-def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
-               mute=()) -> tuple[list[dict], dict]:
-    """一个发行人近 WINDOW_DAYS 天、要显示的 8-K (新的在前).
+def offer_event(form: str, acc: str, filed: str, accepted_raw: str, url: str,
+                info: dict | None) -> dict:
+    """一份 424B / S-3 -> 与 8-K 同形状的事件 (src="offering", 没有条目号)。
 
-    -> (events, status); status = {"missing": 正文没拉到的份数,
-    "foreign": 窗口内只有 6-K/20-F 没有 8-K (外国发行人, 本模块不覆盖)}。"""
+    封面没取到的 424B (info=None) 标 pending: 分不出发股还是发债, 先按 ⚪ 列,
+    不记"已报过" —— 下次扫描拉到封面、定了级别, 才按新申报报 (🟠 就进晚间邮件)。"""
+    tier, label, detail = offerings.classify(form, info, filed)
+    return {"acc": acc, "form": form, "filed": filed,
+            "accepted": accepted_et(accepted_raw), "timing": timing_label(accepted_raw),
+            "items": [], "url": url, "amend": form.endswith("/A"),
+            "tier": tier, "labels": [("", label, tier)], "cxo": False,
+            "snippet": detail, "body_missing": False, "src": "offering",
+            "pending": info is None and form in offerings.PROSPECTUS_FORMS}
+
+
+def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
+               mute=(), offer_cache: dict | None = None) -> tuple[list[dict], dict]:
+    """一个发行人近 WINDOW_DAYS 天、要显示的 8-K 和增发申报 (新的在前).
+
+    offer_cache=None = 不看增发 (424B / S-3)。-> (events, status); status =
+    {"missing": 8-K 正文 / 424B 封面没拉到的份数,
+    "foreign": 窗口内只有 6-K/20-F 没有 8-K (外国发行人, 8-K 部分不覆盖)}。"""
     subs = client.get_json(SUBMISSIONS_URL.format(cik=cik))
     rec = subs["filings"]["recent"]
     start = (today - timedelta(days=WINDOW_DAYS)).isoformat()
@@ -360,34 +426,62 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
                  for i, f in enumerate(rec["form"]))
     any_foreign = any(f in FOREIGN_FORMS and rec["filingDate"][i] >= fstart
                       for i, f in enumerate(rec["form"]))
-    events, missing, fails = [], 0, 0
+    events, missing, fails = [], 0, [0]
+
+    def fetch(url: str, parse):
+        """预算内拉一份正文并解析。预算用完 / 单份网络错 = None (调用方记 missing,
+        不进缓存, 下次重拉); 连续 MAX_CONSECUTIVE_FAILS 份失败 = SEC 挂了。"""
+        if not url or budget[0] <= 0:
+            return None
+        budget[0] -= 1
+        try:
+            out = parse(client.get(url))
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            fails[0] += 1
+            if fails[0] >= MAX_CONSECUTIVE_FAILS:
+                raise SecUnavailable(f"连续 {fails[0]} 份 SEC 正文取数失败") from e
+            return None
+        fails[0] = 0
+        return out
+
     for i, form in enumerate(rec["form"]):
         filed = rec["filingDate"][i]
-        if form not in FORMS or filed < start:
+        if filed < start or (form not in FORMS and form not in offerings.FORMS):
+            continue
+        acc = rec["accessionNumber"][i]
+        doc = col("primaryDocument", i)
+        url = DOC_URL.format(cik=cik, acc=acc.replace("-", ""), doc=doc) if doc else ""
+        if form in offerings.FORMS:
+            if offer_cache is None:
+                continue
+            info = None
+            if form in offerings.PROSPECTUS_FORMS:      # S-3 / S-1 不用看正文
+                ent = offer_cache.get(acc)
+                if ent is not None and ent.get("v") == offerings.PARSE_VERSION:
+                    info = ent["info"]
+                else:
+                    info = fetch(url, lambda raw: offerings.summarize(offerings.cover_text(raw)))
+                    if info is None:
+                        missing += 1
+                    else:
+                        offer_cache[acc] = {"v": offerings.PARSE_VERSION, "filed": filed,
+                                            "info": info}
+            events.append(offer_event(form, acc, filed, col("acceptanceDateTime", i),
+                                      url, info))
             continue
         items = parse_items(col("items", i), mute)
         if classify(items, {}) is None:
             continue            # 2.02 / 5.07 / 只有 9.01 / 被 mute 掉的 —— 不拉正文
-        acc = rec["accessionNumber"][i]
-        doc = col("primaryDocument", i)
-        url = DOC_URL.format(cik=cik, acc=acc.replace("-", ""), doc=doc) if doc else ""
         ent = cache.get(acc)
         if ent is None or ent.get("v") != PARSE_VERSION:
+            secs = fetch(url, lambda raw: item_sections(html_text(raw)))
             ent = None
-            if doc and budget[0] > 0:
-                budget[0] -= 1
-                try:
-                    secs = item_sections(html_text(client.get(url)))
-                    ent = {"v": PARSE_VERSION, "filed": filed,
-                           "sections": {k: v[:4000] for k, v in secs.items()}}
-                    cache[acc] = ent
-                    fails = 0
-                except (urllib.error.URLError, TimeoutError, OSError) as e:
-                    fails += 1
-                    if fails >= MAX_CONSECUTIVE_FAILS:
-                        raise SecUnavailable(f"连续 {fails} 份 8-K 正文取数失败") from e
-            if ent is None:
+            if secs is None:
                 missing += 1
+            else:
+                ent = {"v": PARSE_VERSION, "filed": filed,
+                       "sections": {k: v[:4000] for k, v in secs.items()}}
+                cache[acc] = ent
         secs = ent["sections"] if ent else None
         cls = classify(items, secs)
         events.append({
@@ -396,7 +490,8 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
             "timing": timing_label(col("acceptanceDateTime", i)),
             "items": items, "url": url, "amend": form.endswith("/A"),
             "tier": cls["tier"], "labels": cls["labels"], "cxo": cls["cxo"],
-            "snippet": pick_snippet(cls["labels"], secs),
+            "fin": bool(cls["fin"]),
+            "snippet": pick_snippet(cls["labels"], secs, cls["fin"]),
             "body_missing": ent is None,
         })
     return events, {"missing": missing, "foreign": any_foreign and not any_8k}
@@ -408,10 +503,11 @@ def new_events(events: list[dict], seen: dict) -> list[dict]:
 
 def run(symbols: list[str], today: date, *, data_dir: Path,
         mutes: dict[str, list[str]] | None = None,
-        email: str | None = None, client=None) -> dict:
+        email: str | None = None, client=None, with_offerings: bool = True) -> dict:
     """scanner 的入口 -> {"enabled", "reason", "requests", "by_symbol": {sym: info}}.
 
     info = {"cik", "events", "new", "missing", "foreign"} 或 {"error": "..."}。
+    events 里 8-K 和增发申报 (src="offering", with_offerings=False 时不看) 混排。
     取数失败不等于没有 8-K —— 失败的标的带 error, 报告必须写出来。这里只读
     "已报过", 不写 —— 写由调用方在报告落盘 / 邮件发出之后调 mark_seen()。
 
@@ -427,6 +523,8 @@ def run(symbols: list[str], today: date, *, data_dir: Path,
     req0 = client.requests
     cache_path = data_dir / CACHE_NAME
     cache = _load_json(cache_path, {})
+    ocache_path = data_dir / OFFER_CACHE_NAME
+    ocache = _load_json(ocache_path, {}) if with_offerings else None
     seen = _load_json(data_dir / SEEN_NAME, {})
     out: dict = {"enabled": True, "reason": None, "by_symbol": {}}
     try:
@@ -449,7 +547,8 @@ def run(symbols: list[str], today: date, *, data_dir: Path,
             continue
         try:
             events, status = events_for(client, cik, today, cache, budget,
-                                        mute=tuple(mutes.get(sym) or ()))
+                                        mute=tuple(mutes.get(sym) or ()),
+                                        offer_cache=ocache)
         except SecUnavailable as e:
             down = str(e)
             out["by_symbol"][sym] = {"error": down}
@@ -468,6 +567,8 @@ def run(symbols: list[str], today: date, *, data_dir: Path,
                                  "new": new_events(events, seen), **status}
 
     _save_json(cache_path, prune_cache(cache, today))
+    if ocache is not None:
+        _save_json(ocache_path, prune_cache(ocache, today))
     out["requests"] = client.requests - req0
     return out
 
@@ -486,7 +587,8 @@ def mark_seen(out: dict, today: date, data_dir: Path) -> int:
     stamp, n = today.isoformat(), 0
     for info in out.get("by_symbol", {}).values():
         for e in info.get("new", []):
-            if e["acc"] not in seen:
+            # 封面没取到的 424B 还没定级 —— 不记, 下次拉到封面再按新申报报
+            if e["acc"] not in seen and not e.get("pending"):
                 seen[e["acc"]] = stamp
                 n += 1
     _save_json(seen_path, prune_seen(seen, today))
@@ -499,7 +601,8 @@ def mark_seen(out: dict, today: date, data_dir: Path) -> int:
 
 def event_line(sym: str, e: dict, new: bool = False) -> str:
     mark = TIER_MARK[e["tier"]]
-    labels = " · ".join(f"{it} {name}" for it, name, _lv in e["labels"])
+    # 增发申报没有条目号 (it = "")
+    labels = " · ".join(f"{it} {name}".strip() for it, name, _lv in e["labels"])
     # 级别标记放行首: 邮件 HTML 按行首标记给卡片上色 (scanner._MARK_COLORS)
     head = (f"- {mark} {'🆕 ' if new else ''}**{sym}** {e['form']}"
             f"{' (修正)' if e['amend'] else ''}: {labels}")
@@ -541,7 +644,7 @@ def main(argv: list[str]) -> int:
             print(f"- ⚠️ {sym}: {info['error']}")
             continue
         if info.get("foreign"):
-            print(f"- {sym}: 外国发行人 (交 6-K), 不覆盖")
+            print(f"- {sym}: 外国发行人 (交 6-K), 8-K 部分不覆盖 (424B 照看)")
         new = {e["acc"] for e in info.get("new", [])}
         for e in info.get("events", []):
             print(event_line(sym, e, e["acc"] in new))

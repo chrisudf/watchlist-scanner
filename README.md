@@ -64,13 +64,13 @@ launchd 每天在 8 个固定布里斯班时点触发 (23:45/00:45/01:30 开盘�
 .venv/bin/python scanner.py --mode close --force --tickers NVDA,MSFT
 .venv/bin/python scanner.py --mode close --force --no-options   # 只看技术面(快)
 .venv/bin/python scanner.py --mode close --force --no-insider   # 不拉内部人数据
-.venv/bin/python scanner.py --mode close --force --no-8k        # 不拉 8-K 重大事件
+.venv/bin/python scanner.py --mode close --force --no-8k        # 不拉 8-K 重大事件和增发申报
 .venv/bin/python scanner.py --mode close --force --no-revisions # 不拉分析师预期修正
 .venv/bin/python scanner.py --mode close --force --no-mnav      # 不拉 StrategyTracker mNAV
 .venv/bin/python scanner.py --mode close --force --no-shortside # 不拉 FINRA 空头 / IBKR 借券费
 .venv/bin/python scanner.py --mode close --force --no-btcratio  # 不拉 COIN/BTC 比值
 .venv/bin/python insider.py SOFI HOOD                          # 单看内部人买入 (也用来预热缓存)
-.venv/bin/python filings8k.py NVDA MSTR                        # 单看近 7 天 8-K (不记已报过)
+.venv/bin/python filings8k.py NVDA MSTR                        # 单看近 7 天 8-K + 增发申报 (不记已报过)
 .venv/bin/python revisions.py MCD NVDA                         # 单看分析师预期修正 (不写快照)
 .venv/bin/python shortside.py SOFI QQQ                         # 单看空头面 (不写快照)
 .venv/bin/python mnav.py                                       # 单看 BTC 财库 mNAV 段 (不写历史)
@@ -421,7 +421,37 @@ watchlist 个股 (ETF/指数跳过) 近 7 天的**非业绩** 8-K, 按条目号�
 
 **为什么 7.01/8.01 不发邮件**: 发债、回购、增发、产品新闻稿都在这两条里, 光看
 条目号分不出轻重; 按正文分级要 LLM, droplet 上没有。实测 watchlist 近一年 7.01/8.01
-两百多次, 推邮件只剩噪音。
+两百多次, 推邮件只剩噪音。**例外 (2026-11-28)**: 正文里有一句写明在卖股票 / 可转债 /
+强制可转换优先股、或签了 ATM 协议的, 升 🟠 "融资公告" (见下节)。
+
+### 增发 / 融资申报 (424B · S-3 · 8-K 融资公告, 2026-11-28)
+
+同一份 submissions 里的 **424B 招股书补充** (424B1/2/3/4/5/7) 和 **储架注册**
+(S-3/S-3ASR/F-3/S-1) 也进上面那一段 (标题 "重大事件 8-K / 增发"), 同一个"已报过"、
+同一封晚间邮件 (主题如 `晚间 SEC — 8-K🟠 NVDA · 增发🟠 RKLB`)。`--no-8k` 一起关。
+
+| 级别 | 申报 |
+|---|---|
+| 🟠 发信 | 定价增发 / 老股东减持 (发行价、较前收折价、总额) · 增发启动 (初步招股书, 未定价) · 股票发行 (封面没解析出价格) · ATM 新额度 · 强制可转换优先股 / 可转债 / 优先股新发行 · 配股 · 7.01/8.01 融资公告 |
+| ⚪ 只列 | 发债 (含初步版, 不稀释) · ATM 修订 / 续展 · 优先股补充 · 转售登记 · 并购发股说明书 · IPO 招股书 · 储架注册 · 认不出类型 |
+
+- **封面解析**: `offering_cover.py` 是 sec-filing-downloader `app/offering_cover.py` 的原样拷贝
+  (改口径两边一起改); `offerings.py` 在它之上再分一次 —— 它拒收的初步版要按标题分发股/发债,
+  没解析出价格的股票发行也不能漏 (GOOG 6/4、META 10/28 两笔大单都是这样)。每份只读前 100KB,
+  按申报编号缓存在 `data/offering_cache.json`。
+- **修订怎么认**: 标题本身是 "Supplement No. N dated …", 或正文说 "this supplement is being
+  filed to reflect …" / "supplements and amends the prospectus supplement"。正文提到
+  "as amended by Amendment No. 1 to … Sales Agreement" 不算 (MSTR 3/23 三个新 ATM 都有这句)。
+- **封面没取到**: 先按 ⚪ 列、不记"已报过", 下次扫描拉到封面定了级别再按新申报报。
+- **8-K 融资公告**: 144A 可转债没有 424B, 最早的信号就是 8.01 (HOOD 2026-06-23 盘前 $2B);
+  "先宣布后补招股书"的增发也是 (SOFI 2025-12-04 晚 8.01, 424B3 次日收盘后)。按句判, 同句
+  里有回购 / 要约 / 分红 / 已完成 / IPO 的不算, 纯发债不算。
+
+**实测 (watchlist 17 只个股近一年, 2026-11-28)**: 69 份 424B + 5 份 S-3ASR + 1 份 S-1 →
+🟠 17 份, 落在约 8 天 (GOOG 6/2、6/4; META 10/26、10/28; MSTR 3/23; RKLB 3/17、5/20;
+SOFI 12/5); 发债 38 份全是 ⚪。8-K 融资公告: 非 MSTR 的 64 份 7.01/8.01 里升了 7 份,
+全是真的融资 (HOOD、SOFI、RKLB 三次 ATM、GOOG、META 超额配售), 没有误升。合计每年约
+10 个晚上因为增发发信。增发不进 🔴, 不加票据提示。
 
 ## 分析师预期修正 (Yahoo, 2026-10)
 

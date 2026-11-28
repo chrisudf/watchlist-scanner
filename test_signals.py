@@ -5140,7 +5140,7 @@ class TestInsiderEvening(unittest.TestCase):
         self.assertEqual(self.sent, [("2026-10-05-insider.md",
                                       "[watchlist] 2026-10-05 晚间 SEC — 8-K🟠 HOOD")])
         text = (self.reports / "2026-10-05-insider.md").read_text(encoding="utf-8")
-        self.assertTrue(text.startswith("# 重大事件 8-K — 2026-10-05 晚间"))
+        self.assertTrue(text.startswith("# 重大事件 8-K / 增发 — 2026-10-05 晚间"))
         self.assertIn("- 🟠 🆕 **HOOD** 8-K: 1.01 签订重大协议", text)
         # ⚪ 不进晚间邮件, 也不记已报过 —— 明早开盘报告带 🆕 出
         self.assertNotIn("**SOFI**", text)
@@ -8351,14 +8351,14 @@ class TestScanner8k(unittest.TestCase):
             "CCC": {"error": "取数失败: URLError: x"}})
         lines = sc.k8_block(res, {"enabled": True})
         body = "\n".join(lines)
-        self.assertEqual(lines[0], "## 重大事件 8-K (近 7 天)")
+        self.assertEqual(lines[0], "## 重大事件 8-K / 增发 (近 7 天)")
         order = [l for l in lines if l.startswith("- 🔴") or l.startswith("- 🟠")
                  or l.startswith("- ⚪")]
         self.assertEqual([l.split("**")[1] for l in order], ["BBB", "AAA", "AAA"])
         self.assertTrue(order[1].startswith("- 🟠 🆕 **AAA**"))
         self.assertFalse(order[0].startswith("- 🔴 🆕"))
         self.assertIn("8-K 数据获取失败: CCC", body)
-        self.assertIn("8-K 正文没拉全: BBB", body)
+        self.assertIn("8-K 正文 / 招股书封面没拉全: BBB", body)
         self.assertIn("TSM: 外国发行人交 6-K", body)
 
     def test_block_empty_disabled_and_off(self):
@@ -8462,7 +8462,7 @@ class TestFilings8kMain(unittest.TestCase):
             with self._scheduled(mode, hm):
                 self.assertEqual(self._main("--mode", mode), 0)
             md = next(self.reports.glob(f"*-{mode}.md")).read_text(encoding="utf-8")
-            self.assertIn("## 重大事件 8-K (近 7 天)", md)
+            self.assertIn("## 重大事件 8-K / 增发 (近 7 天)", md)
             self.assertIn("**SOFI** 8-K: 1.01 签订重大协议", md)
         self.assertIn("k-9", self._seen())
 
@@ -8473,6 +8473,255 @@ class TestFilings8kMain(unittest.TestCase):
         self.assertEqual(self._main("--mode", "close", "--force", "--no-8k"), 0)
         self.assertEqual(len(self.calls), 1)
 
+
+
+# ---------------------------------------------------------------------------
+# 增发 / 融资申报 (offerings.py + filings8k 融资公告, 2026-11-28) — 只做提示
+# 样本按 2026-11-28 实测的真实封面 / 8-K 写法缩写
+# ---------------------------------------------------------------------------
+
+import offerings as of  # noqa: E402
+
+_REG = "Filed Pursuant to Rule 424(b)(5) Registration No. 333-296395 "
+COVER_PRICED = ("Filed pursuant to Rule 424(b)(3) Registration Statement No. 333-289046 "
+                "Prospectus Supplement (To prospectus dated July 29, 2025) 54,545,454 Shares "
+                "SOFI TECHNOLOGIES, INC. Common Stock We are offering 54,545,454 shares of our "
+                "common stock. The public offering price is $27.50 per share. On December 4, "
+                "2025, the last reported sale price of our common stock on Nasdaq was $29.60 "
+                "per share.")
+COVER_PRELIM_EQ = (_REG + "The information contained in this preliminary prospectus supplement "
+                   "is not complete and may be changed. SUBJECT TO COMPLETION, DATED JUNE 1, 2026 "
+                   "PRELIMINARY PROSPECTUS SUPPLEMENT (To Prospectus dated June 1, 2026) "
+                   "$15,000,000,000 Alphabet Inc. Class A Common Stock Class C Capital Stock")
+COVER_PRELIM_DEBT = (_REG + "The information contained in this preliminary prospectus supplement "
+                     "is not complete and may be changed. SUBJECT TO COMPLETION, DATED NOVEMBER 19, "
+                     "2026 PRELIMINARY PROSPECTUS SUPPLEMENT (To Prospectus dated June 1, 2026) "
+                     "C$ Alphabet Inc. C$ Floating Rate Notes due 20 C$ % Notes due 20")
+COVER_ATM = ("Filed Pursuant to Rule 424(b)(5) Registration Statement No. 333-285707 Prospectus "
+             "Supplement (To Prospectus dated March 11, 2025) Rocket Lab Corporation Up to "
+             "$3,000,000,000 Common Stock We have entered into an equity distribution agreement "
+             "with BofA Securities, Inc. as sales agents relating to shares of our common stock.")
+COVER_ATM_AMEND = ("Filed Pursuant to Rule 424(b)(5) Registration No. 333-296395 PROSPECTUS "
+                   "SUPPLEMENT (To Prospectus dated June 1, 2026) Up to $40,000,000,000 Alphabet "
+                   "Inc. Class A Common Stock We have entered into an equity distribution agreement "
+                   "with managers, as amended from time to time. This Supplement is being filed to "
+                   "reflect the addition of BofA Securities, Inc. as a manager.")
+# MSTR 3/23 新开的 $21B 普通股 ATM: 正文提到销售协议以前的修订, 不是这份在修订
+COVER_ATM_MSTR = ("Filed Pursuant to Rule 424(b)(5) Registration No. 333-284510 PROSPECTUS "
+                  "SUPPLEMENT (To Prospectus Supplement Dated November 4, 2025, as supplemented by "
+                  "Supplement No. 1 thereto dated March 23, 2026, and Prospectus Dated January 27, "
+                  "2025) CLASS A COMMON STOCK ANNEX Up to $21,000,000,000 Class A Common Stock We "
+                  "have entered into an Omnibus Sales Agreement with TD Securities (USA) LLC "
+                  "relating to shares of our class A common stock and shares of several series of "
+                  "our preferred stock, as amended by Amendment No. 1 to Omnibus Sales Agreement, "
+                  "dated February 19, 2026.")
+COVER_MANDATORY = (_REG + "PROSPECTUS SUPPLEMENT (To Prospectus dated June 1, 2026) 167,500,000 "
+                   "Series A Depositary Shares Each Representing a 1/20th Interest in a Share of "
+                   "6.25% Series A Mandatory Convertible Preferred Stock Alphabet Inc.")
+COVER_DEBT = (_REG + "PROSPECTUS SUPPLEMENT (To Prospectus dated June 1, 2026) $25,000,000,000 "
+              "Alphabet Inc. $750,000,000 Floating Rate Notes due 2028 $1,250,000,000 4.500% "
+              "Notes due 2028")
+COVER_RESALE = ("Filed Pursuant to Rule 424(b)(7) Registration No. 333-285707 PROSPECTUS "
+                "SUPPLEMENT (To Prospectus dated March 11, 2025) 2,277,002 Shares Common Stock "
+                "This prospectus supplement relates to the resale by the selling stockholders "
+                "referenced in this prospectus supplement of up to 2,277,002 shares of our "
+                "common stock.")
+COVER_MERGER = ("Filed pursuant to Rule 424(b)(3) Registration No. 333-298287 TRANSACTION "
+                "PROPOSED—YOUR VOTE IS VERY IMPORTANT Dear Stockholders of Iridium Communications "
+                "Inc.: On June 28, 2026, Iridium entered into an agreement with Rocket Lab. Shares "
+                "of Rocket Lab common stock will be issued in the merger.")
+COVER_TWO_CLASS = (_REG + "PROSPECTUS SUPPLEMENT (To Prospectus dated June 1, 2026) Alphabet Inc. "
+                   "Class A Common Stock Class C Capital Stock We are offering 25,459,689 shares of "
+                   "our Class A Common Stock and 25,459,689 shares of our Class C Capital Stock.")
+
+
+def _offer(text, form="424B5", filed="2026-06-04"):
+    return of.classify(form, of.summarize(text), filed)
+
+
+class TestOfferingsClassify(unittest.TestCase):
+
+    def test_priced_offering(self):
+        tier, label, detail = _offer(COVER_PRICED, "424B3", "2025-12-05")
+        self.assertEqual((tier, label), ("important", "定价增发"))
+        self.assertIn("5,455 万股 @ $27.50", detail)
+        self.assertIn("较前收 $29.60 -7.1%", detail)
+        self.assertIn("≈ $1.5B", detail)
+
+    def test_preliminary_equity_vs_debt(self):
+        # 初步版声明里有 "not complete" —— 发股发债都拒收成 preliminary, 按标题再分
+        tier, label, detail = _offer(COVER_PRELIM_EQ)
+        self.assertEqual((tier, label), ("important", "增发启动 (初步招股书, 未定价)"))
+        self.assertTrue(detail.startswith("$15B"), detail)
+        self.assertEqual(_offer(COVER_PRELIM_DEBT)[:2], ("headline", "发债启动 (初步版, 不稀释)"))
+
+    def test_atm_new_amend_and_agreement_reference(self):
+        self.assertEqual(_offer(COVER_ATM), ("important", "ATM 新额度 (按市价陆续卖)", "上限 $3B"))
+        self.assertEqual(_offer(COVER_ATM_AMEND)[:2], ("headline", "ATM 修订 (不是新额度)"))
+        # "as amended by Amendment No. 1 to Omnibus Sales Agreement" 不是这份在修订
+        tier, label, detail = _offer(COVER_ATM_MSTR)
+        self.assertEqual((tier, label), ("important", "ATM 新额度 (按市价陆续卖)"))
+        self.assertIn("$21B", detail)
+
+    def test_amendment_title_and_boilerplate(self):
+        self.assertTrue(of.is_amendment(
+            "Filed Pursuant to Rule 424(b)(5) Registration No. 333-284510 SUPPLEMENT NO. 2 DATED "
+            "NOVEMBER 2, 2026 (To the Series A Perpetual Stretch Preferred Stock Annex)"))
+        # 每份补充都有的套话 (SOFI 12/5 那份是新增发)
+        self.assertFalse(of.is_amendment(
+            "Filed pursuant to Rule 424(b)(3) Registration No. 333-289046 Prospectus Supplement "
+            "We are offering shares. This prospectus supplement updates, amends and supplements "
+            "the prospectus dated July 29, 2025."))
+
+    def test_mandatory_convertible_debt_resale_merger(self):
+        self.assertEqual(_offer(COVER_MANDATORY), ("important", "强制可转换优先股发行", "1.68 亿份"))
+        self.assertEqual(_offer(COVER_DEBT), ("headline", "发债 (不稀释)", "$25B"))
+        self.assertEqual(_offer(COVER_RESALE, "424B7")[:2],
+                         ("headline", "转售登记 / 计划 (公司不收钱)"))
+        self.assertEqual(_offer(COVER_MERGER, "424B3")[:2], ("headline", "并购发股说明书"))
+
+    def test_unpriced_equity_is_not_dropped(self):
+        # GOOG 6/4: parse_cover 没解析出价格 (no_price), 但发的是股票 —— 照样 🟠, A + C 两类加总
+        tier, label, detail = _offer(COVER_TWO_CLASS)
+        self.assertEqual((tier, label), ("important", "股票发行"))
+        self.assertIn("5,092 万股", detail)
+
+    def test_shelf_and_missing_cover(self):
+        self.assertEqual(of.classify("S-3ASR", None, "2026-06-01")[:2], ("headline", "储架注册"))
+        tier, _l, detail = of.classify("424B5", None, "2026-06-01")
+        self.assertEqual(tier, "headline")
+        self.assertIn("封面没取到", detail)
+
+    def test_formatters(self):
+        self.assertEqual(of.money(1_944_369_826), "$1.94B")
+        self.assertEqual(of.money(749_400_000), "$749.4M")
+        self.assertEqual(of.money(6e9, "C$"), "C$6B")
+        self.assertEqual(of.units(167_500_000, "份"), "1.68 亿份")
+        self.assertEqual(of.units(2_277_002), "228 万股")
+
+
+HOOD_801 = ("On June 22, 2026, Robinhood Markets, Inc. (the “Company”) issued press releases "
+            "announcing the commencement and pricing of a private offering of $2.0 billion "
+            "aggregate principal amount of 0.00% convertible senior notes due 2029 (the “Notes”).")
+SOFI_801 = ("On December 4, 2025, SoFi Technologies, Inc. (the “Company”) announced that it "
+            "intends to offer for sale in an underwritten public offering (the “Offering”) $1.5 "
+            "billion of shares of the Company’s common stock, par value $0.0001 per share.")
+
+
+class TestFinancingAnnouncement(unittest.TestCase):
+
+    def test_equity_linked_offerings_promoted(self):
+        for body in (HOOD_801, SOFI_801,
+                     "On March 17, 2026, the Company entered into an equity distribution "
+                     "agreement with BofA Securities, Inc."):
+            c = k8.classify(["8.01", "9.01"], {"8.01": body})
+            self.assertEqual(c["tier"], "important", body)
+            self.assertEqual(c["labels"][0][1], "融资公告")
+            self.assertIn("8.01", c["fin"])
+
+    def test_not_promoted(self):
+        for body in (
+                # 纯发债 (交割那份 2.03 照样 🟠)
+                "On June 22, 2026, the Company announced the pricing of $3.0 billion aggregate "
+                "principal amount of 4.500% senior notes due 2031.",
+                # 交割通知 / 回购 / 要约收购 / 分红
+                "On December 8, 2025, the Offering of 54,545,454 shares of Common Stock to the "
+                "Underwriters was completed.",
+                "The Company used $290 million of the net proceeds from the offering of the Notes "
+                "to repurchase 2,743,000 shares of its Class A common stock.",
+                "On May 1, 2026, the Company announced the commencement of a tender offer to "
+                "purchase shares of its common stock.",
+                "The Board declared a dividend of $0.21 per share of common stock."):
+            self.assertEqual(k8.classify(["8.01"], {"8.01": body})["tier"], "headline", body)
+        # 正文没取到: 没法判断, 照 ⚪
+        self.assertEqual(k8.classify(["8.01"], None)["tier"], "headline")
+
+    def test_snippet_uses_financing_sentence(self):
+        body = "As previously disclosed, the Company signed a merger agreement. " + HOOD_801
+        c = k8.classify(["8.01"], {"8.01": body})
+        s = k8.pick_snippet(c["labels"], {"8.01": body}, c["fin"])
+        self.assertTrue(s.startswith("On June 22, 2026, Robinhood"), s)
+
+
+class TestOfferingsRun(unittest.TestCase):
+    TODAY = date(2026, 11, 16)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.subs = _subs8k(K8_CIK, [
+            ("o-3", "2026-11-14", "424B5", "", "2026-11-14T21:23:00.000Z", "atm.htm"),
+            ("o-2", "2026-11-13", "S-3ASR", "", "2026-11-13T20:32:00.000Z", "s3.htm"),
+            ("o-1", "2026-11-12", "424B2", "", "2026-11-12T21:00:00.000Z", "debt.htm")])
+        self.docs = {"atm.htm": f"<html><p>{COVER_ATM}</p></html>".encode(),
+                     "debt.htm": f"<html><p>{COVER_DEBT}</p></html>".encode()}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _client(self, cls=_FakeSec, docs=None):
+        return cls(self.subs, self.docs if docs is None else docs,
+                   tickers={"0": {"ticker": "RKLB", "cik_str": K8_CIK}})
+
+    def _run(self, client, **kw):
+        return k8.run(["RKLB"], self.TODAY, data_dir=self.dir, client=client, **kw)
+
+    def test_events_tiers_and_cache(self):
+        c = self._client()
+        info = self._run(c)["by_symbol"]["RKLB"]
+        ev = {e["acc"]: e for e in info["events"]}
+        self.assertEqual(ev["o-3"]["tier"], "important")
+        self.assertEqual(ev["o-3"]["src"], "offering")
+        self.assertEqual((ev["o-2"]["tier"], ev["o-1"]["tier"]), ("headline", "headline"))
+        self.assertTrue(k8.has_alert(info))
+        # 代码表 + submissions + 2 份封面 (S-3ASR 不拉正文)
+        self.assertEqual(c.requests, 4)
+        line = k8.event_line("RKLB", ev["o-3"], new=True)
+        self.assertTrue(line.startswith("- 🟠 🆕 **RKLB** 424B5: ATM 新额度"), line)
+        c2 = self._client(docs={})
+        self._run(c2)
+        self.assertEqual(c2.requests, 1)        # 封面走缓存
+
+    def test_with_offerings_off(self):
+        info = self._run(self._client(), with_offerings=False)["by_symbol"]["RKLB"]
+        self.assertEqual(info["events"], [])
+
+    def test_missing_cover_is_pending_not_marked_seen(self):
+        class Flaky(_FakeSec):
+            def get(self, url):
+                if url.endswith("atm.htm"):
+                    self._hit(url)
+                    raise _urlerr.URLError("timeout")
+                return super().get(url)
+        out = self._run(self._client(cls=Flaky))
+        info = out["by_symbol"]["RKLB"]
+        e = next(e for e in info["events"] if e["acc"] == "o-3")
+        self.assertTrue(e["pending"])
+        self.assertEqual(e["tier"], "headline")
+        self.assertEqual(info["missing"], 1)
+        k8.mark_seen(out, self.TODAY, self.dir)
+        seen = json.loads((self.dir / k8.SEEN_NAME).read_text(encoding="utf-8"))
+        self.assertNotIn("o-3", seen)           # 下次拉到封面再按新申报报
+        self.assertIn("o-2", seen)
+        again = self._run(self._client())["by_symbol"]["RKLB"]
+        self.assertEqual([x["acc"] for x in again["new"]], ["o-3"])
+        self.assertEqual(again["new"][0]["tier"], "important")
+
+
+class TestScannerOfferingSubject(unittest.TestCase):
+
+    def test_alert_hits_split_8k_and_offerings(self):
+        off = dict(_k8ev("o", "important", []), src="offering",
+                   labels=[("", "ATM 新额度", "important")])
+        fin = dict(_k8ev("f", "important", ["8.01"]), fin=True)
+        urgent_fin = dict(_k8ev("u", "urgent", ["4.02", "8.01"]), fin=True)
+        res = [{"symbol": "RKLB", "8k": {"new": [off]}},
+               {"symbol": "HOOD", "8k": {"new": [fin]}},
+               {"symbol": "SOFI", "8k": {"new": [urgent_fin, _k8ev("i", "important", ["1.01"])]}},
+               {"symbol": "AAA", "8k": {"new": [_k8ev("h", "headline", ["7.01"])]}}]
+        self.assertEqual(sc.k8_alert_hits(res), {("8-K", "urgent"): ["SOFI"],
+                                                 ("8-K", "important"): ["SOFI"],
+                                                 ("增发", "important"): ["RKLB", "HOOD"]})
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
