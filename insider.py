@@ -91,6 +91,17 @@ CACHE_KEEP_DAYS = 400
 SEEN_KEEP_DAYS = 60
 TICKER_MAP_TTL_DAYS = 7
 UNIT_RATIO_MAX = 1.5        # 成交价 / 当天收盘 超出 [1/1.5, 1.5] = 单位不同
+# 单位不同的成交 (坑 4) 脚注里常写原币价: TSM "translated from New Taiwan
+# dollars, NT$2,380, at the rate of ..." / "NT2,460" / "NT$2,404.3453"。
+# 报告里原样列出, 方便自己换算。只认明确的外币前缀, 裸 "$" 不算。
+LOCAL_PX_RE = re.compile(
+    r"(NT\$?|NTD\s?|HK\$|HKD\s?|RMB\s?|CNY\s?|JPY\s?|¥|€|EUR\s?|£|GBP\s?)"
+    r"\s?(\d[\d,]*(?:\.\d+)?)")
+# 1 ADR = N 股本地普通股 (按申报里的证券名认)。价格比不能用来反推: TSM ADR
+# 常年比台股溢价 15-25%, 价格比约 1/6, 结构上是 1/5。
+ADR_SHARES = {"2330.TW": 5}
+_CUR_LABEL = {"NT": "NT$", "NTD": "NT$", "HKD": "HK$", "CNY": "RMB",
+              "EUR": "€", "GBP": "£"}
 
 # 公司代买类计划。只看挂在交易本身 (证券名/日期/代码/数量价格) 上的脚注和
 # 持有方式 —— 挂在"交易后持股"上的脚注常写"其中 N 股来自 ESPP", 那是在说
@@ -143,7 +154,11 @@ def sec_email() -> str | None:
 
 
 class SecClient:
-    """顺序请求 + 固定间隔限速。scanner 只在主线程里调, 不需要锁。"""
+    """顺序请求 + 固定间隔限速。scanner 只在主线程里调, 不需要锁。
+
+    submissions JSON 在**同一个实例**内记住: scanner 一次运行里内部人
+    (insider.py) 和 8-K (filings8k.py) 共用一个实例, 每家公司只拉一次。
+    实例只活一次运行, 不会读到隔夜的旧列表。"""
 
     def __init__(self, email: str, gap: float = REQUEST_GAP,
                  timeout: float = TIMEOUT):
@@ -152,6 +167,7 @@ class SecClient:
         self.timeout = timeout
         self.requests = 0
         self._last = 0.0
+        self._subs: dict[str, object] = {}
 
     def get(self, url: str) -> bytes:
         wait = self.gap - (time.monotonic() - self._last)
@@ -166,7 +182,13 @@ class SecClient:
             self.requests += 1
 
     def get_json(self, url: str):
-        return json.loads(self.get(url))
+        memo = url.startswith("https://data.sec.gov/submissions/")
+        if memo and url in self._subs:
+            return self._subs[url]
+        obj = json.loads(self.get(url))
+        if memo:
+            self._subs[url] = obj
+        return obj
 
 
 # --------------------------------------------------------------------------
@@ -345,6 +367,44 @@ def units_ok(price: float | None, close: float | None) -> bool | None:
     return 1 / UNIT_RATIO_MAX <= ratio <= UNIT_RATIO_MAX
 
 
+def local_price(notes: list[str]) -> tuple[str, float] | None:
+    """脚注里的原币成交价 (NT$2,380 -> ("NT$", 2380.0)); 没写 = None。"""
+    m = LOCAL_PX_RE.search(" ".join(notes))
+    if not m:
+        return None
+    cur = m.group(1).strip()
+    cur = _CUR_LABEL.get(cur.rstrip("$") if cur.startswith("NT") else cur, cur)
+    try:
+        return cur, float(m.group(2).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def alt_units(rows: list[dict]) -> dict | None:
+    """单位不同 (units_ok is False) 的成交单独汇总 —— 不进均价, 但把原始
+    成交价、原币价和"约为当天美股收盘的几分之一"列出来, 自己换算。"""
+    alt = [b for b in rows if b["price"] and b.get("units_ok") is False]
+    if not alt:
+        return None
+    sh = sum(b["shares"] for b in alt)
+    ratios = [(b["price"] / b["close"], b["shares"]) for b in alt if b.get("close")]
+    ratio = (sum(r * w for r, w in ratios) / sum(w for _, w in ratios)
+             if ratios else None)
+    locs = [b["local"] for b in alt if b.get("local")]
+    cur = {c for c, _ in locs}
+    sec = alt[0].get("security", "")
+    return {
+        "n": len(alt), "shares": sh,
+        "security": sec,
+        "adr_shares": next((n for k, n in ADR_SHARES.items() if k in sec), None),
+        "avg_price": sum(b["shares"] * b["price"] for b in alt) / sh if sh else None,
+        "lo": min(b["price"] for b in alt), "hi": max(b["price"] for b in alt),
+        "ratio": ratio,
+        "local": ((cur.pop(), min(v for _, v in locs), max(v for _, v in locs))
+                  if len(cur) == 1 else None),
+    }
+
+
 def open_market_buys(filings: list[dict], issuer_cik: int,
                      floor: float = FLOOR_USD,
                      ref_close: Callable[[str], float | None] | None = None
@@ -382,6 +442,7 @@ def open_market_buys(filings: list[dict], issuer_cik: int,
                 "security": r["security"], "direct": r["direct"],
                 "nature": r["nature"], "plan": doc.get("plan", False),
                 "units_ok": units_ok(r["price"], close) if ref_close else True,
+                "close": close, "local": local_price(r["notes"]),
             })
 
     owners_at = defaultdict(set)
@@ -459,6 +520,7 @@ def filing_events(buys: list[dict]) -> list[dict]:
             # 三态: 任何一笔单位不同 = False; 否则有一笔查不到收盘 = None
             # (未知, 不比也不说"单位不同"); 全部同单位 = True
             "units_ok": _units_all(b["units_ok"] for b in rows),
+            "alt": alt_units(rows),
             "indirect": any(b["direct"] == "I" for b in rows),
             "nature": next((b["nature"] for b in rows if b["nature"]), ""),
             "plan": any(b["plan"] for b in rows),
@@ -518,6 +580,7 @@ def summarize(buys: list[dict], today: date,
         "hi": max((b["price"] for b in comp), default=None),
         "units_mismatch": any(b["price"] and b["units_ok"] is False for b in rows),
         "units_unknown": any(b["price"] and b["units_ok"] is None for b in rows),
+        "alt": alt_units(rows),
         "cluster": _has_cluster(rows),
         "buyers": sorted(by_owner, key=lambda k: -by_owner[k]),
         "last": last,
@@ -768,6 +831,12 @@ def main(argv: list[str]) -> int:
         avg = f"均价 {s['avg_price']:.2f}" if s["avg_price"] else "均价 — (单位不同)"
         print(f"{sym:6} {s['n_buyers']} 人 {s['n']} 笔 {_usd(s['value'])} {avg}"
               f"{' 多人买入' if s['cluster'] else ''}{flags}")
+        if s.get("alt"):
+            a = s["alt"]
+            loc = (f" 原币 {a['local'][0]}{a['local'][1]:,.2f}-{a['local'][2]:,.2f}"
+                   if a["local"] else "")
+            rat = f" 约美股收盘×{a['ratio']:.3f}" if a["ratio"] else ""
+            print(f"       另 {a['n']} 笔单位不同: ${a['lo']:.2f}-{a['hi']:.2f}{loc}{rat}")
         for e in filing_events([b for b in info["buys"]
                                 if b["date"] >= (date.today() - timedelta(days=WINDOW_DAYS)).isoformat()]):
             px = f"@{e['avg_price']:.2f}" if e["avg_price"] else ""

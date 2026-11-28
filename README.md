@@ -64,18 +64,20 @@ launchd 每天在 8 个固定布里斯班时点触发 (23:45/00:45/01:30 开盘�
 .venv/bin/python scanner.py --mode close --force --tickers NVDA,MSFT
 .venv/bin/python scanner.py --mode close --force --no-options   # 只看技术面(快)
 .venv/bin/python scanner.py --mode close --force --no-insider   # 不拉内部人数据
+.venv/bin/python scanner.py --mode close --force --no-8k        # 不拉 8-K 重大事件和增发申报
 .venv/bin/python scanner.py --mode close --force --no-revisions # 不拉分析师预期修正
 .venv/bin/python scanner.py --mode close --force --no-mnav      # 不拉 StrategyTracker mNAV
 .venv/bin/python scanner.py --mode close --force --no-shortside # 不拉 FINRA 空头 / IBKR 借券费
 .venv/bin/python scanner.py --mode close --force --no-btcratio  # 不拉 COIN/BTC 比值
 .venv/bin/python insider.py SOFI HOOD                          # 单看内部人买入 (也用来预热缓存)
+.venv/bin/python filings8k.py NVDA MSTR                        # 单看近 7 天 8-K + 增发申报 (不记已报过)
 .venv/bin/python revisions.py MCD NVDA                         # 单看分析师预期修正 (不写快照)
 .venv/bin/python shortside.py SOFI QQQ                         # 单看空头面 (不写快照)
 .venv/bin/python mnav.py                                       # 单看 BTC 财库 mNAV 段 (不写历史)
 .venv/bin/python research/mnav_backtest.py                     # mNAV 回测全表 (联网 ~20MB)
 .venv/bin/python btcratio.py                                   # 单看 COIN/BTC 比值段 (不写历史)
 .venv/bin/python research/btcratio_backtest.py --cache         # 比值回测全表 (用缓存; 不带 --cache 联网)
-.venv/bin/python scanner.py --mode insider --force             # 晚间内部人检查 (窗口外强制跑)
+.venv/bin/python scanner.py --mode insider --force             # 晚间内部人 + 8-K 检查 (窗口外强制跑)
 ```
 
 加 `--email` 会在写完报告后推送 (环境变量配置, 见 droplet 节; 邮件失败
@@ -85,7 +87,7 @@ droplet 的出站 SMTP (25/465/587/2525 一律静默超时, 443 正常), Gmail S
 在那种机器上永远连不上。
 
 `--force` 或 `--tickers` 视为手动测试运行: 报告写到 `*-manual.md`,
-**不推进状态机、不写 IV 历史 / 修正快照 / mNAV 历史、不记内部人买入"已报过"** — 盘中随便试跑, 不会污染当天真正的
+**不推进状态机、不写 IV 历史 / 修正快照 / mNAV 历史、不记内部人买入 / 8-K "已报过"** — 盘中随便试跑, 不会污染当天真正的
 定时扫描 (定时扫描的去重只看正式报告名)。盘外跑时合约价来自最近成交
 (报告会标注), 仅供参考。
 
@@ -384,6 +386,72 @@ watchlist 里的个股 (ETF/指数跳过) 出现**公开市场买入**时提示�
 **成交价单位**: 拿成交当天收盘价校验, 比值超出 1.5 倍就不和价值区比。TSM
 高管买的是台股普通股 (价格由新台币折算, 1 ADR = 5 股), 拆股前的旧价格同理
 (日线是复权的, Form 4 不是)。
+
+## 重大事件 8-K (SEC, 2026-11)
+
+watchlist 个股 (ETF/指数跳过) 近 7 天的**非业绩** 8-K, 按条目号分三级。只做提示,
+不进状态机、不当门控; 🔴 只在该标的票据旁加一句"新开 CSP/LEAP 前先读原文"。
+
+| 级别 | 条目 | 去向 |
+|---|---|---|
+| 🔴 紧急 | 1.03 破产 · 2.04 债务加速到期 · 2.06 减值 · 3.01 退市通知 · 4.01 换审计 · 4.02 财报不可依赖 · 5.01 控制权变更 · 5.02 里 CEO/CFO 离任 | 晚间邮件 + 报告置顶 + 票据提示 |
+| 🟠 重要 | 1.01/1.02 重大协议 · 2.01 并购完成 · 2.03 新增债务 · 2.05 重组 · 3.02 未登记增发 · 3.03 股东权利变更 · 5.02 其他 | 晚间邮件 + 报告 |
+| ⚪ 摘要 | 7.01 Reg FD · 8.01 其他事项 | 只进报告, 不发邮件 |
+| 不列 | 2.02 业绩 · 5.07 投票结果 · 只有 9.01 · 5.03 章程等 | — |
+
+- **晚间检查** (`--mode insider`, 同内部人那一发): 有新的 🔴/🟠 就发信, 和新内部人
+  买入合在一封里 (主题如 `晚间 SEC — 内部人买入 COHR · 8-K🔴 NVDA`)。只有 ⚪ 不发信,
+  也不记"已报过", 留给次日开盘报告带 🆕 出。
+- **开盘 / 尾盘报告**: "重大事件 8-K (近 7 天)" 一段, 🔴 → 🟠 → ⚪, 每条带受理时间
+  (盘前/盘中/盘后 = 价格在哪天反应)、正文第一句和原文链接。新申报带 🆕
+  (`data/8k_seen.json`, 手动跑不记)。
+- **5.02 怎么判 CEO/CFO 离任**: 离任动词 (resign/retire/depart/step down…) 和
+  CEO/CFO 必须在**同一句**。2026-11-16 用近 150 天真实申报校过: 按整段判 6 条
+  命中有 4 条误报 (会计官退休时另一句提到 CFO / 新董事履历"曾任某公司 CEO" /
+  CFO 卸下兼任的会计官 / CEO 交接后补报薪酬), 按句判只剩 NVDA (CEO 辞职) 和
+  MSTR (CFO 辞职) 两条真的。正文没拉到时按 🟠 处理并写明"没法判断"。
+- **屏蔽**: `watchlist.toml` 的 `mute_8k = ["7.01", "8.01"]` (按标的)。MSTR 一年
+  70 份 8-K 几乎全是每周 BTC 买入公告, 已屏蔽; 它的 1.01/3.02/5.02 等照常提醒。
+- **不覆盖**: 外国发行人的 6-K (TSM) —— 没有条目编号, 报告里写一行。
+
+**数据源 / 请求量**: 条目号和受理时间直接来自 submissions JSON (内部人模块本来就
+在拉, 同一次运行共用一个 `SecClient`, 每家公司只拉一次); 只有要显示的那几份才
+拉正文截第一句, 按申报编号缓存在 `data/8k_cache.json`。稳态每次扫描多 0-5 个请求。
+取数失败会写出来 —— **失败不等于没有申报**。
+
+**为什么 7.01/8.01 不发邮件**: 发债、回购、增发、产品新闻稿都在这两条里, 光看
+条目号分不出轻重; 按正文分级要 LLM, droplet 上没有。实测 watchlist 近一年 7.01/8.01
+两百多次, 推邮件只剩噪音。**例外 (2026-11-28)**: 正文里有一句写明在卖股票 / 可转债 /
+强制可转换优先股、或签了 ATM 协议的, 升 🟠 "融资公告" (见下节)。
+
+### 增发 / 融资申报 (424B · S-3 · 8-K 融资公告, 2026-11-28)
+
+同一份 submissions 里的 **424B 招股书补充** (424B1/2/3/4/5/7) 和 **储架注册**
+(S-3/S-3ASR/F-3/S-1) 也进上面那一段 (标题 "重大事件 8-K / 增发"), 同一个"已报过"、
+同一封晚间邮件 (主题如 `晚间 SEC — 8-K🟠 NVDA · 增发🟠 RKLB`)。`--no-8k` 一起关。
+
+| 级别 | 申报 |
+|---|---|
+| 🟠 发信 | 定价增发 / 老股东减持 (发行价、较前收折价、总额) · 增发启动 (初步招股书, 未定价) · 股票发行 (封面没解析出价格) · ATM 新额度 · 强制可转换优先股 / 可转债 / 优先股新发行 · 配股 · 7.01/8.01 融资公告 |
+| ⚪ 只列 | 发债 (含初步版, 不稀释) · ATM 修订 / 续展 · 优先股补充 · 转售登记 · 并购发股说明书 · IPO 招股书 · 储架注册 · 认不出类型 |
+
+- **封面解析**: `offering_cover.py` 是 sec-filing-downloader `app/offering_cover.py` 的原样拷贝
+  (改口径两边一起改); `offerings.py` 在它之上再分一次 —— 它拒收的初步版要按标题分发股/发债,
+  没解析出价格的股票发行也不能漏 (GOOG 6/4、META 10/28 两笔大单都是这样)。每份只读前 100KB,
+  按申报编号缓存在 `data/offering_cache.json`。
+- **修订怎么认**: 标题本身是 "Supplement No. N dated …", 或正文说 "this supplement is being
+  filed to reflect …" / "supplements and amends the prospectus supplement"。正文提到
+  "as amended by Amendment No. 1 to … Sales Agreement" 不算 (MSTR 3/23 三个新 ATM 都有这句)。
+- **封面没取到**: 先按 ⚪ 列、不记"已报过", 下次扫描拉到封面定了级别再按新申报报。
+- **8-K 融资公告**: 144A 可转债没有 424B, 最早的信号就是 8.01 (HOOD 2026-06-23 盘前 $2B);
+  "先宣布后补招股书"的增发也是 (SOFI 2025-12-04 晚 8.01, 424B3 次日收盘后)。按句判, 同句
+  里有回购 / 要约 / 分红 / 已完成 / IPO 的不算, 纯发债不算。
+
+**实测 (watchlist 17 只个股近一年, 2026-11-28)**: 69 份 424B + 5 份 S-3ASR + 1 份 S-1 →
+🟠 17 份, 落在约 8 天 (GOOG 6/2、6/4; META 10/26、10/28; MSTR 3/23; RKLB 3/17、5/20;
+SOFI 12/5); 发债 38 份全是 ⚪。8-K 融资公告: 非 MSTR 的 64 份 7.01/8.01 里升了 7 份,
+全是真的融资 (HOOD、SOFI、RKLB 三次 ATM、GOOG、META 超额配售), 没有误升。合计每年约
+10 个晚上因为增发发信。增发不进 🔴, 不加票据提示。
 
 ## 分析师预期修正 (Yahoo, 2026-10)
 
