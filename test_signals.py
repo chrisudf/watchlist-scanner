@@ -826,6 +826,20 @@ class TestDeliveryLoop(unittest.TestCase):
         self.assertIn("STAGE2_WINDOW", sent["subj"])
         self.assertTrue((tmp / f"{self.D}-close.sent").exists())
 
+    def test_resend_keeps_alert_from_marker(self):
+        # 首发失败、靠补发送达的那封也要带 ALERT (PR #39 评审)
+        from unittest.mock import patch
+        tmp = self._reports()
+        (tmp / f"{self.D}-close.alert").write_text("⚠️止损 SOFI", encoding="utf-8")
+        sent = {}
+        with patch.object(sc, "REPORTS", tmp), \
+                patch.object(sc, "send_email_report",
+                             lambda p, subj: sent.update(subj=subj)):
+            sc.resend_pending_reports(self.D, self._now())
+        self.assertTrue(sent["subj"].startswith("[watchlist] ALERT "), sent["subj"])
+        self.assertTrue(sent["subj"].endswith(" · ⚠️止损 SOFI"), sent["subj"])
+        self.assertIn("resend", sent["subj"])
+
     def test_already_sent_is_noop(self):
         from unittest.mock import patch
         tmp = self._reports(with_marker=True)
@@ -8664,6 +8678,21 @@ class TestFilings8kMain(unittest.TestCase):
         self.assertEqual(self._seen(), {})
         self.assertEqual(self._main("--mode", "close", "--force", "--no-8k"), 0)
         self.assertEqual(len(self.calls), 1)
+
+    def test_alert_reasons_persisted_with_report(self):
+        # 8-K🟠 (1.01) 不响 -> 不写 .alert
+        with self._scheduled("close", (15, 45)):
+            self.assertEqual(self._main("--mode", "close"), 0)
+        self.assertFalse(any(self.reports.glob("*.alert")))
+        off = dict(_k8ev("o-1", "important", [], filed="2026-11-14"), src="offering",
+                   labels=[("", "ATM 新额度", "important")])
+        with mock_attr(sc.filings8k, "run", lambda symbols, today, **kw: {
+                "enabled": True, "reason": None, "requests": 1, "by_symbol": {
+                    "SOFI": {"cik": 1, "events": [off], "new": [off], "missing": 0,
+                             "foreign": False}}}), self._scheduled("open", (9, 45)):
+            self.assertEqual(self._main("--mode", "open"), 0)
+        alert = next(self.reports.glob("*-open.alert")).read_text(encoding="utf-8")
+        self.assertEqual(alert, "增发🟠 SOFI")
 
 
 

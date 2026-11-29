@@ -4834,6 +4834,12 @@ def _sent_marker(report_path: Path) -> Path:
     return report_path.with_suffix(".sent")
 
 
+def _alert_marker(report_path: Path) -> Path:
+    """{date}-{mode}.alert = 这份报告的 ALERT 原因 (一行)。写报告时就落盘, 补发读它 ——
+    首发失败、靠补发送达的那封也要带 ALERT, 否则止损那天手机静默 (PR #39 评审)。"""
+    return report_path.with_suffix(".alert")
+
+
 def resend_pending_reports(d: str, now_et: datetime) -> None:
     """补发当日已写盘但没发出去的 canonical 报告 (.md 在而 .sent 不在)。
 
@@ -4861,6 +4867,12 @@ def resend_pending_reports(d: str, now_et: datetime) -> None:
             pass
         subject = (f"[watchlist] {d} {mode} {now_et:%H:%M} ET resend"
                    + (f" — {stage}" if stage else ""))
+        try:
+            why = _alert_marker(p).read_text(encoding="utf-8").strip()
+        except OSError:
+            why = ""
+        if why:
+            subject = alert_subject(subject) + " · " + why
         try:
             send_email_report(p, subject)
             marker.write_text(now_et.isoformat(), encoding="utf-8")
@@ -5118,6 +5130,17 @@ def main() -> int:
 
     REPORTS.mkdir(exist_ok=True)
     report_path.write_text(report + "\n", encoding="utf-8")
+    # ALERT 原因要在"已报过"记账之前算 (新申报靠 new), 并随报告落盘给补发用
+    alert_reasons = report_alert_reasons(results, regime, k8_meta,
+                                         stops=(mode == "close"))
+    try:
+        if alert_reasons:
+            _alert_marker(report_path).write_text(" · ".join(alert_reasons),
+                                                  encoding="utf-8")
+        else:
+            _alert_marker(report_path).unlink(missing_ok=True)
+    except OSError as e:
+        print(f"  alert: 原因没落盘 ({e}) — 补发时不带 ALERT", file=sys.stderr)
     # 报告落盘之后才记内部人买入"已报过"; 手工跑不记 —— 与 state/iv history
     # 同一个 manual 闸, 免得定时扫描把真正的新申报当旧的吞掉
     if insider_meta and insider_meta.get("enabled") and not manual:
@@ -5150,10 +5173,8 @@ def main() -> int:
         subject = (f"[watchlist] {d} {mode} {now_et:%H:%M} ET"
                    + (" manual" if manual else "")
                    + f" — {regime['stage']}")
-        reasons = report_alert_reasons(results, regime, k8_meta,
-                                       stops=(mode == "close"))
-        if reasons:
-            subject = alert_subject(subject) + " · " + " · ".join(reasons)
+        if alert_reasons:
+            subject = alert_subject(subject) + " · " + " · ".join(alert_reasons)
         try:
             send_email_report(report_path, subject)
             # 投递凭证与报告文件分开记账 — dedup 判"跑没跑过"看 .md,
