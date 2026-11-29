@@ -3680,6 +3680,38 @@ def k8_has_alert(results) -> bool:
     return any(filings8k.has_alert(r.get("8k")) for r in results)
 
 
+# 邮件主题里的紧急标记 (2026-11-29): 推送不另接 Telegram/ntfy, 就用邮件 —— 手机 Gmail
+# 只对带这个词的邮件发通知 (过滤规则 subject:"watchlist ALERT")。必须是独立的英文
+# 单词: Gmail 搜索忽略标点, "[watchlist!]" 和 "[watchlist]" 分不开; emoji 也匹配不稳
+ALERT_WORD = "ALERT"
+
+
+def alert_subject(subject: str) -> str:
+    """"[watchlist] …" -> "[watchlist] ALERT …"。"""
+    return subject.replace("[watchlist] ", f"[watchlist] {ALERT_WORD} ", 1)
+
+
+def report_alert_reasons(results, regime: dict, k8_meta=None,
+                         stops: bool = True) -> list[str]:
+    """开盘/尾盘报告要不要带 ALERT: 右侧止损 (只看尾盘 —— 止损以收盘为准)、VIX/VIX3M
+    当天穿过 1.0 (倒挂开始/解除)、新的 🔴 8-K 或增发 🟠 (盘前受理的只有开盘报告能
+    第一时间接上)。普通日子 = []。"""
+    out = []
+    stops = [r["symbol"] for r in results if stops and _has_stop(r)]
+    if stops:
+        out.append(f"⚠️止损 {', '.join(stops)}")
+    if regime.get("crossed_up"):
+        out.append("VIX 倒挂开始")
+    if regime.get("crossed_down"):
+        out.append("VIX 倒挂解除")
+    if k8_meta is not None:
+        hits = k8_alert_hits(results)
+        for key, label in ((("8-K", "urgent"), "8-K🔴"), (("增发", "important"), "增发🟠")):
+            if key in hits:
+                out.append(f"{label} {', '.join(hits[key])}")
+    return out
+
+
 def _sec_kind(e: dict) -> str:
     """晚间邮件主题里的分类: 424B / S-3 和升级成融资公告的 8-K 记"增发", 其余记
     "8-K" (同一份 8-K 里还有 🔴 条目的照记 8-K🔴)。"""
@@ -3766,6 +3798,9 @@ def run_insider_check(args, now_et: datetime) -> int:
     else:
         subject = f"[watchlist] {d} 内部人买入 — {', '.join(hits)}"
     subject += " manual" if manual else ""
+    # 只有 8-K🟠 (如董事变动) 的晚上照发, 但不带 ALERT —— 手机不响
+    if hits or ("8-K", "urgent") in k8_hits or ("增发", "important") in k8_hits:
+        subject = alert_subject(subject)
     try:
         send_email_report(report_path, subject)
         _sent_marker(report_path).write_text(now_et.isoformat(), encoding="utf-8")
@@ -4799,6 +4834,12 @@ def _sent_marker(report_path: Path) -> Path:
     return report_path.with_suffix(".sent")
 
 
+def _alert_marker(report_path: Path) -> Path:
+    """{date}-{mode}.alert = 这份报告的 ALERT 原因 (一行)。写报告时就落盘, 补发读它 ——
+    首发失败、靠补发送达的那封也要带 ALERT, 否则止损那天手机静默 (PR #39 评审)。"""
+    return report_path.with_suffix(".alert")
+
+
 def resend_pending_reports(d: str, now_et: datetime) -> None:
     """补发当日已写盘但没发出去的 canonical 报告 (.md 在而 .sent 不在)。
 
@@ -4826,6 +4867,12 @@ def resend_pending_reports(d: str, now_et: datetime) -> None:
             pass
         subject = (f"[watchlist] {d} {mode} {now_et:%H:%M} ET resend"
                    + (f" — {stage}" if stage else ""))
+        try:
+            why = _alert_marker(p).read_text(encoding="utf-8").strip()
+        except OSError:
+            why = ""
+        if why:
+            subject = alert_subject(subject) + " · " + why
         try:
             send_email_report(p, subject)
             marker.write_text(now_et.isoformat(), encoding="utf-8")
@@ -5083,6 +5130,17 @@ def main() -> int:
 
     REPORTS.mkdir(exist_ok=True)
     report_path.write_text(report + "\n", encoding="utf-8")
+    # ALERT 原因要在"已报过"记账之前算 (新申报靠 new), 并随报告落盘给补发用
+    alert_reasons = report_alert_reasons(results, regime, k8_meta,
+                                         stops=(mode == "close"))
+    try:
+        if alert_reasons:
+            _alert_marker(report_path).write_text(" · ".join(alert_reasons),
+                                                  encoding="utf-8")
+        else:
+            _alert_marker(report_path).unlink(missing_ok=True)
+    except OSError as e:
+        print(f"  alert: 原因没落盘 ({e}) — 补发时不带 ALERT", file=sys.stderr)
     # 报告落盘之后才记内部人买入"已报过"; 手工跑不记 —— 与 state/iv history
     # 同一个 manual 闸, 免得定时扫描把真正的新申报当旧的吞掉
     if insider_meta and insider_meta.get("enabled") and not manual:
@@ -5115,6 +5173,8 @@ def main() -> int:
         subject = (f"[watchlist] {d} {mode} {now_et:%H:%M} ET"
                    + (" manual" if manual else "")
                    + f" — {regime['stage']}")
+        if alert_reasons:
+            subject = alert_subject(subject) + " · " + " · ".join(alert_reasons)
         try:
             send_email_report(report_path, subject)
             # 投递凭证与报告文件分开记账 — dedup 判"跑没跑过"看 .md,

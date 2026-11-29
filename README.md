@@ -87,6 +87,17 @@ exit 1)。两条通道: 设了 `SCAN_RESEND_API_KEY` 走 Resend 的 HTTPS API,
 droplet 的出站 SMTP (25/465/587/2525 一律静默超时, 443 正常), Gmail SMTP
 在那种机器上永远连不上。
 
+**手机只对要紧的邮件响 (2026-11-29)**: 推送不另接 Telegram / ntfy, 就用邮件。要紧的那几封
+主题以 `[watchlist] ALERT` 开头:
+
+- 晚间检查: 有新的内部人买入、🔴 8-K 或增发 🟠 (只有 8-K🟠, 比如董事变动, 照发但不带 ALERT)
+- 开盘 / 尾盘报告: 右侧止损 (只看尾盘)、VIX/VIX3M 当天穿过 1.0 (倒挂开始/解除)、
+  新的 🔴 8-K 或增发 🟠; 原因列在主题末尾, 如 `… — NORMAL · ⚠️止损 SOFI`
+
+Gmail 里建一条过滤规则 `subject:"watchlist ALERT"` → 加标签 (如 watchlist-alert) 并标为重要;
+手机 Gmail 的通知设成只对这个标签响。必须是独立的英文单词: Gmail 搜索忽略标点
+(`[watchlist!]` 和 `[watchlist]` 分不开), emoji 也匹配不稳。
+
 `--force` 或 `--tickers` 视为手动测试运行: 报告写到 `*-manual.md`,
 **不推进状态机、不写 IV 历史 / 修正快照 / mNAV 历史、不记内部人买入 / 8-K "已报过"** — 盘中随便试跑, 不会污染当天真正的
 定时扫描 (定时扫描的去重只看正式报告名)。盘外跑时合约价来自最近成交
