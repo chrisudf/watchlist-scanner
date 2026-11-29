@@ -5252,7 +5252,7 @@ class TestInsiderEvening(unittest.TestCase):
     def test_news_emailed_then_marked_seen(self):
         self.assertEqual(self._check(self._args(), self.MON_2215), 0)
         self.assertEqual(self.sent, [("2026-10-05-insider.md",
-                                      "[watchlist] 2026-10-05 内部人买入 — SOFI")])
+                                      "[watchlist] ALERT 2026-10-05 内部人买入 — SOFI")])
         self.assertTrue((self.reports / "2026-10-05-insider.sent").exists())
         self.assertIn("acc-1", self._seen())
         text = (self.reports / "2026-10-05-insider.md").read_text(encoding="utf-8")
@@ -5308,7 +5308,7 @@ class TestInsiderEvening(unittest.TestCase):
         self.k8_new = {"HOOD": [_k8ev("k-1", "urgent", ["4.02"])],
                        "SOFI": [_k8ev("k-3", "important", ["5.02"])]}
         self.assertEqual(self._check(self._args(), self.MON_2215), 0)
-        self.assertEqual(self.sent[0][1], "[watchlist] 2026-10-05 晚间 SEC — "
+        self.assertEqual(self.sent[0][1], "[watchlist] ALERT 2026-10-05 晚间 SEC — "
                                           "内部人买入 SOFI · 8-K🔴 HOOD · 8-K🟠 SOFI")
         text = (self.reports / "2026-10-05-insider.md").read_text(encoding="utf-8")
         self.assertIn("## 内部人买入", text)
@@ -9029,6 +9029,36 @@ class TestCalendarEvents(unittest.TestCase):
         with mock_attr(sc.calendar_events, "block", lambda *a, **k: 1 / 0):
             body = "\n".join(sc.events_block(res, tickers, date(2026, 11, 28)))
         self.assertIn("事件表异常", body)
+
+
+# ---------------------------------------------------------------------------
+# 邮件主题紧急标记 (2026-11-29): 推送就用邮件, 手机只对 "watchlist ALERT" 响
+# ---------------------------------------------------------------------------
+
+class TestAlertSubject(unittest.TestCase):
+
+    def test_alert_subject_is_a_separate_word(self):
+        self.assertEqual(sc.alert_subject("[watchlist] 2026-12-01 close 16:00 ET — NORMAL"),
+                         "[watchlist] ALERT 2026-12-01 close 16:00 ET — NORMAL")
+
+    def test_report_reasons(self):
+        stop = {"symbol": "SOFI", "notes": ["右侧止损触发: 收盘跌破20日线 (剧本: …)"]}
+        calm = {"symbol": "NVDA", "notes": []}
+        self.assertEqual(sc.report_alert_reasons([calm], {"crossed_up": False}), [])
+        self.assertEqual(sc.report_alert_reasons([stop, calm], {}), ["⚠️止损 SOFI"])
+        # 开盘报告不看止损 (以收盘为准)
+        self.assertEqual(sc.report_alert_reasons([stop], {}, stops=False), [])
+        self.assertEqual(sc.report_alert_reasons([calm], {"crossed_up": True}), ["VIX 倒挂开始"])
+        self.assertEqual(sc.report_alert_reasons([calm], {"crossed_down": True}), ["VIX 倒挂解除"])
+
+    def test_report_reasons_sec_events(self):
+        off = dict(_k8ev("o", "important", []), src="offering")
+        res = [{"symbol": "RKLB", "notes": [], "8k": {"new": [off]}},
+               {"symbol": "NVDA", "notes": [], "8k": {"new": [_k8ev("u", "urgent", ["4.02"])]}},
+               {"symbol": "KO", "notes": [], "8k": {"new": [_k8ev("i", "important", ["5.02"])]}}]
+        self.assertEqual(sc.report_alert_reasons(res, {}, {"enabled": True}),
+                         ["8-K🔴 NVDA", "增发🟠 RKLB"])          # 8-K🟠 (董事变动) 不响
+        self.assertEqual(sc.report_alert_reasons(res, {}, None), [])   # --no-8k
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

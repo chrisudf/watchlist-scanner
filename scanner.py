@@ -3680,6 +3680,38 @@ def k8_has_alert(results) -> bool:
     return any(filings8k.has_alert(r.get("8k")) for r in results)
 
 
+# 邮件主题里的紧急标记 (2026-11-29): 推送不另接 Telegram/ntfy, 就用邮件 —— 手机 Gmail
+# 只对带这个词的邮件发通知 (过滤规则 subject:"watchlist ALERT")。必须是独立的英文
+# 单词: Gmail 搜索忽略标点, "[watchlist!]" 和 "[watchlist]" 分不开; emoji 也匹配不稳
+ALERT_WORD = "ALERT"
+
+
+def alert_subject(subject: str) -> str:
+    """"[watchlist] …" -> "[watchlist] ALERT …"。"""
+    return subject.replace("[watchlist] ", f"[watchlist] {ALERT_WORD} ", 1)
+
+
+def report_alert_reasons(results, regime: dict, k8_meta=None,
+                         stops: bool = True) -> list[str]:
+    """开盘/尾盘报告要不要带 ALERT: 右侧止损 (只看尾盘 —— 止损以收盘为准)、VIX/VIX3M
+    当天穿过 1.0 (倒挂开始/解除)、新的 🔴 8-K 或增发 🟠 (盘前受理的只有开盘报告能
+    第一时间接上)。普通日子 = []。"""
+    out = []
+    stops = [r["symbol"] for r in results if stops and _has_stop(r)]
+    if stops:
+        out.append(f"⚠️止损 {', '.join(stops)}")
+    if regime.get("crossed_up"):
+        out.append("VIX 倒挂开始")
+    if regime.get("crossed_down"):
+        out.append("VIX 倒挂解除")
+    if k8_meta is not None:
+        hits = k8_alert_hits(results)
+        for key, label in ((("8-K", "urgent"), "8-K🔴"), (("增发", "important"), "增发🟠")):
+            if key in hits:
+                out.append(f"{label} {', '.join(hits[key])}")
+    return out
+
+
 def _sec_kind(e: dict) -> str:
     """晚间邮件主题里的分类: 424B / S-3 和升级成融资公告的 8-K 记"增发", 其余记
     "8-K" (同一份 8-K 里还有 🔴 条目的照记 8-K🔴)。"""
@@ -3766,6 +3798,9 @@ def run_insider_check(args, now_et: datetime) -> int:
     else:
         subject = f"[watchlist] {d} 内部人买入 — {', '.join(hits)}"
     subject += " manual" if manual else ""
+    # 只有 8-K🟠 (如董事变动) 的晚上照发, 但不带 ALERT —— 手机不响
+    if hits or ("8-K", "urgent") in k8_hits or ("增发", "important") in k8_hits:
+        subject = alert_subject(subject)
     try:
         send_email_report(report_path, subject)
         _sent_marker(report_path).write_text(now_et.isoformat(), encoding="utf-8")
@@ -5115,6 +5150,10 @@ def main() -> int:
         subject = (f"[watchlist] {d} {mode} {now_et:%H:%M} ET"
                    + (" manual" if manual else "")
                    + f" — {regime['stage']}")
+        reasons = report_alert_reasons(results, regime, k8_meta,
+                                       stops=(mode == "close"))
+        if reasons:
+            subject = alert_subject(subject) + " · " + " · ".join(reasons)
         try:
             send_email_report(report_path, subject)
             # 投递凭证与报告文件分开记账 — dedup 判"跑没跑过"看 .md,
