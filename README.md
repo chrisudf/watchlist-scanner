@@ -289,11 +289,55 @@ crontab -e   # 粘贴 deploy/crontab.example 的内容, 路径按实际改
 
 工作方式: cron 每个扫描各两个 UTC 时点 (夏令时/冬令时各一), scanner 的
 美东窗口门自动选对的那个; 报告随 `--email` 推到你邮箱 (纯文本 markdown,
-主题 `[watchlist] 日期 mode — 阶段`); 扫描失败邮 log 尾部, 看门狗按
+主题带当天的动作摘要, 见下方"邮件主题"); 扫描失败邮 log 尾部, 看门狗按
 NYSE 日历算出当天本该有几份报告, 缺了才邮 MISSED 报警 (判据与 macOS 那份
 共用 `expected_report_modes()`)。凭据全在 `.env` (chmod 600),
 不进代码。macOS launchd 和 droplet cron 可以并存跑几天对比, 确认后
 `launchctl unload` 本机的即可。
+
+### 邮件主题 (2026-11-28)
+
+开盘和尾盘邮件的主题把正文第一屏压成一句话放在最前面, 锁屏上不点开就知道
+今天有没有事:
+
+```
+[watchlist] 新: 止损 TSLA · CSP GOOG | 延续 CSP×3 — 2026-11-27 close 15:45 ET · NORMAL
+[watchlist] 无新动作 | 延续 CSP×3 · 破下沿×1 — 2026-11-27 close 15:45 ET · NORMAL · quiet
+[watchlist] 无动作 — 2026-11-27 close 15:45 ET · NORMAL · quiet
+[watchlist] gap NVDA,TSLA · 财报 AVGO | 区内×3 — 2026-11-27 open 09:45 ET · NORMAL
+[watchlist] 无异动 | 区内×3 — 2026-11-27 open 09:45 ET · NORMAL · quiet
+[watchlist] ALERT 新: 止损 TSLA | 延续 CSP×3 — 2026-11-27 close 15:45 ET · NORMAL · ⚠️止损 TSLA
+```
+
+和上面的 ALERT 标记叠加: `ALERT` 仍紧跟 `[watchlist]`, 原因仍在末尾, 所以
+`subject:"watchlist ALERT"` 那条过滤规则不用改。带 ALERT 的那封永远不标 quiet
+(8-K / 增发不在"今日动作"里, 不这么做会出现既 ALERT 又 quiet 的主题)。
+
+- **尾盘**: 类别和"今日动作"一一对应 —— 取数失败 / 日线陈旧 / 止损 / 破下沿 /
+  LEAP / IV过门 / CSP / spread / 回踩 / 内部人买入。被拦的票 (⏸) 不进主题。
+  每类最多列 4 个代码, 多的写 `+N`。
+- **新和延续**: 和上一份定时尾盘报告 (`reports/latest-close.json`) 比, 按
+  (类别, 代码) 判 —— 区内 CSP 在区间里每天重出, 行权价换了也算延续, 只报个数。
+  止损、内部人新申报、取数失败、日线陈旧不比, 出现就算新; VIX 阶段变了也算新
+  (`新: 阶段 NORMAL→INVERTED`)。没有上一份 (第一次跑) 或手工跑 (`--force` /
+  `--tickers`) 时不分新旧, 全部列出。
+- **开盘**: 当天才有的事 (gap / 波动 / 20日线下 / 财报 / 内部人买入 / 取数失败)
+  列代码; 天天都在的状态 (区内 / 破下沿 / 区间作废) 只报个数。
+- **quiet**: 没有新东西的那封末尾带 ` · quiet`。手机响不响已经由 ALERT 过滤规则
+  管; quiet 用来给收件箱减负: 邮箱里再建一条过滤器, 主题含 `watchlist` 且含
+  `quiet` 的跳过收件箱 (加个标签留档)。报告一封不少, 只是不占收件箱。
+- **不进主题的**: 空头面进档、mNAV / 比值破线、区间过期和漂移提示、分析师修正。
+  这几段在正文里各有自己的 ⚠️, quiet 不代表它们没动静。
+- `latest-{open,close}.json` 多两个键 `subject_summary` / `quiet`; 补发的邮件沿用
+  当天那份的摘要。摘要算不出来时主题退回原来的
+  `[watchlist] 日期 mode 时刻 ET — 阶段`, 报告和邮件照常。
+- 盘前、晚间内部人、月度复盘、FAILED / MISSED 的主题没动。
+- **干脆不发 (可选, 默认关)**: `.env` 里设 `SCAN_EMAIL_SKIP_QUIET=1`, quiet 的开盘 /
+  尾盘报告就不发邮件。报告和 `latest-*.json` 照常写盘; `.sent` 里注明"没发",
+  补发不会把它补寄出去, 看门狗也不报 MISSED; 心跳照 ping。手工跑不受影响, 照发。
+  代价有两个: quiet 的判定不含上面"不进主题的"那几段, 只有它们有动静的日子
+  会收不到邮件; 发信通道坏了要等到下一个有事的日子才会暴露。带 ALERT 的那封
+  不会被跳过。过滤器那条路没有这两个问题, 优先用它。
 
 ### 剧本工具阶梯覆盖图
 

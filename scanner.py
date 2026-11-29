@@ -4004,6 +4004,158 @@ def action_block(results: list[dict]) -> list[str]:
     return lines
 
 
+# --------------------------------------------------------------------------
+# 邮件主题摘要 (2026-11-28)
+# --------------------------------------------------------------------------
+# 主题原来只有"日期 mode 时刻 — 阶段", 手机锁屏上每封长得一样, 得点开才知道
+# 今天有没有事。这里把"今日动作"那一屏压成主题里的一句话, 并和上一份定时尾盘
+# 报告比一遍: 区内 CSP 这类票在区间里每天重出, 不比的话几乎天天"有动作"。
+# 只读 results, 不碰 state/流水账 — 主题算错最多是主题不准, 不影响任何信号。
+
+SUBJECT_KINDS = (       # (键, 主题里的短词); 顺序即主题里的顺序: 先问题后机会
+    ("error", "取数失败"), ("stale", "日线陈旧"), ("stop", "止损"),
+    ("floor", "破下沿"), ("leap", "LEAP"), ("leap_iv", "IV过门"),
+    ("csp", "CSP"), ("spread", "spread"), ("retest", "回踩"),
+    ("insider", "内部人买入"),
+)
+# 这几类不和上一份比, 出现就算新: 止损和内部人申报本来就是一次性事件;
+# 取数失败/日线陈旧是数据问题, 修好之前每天都该留在主题里
+SUBJECT_ALWAYS_NEW = frozenset({"error", "stale", "stop", "insider"})
+SUBJECT_MAX_SYMS = 4    # 每类最多列几个代码, 其余 "+N" (锁屏只显示一行)
+
+OPEN_SUBJECT_KINDS = (  # 开盘报告: 当天才有的事
+    ("error", "取数失败"), ("gap", "gap"), ("move", "波动"),
+    ("sma20", "20日线下"), ("earnings", "财报"), ("insider", "内部人买入"),
+)
+OPEN_SUBJECT_STANDING = (   # 开盘报告: 天天都在的状态, 只报个数
+    ("zone_invalid", "区间作废"), ("floor", "破下沿"), ("zone", "区内"),
+)
+
+
+def action_keys(results: list[dict]) -> list[tuple[str, str]]:
+    """"今日动作"里每一条的 (类别, 代码) — 判定与 action_block 一一对应。
+
+    也拿来读上一份 latest-close.json 的 results (那里没有 cfg, 键也可能
+    比现在少), 所以一律 .get()。被拦的票 (skip_reason) 不算动作。"""
+    keys: list[tuple[str, str]] = []
+    for r in results:
+        sym = r.get("symbol")
+        if not sym:
+            continue
+        if r.get("error") or r.get("tech") is None:
+            keys.append(("error", sym))
+            continue
+        if r.get("stale_data"):
+            keys.append(("stale", sym))
+        if any("止损触发" in n for n in r.get("notes") or []):
+            keys.append(("stop", sym))
+        if r.get("below_floor"):
+            keys.append(("floor", sym))
+        leap, csp, spread = r.get("leap"), r.get("csp"), r.get("spread")
+        if leap and "skip_reason" not in leap:
+            keys.append(("leap_iv" if leap_iv_over_gate(leap) else "leap", sym))
+        if csp and "skip_reason" not in csp:
+            keys.append(("csp", sym))
+        if spread and "skip_reason" not in spread:
+            keys.append(("spread", sym))
+        elif not spread and r.get("retest"):
+            keys.append(("retest", sym))
+        if (r.get("insider") or {}).get("new"):
+            keys.append(("insider", sym))
+    return keys
+
+
+def _subject_groups(keys, kinds, with_syms: bool = True) -> str:
+    parts = []
+    for kind, label in kinds:
+        syms = [s_ for k, s_ in keys if k == kind]
+        if not syms:
+            continue
+        if with_syms:
+            more = len(syms) - SUBJECT_MAX_SYMS
+            parts.append(f"{label} {','.join(syms[:SUBJECT_MAX_SYMS])}"
+                         + (f"+{more}" if more > 0 else ""))
+        else:
+            parts.append(f"{label}×{len(syms)}")
+    return " · ".join(parts)
+
+
+def close_subject_summary(results, regime, prev=None) -> tuple[str, bool]:
+    """尾盘主题摘要 -> (一句话, quiet)。
+
+    prev = 上一份定时尾盘的 latest-close.json 内容; None = 没有可比的 (第一次
+    跑 / 手工跑), 这时全部列出、不分新旧。quiet = 相对上一份没有新东西
+    (延续的票不算新; VIX 阶段变了算新)。"""
+    keys = action_keys(results)
+    if prev is None:
+        return (_subject_groups(keys, SUBJECT_KINDS) or "无动作"), not keys
+    prev_keys = set(action_keys(prev.get("results") or []))
+    new = [k for k in keys if k[0] in SUBJECT_ALWAYS_NEW or k not in prev_keys]
+    cont = [k for k in keys if k not in new]
+    head = []
+    stage = (regime or {}).get("stage")
+    prev_stage = (prev.get("regime") or {}).get("stage")
+    if stage and prev_stage and stage != prev_stage:
+        head.append(f"阶段 {prev_stage}→{stage}")
+    grouped = _subject_groups(new, SUBJECT_KINDS)
+    if grouped:
+        head.append(grouped)
+    tail = _subject_groups(cont, SUBJECT_KINDS, with_syms=False)
+    summary = ("新: " + " · ".join(head)) if head else (
+        "无新动作" if tail else "无动作")
+    if tail:
+        summary += f" | 延续 {tail}"
+    return summary, not head
+
+
+def open_subject_summary(alerts, results) -> tuple[str, bool]:
+    """开盘主题摘要 -> (一句话, quiet)。alerts = open_alerts() 的返回值。
+
+    开盘报告没有"上一份"可比 (gap/波动是当天的事), 所以只分两堆: 当天才有的
+    (gap/波动/20日线下/财报/内部人) 列代码; 天天都在的 (区内/破下沿/区间
+    作废) 只报个数。quiet = 前一堆为空。"""
+    keys = [(kind, sym) for kind, sym, _line in alerts]
+    keys += [("error", r["symbol"]) for r in results if r.get("tech") is None]
+    keys += [("insider", r["symbol"]) for r in results
+             if (r.get("insider") or {}).get("new")]
+    events = _subject_groups(keys, OPEN_SUBJECT_KINDS)
+    standing = _subject_groups(keys, OPEN_SUBJECT_STANDING, with_syms=False)
+    summary = events or "无异动"
+    if standing:
+        summary += f" | {standing}"
+    return summary, not events
+
+
+def email_subject(d: str, mode: str, now_et: datetime, stage: str = "",
+                  summary: str | None = None, manual: bool = False,
+                  resend: bool = False, quiet: bool = False) -> str:
+    """扫描邮件的主题。
+
+    有摘要时摘要放最前 — 锁屏通知只显示主题开头的三四十个字。日期和时刻
+    仍然每封都带: 主题重复时 Gmail 会把多封归进同一会话, 再把"重复"的正文
+    折叠成三个点 (报告正文每天高度相似, 极易命中)。
+    quiet 的那封末尾多一个 ASCII 的 "quiet" — 邮箱过滤器按它分流最稳
+    (中文主题的匹配要看邮箱怎么分词)。
+    summary=None (摘要没算出来 / 旧的 latest json) 时退回原格式, 一字不差。"""
+    stamp = (f"{d} {mode} {now_et:%H:%M} ET"
+             + (" manual" if manual else "") + (" resend" if resend else ""))
+    if summary:
+        return (f"[watchlist] {summary} — {stamp}"
+                + (f" · {stage}" if stage else "") + (" · quiet" if quiet else ""))
+    return f"[watchlist] {stamp}" + (f" — {stage}" if stage else "")
+
+
+def load_prev_close() -> dict | None:
+    """上一份定时尾盘的 latest-close.json — 必须在本次覆盖它之前读。
+    读不到/读坏了返回 None (主题退回"不分新旧"), 绝不让主题弄死扫描。"""
+    try:
+        prev = json.loads(
+            (REPORTS / "latest-close.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return prev if isinstance(prev, dict) else None
+
+
 def sig_marks(sig: dict) -> str:
     m = lambda b: "✓" if b else "·"
     return (f"低{m(sig['no_new_low'])} 收{m(sig['reclaim20'])} "
@@ -4349,47 +4501,64 @@ def render_close(results, regime, ivdf, now_et, insider_meta=None,
     return "\n".join(lines)
 
 
-def render_open(results, regime, now_et, s: dict, insider_meta=None,
-                revisions_meta=None, mnav_meta=None, shortside_meta=None,
-                btcratio_meta=None, k8_meta=None) -> str:
-    d = now_et.strftime("%Y-%m-%d")
-    lines = [f"# 开盘异动 — {d} ({now_et:%H:%M} ET)", ""]
-    lines += regime_block(regime)
-    alerts = []
+def open_alerts(results, now_et, s: dict) -> list[tuple[str, str, str]]:
+    """开盘异动 -> [(类别, 代码, 报告里的那一行)]。
+
+    从 render_open 里原样搬出来 (2026-11-28): 正文印第三项, 邮件主题按前两项
+    归类 — 两边读同一份判定, 主题和正文不会各说各的。内部人买入不在这里
+    (它由 insider_meta 开关控制, render_open 自己追加)。"""
+    alerts: list[tuple[str, str, str]] = []
     for r in results:
         t = r["tech"]
         sym = r["symbol"]
         if t is None:
             continue
         if abs(t["gap_pct"]) >= s["gap_alert_pct"]:
-            alerts.append(f"- **{sym}** 开盘 gap {t['gap_pct']:+.1f}% "
-                          f"(现价 {t['close']:.2f}, 较昨收 {t['change_pct']:+.1f}%)")
+            alerts.append(("gap", sym,
+                           f"- **{sym}** 开盘 gap {t['gap_pct']:+.1f}% "
+                           f"(现价 {t['close']:.2f}, 较昨收 {t['change_pct']:+.1f}%)"))
         elif abs(t["change_pct"]) >= s["move_alert_pct"]:
-            alerts.append(f"- **{sym}** 盘初波动 {t['change_pct']:+.1f}% "
-                          f"(现价 {t['close']:.2f})")
+            alerts.append(("move", sym,
+                           f"- **{sym}** 盘初波动 {t['change_pct']:+.1f}% "
+                           f"(现价 {t['close']:.2f})"))
         zone = r["cfg"]["value_zone"]
         if r.get("zone_invalid"):
             # cfg 里的旧区间已作废 — 开盘警报不能照常催接货
-            alerts.append(f"- **{sym}** ⛔ {r['zone_invalid']} — value_zone "
-                          "已作废, 重锚 (并更新 zone_asof) 后恢复")
+            alerts.append(("zone_invalid", sym,
+                           f"- **{sym}** ⛔ {r['zone_invalid']} — value_zone "
+                           "已作废, 重锚 (并更新 zone_asof) 后恢复"))
         elif zone and t["close"] < zone[0]:
             # 破下沿 ≠ 在价值区内 — 剧本这时要的是论点检查, 不是接货动作;
             # 原来两种情形同一句"核对 CSP 挂单/接货档位"会催人继续摊
-            alerts.append(f"- **{sym}** 已跌破价值区下沿 ({zone[0]:g}-{zone[1]:g}, "
-                          f"现价 {t['close']:.2f}) — 剧本: 检查论点是否失效, "
-                          f"而不是按旧接货档继续摊")
+            alerts.append(("floor", sym,
+                           f"- **{sym}** 已跌破价值区下沿 ({zone[0]:g}-{zone[1]:g}, "
+                           f"现价 {t['close']:.2f}) — 剧本: 检查论点是否失效, "
+                           f"而不是按旧接货档继续摊"))
         elif zone and t["close"] <= zone[1]:
-            alerts.append(f"- **{sym}** 在价值区内 ({zone[0]:g}-{zone[1]:g}, "
-                          f"现价 {t['close']:.2f}) — 核对 CSP 挂单/接货档位")
+            alerts.append(("zone", sym,
+                           f"- **{sym}** 在价值区内 ({zone[0]:g}-{zone[1]:g}, "
+                           f"现价 {t['close']:.2f}) — 核对 CSP 挂单/接货档位"))
         if r.get("prev_state") in ("CONFIRMED", "TREND") and t["close"] < t["sma20"]:
-            alerts.append(f"- **{sym}** 盘中在20日线下 ({t['sma20']:.2f}) — "
-                          f"右侧移动止损以**收盘**为准, 尾盘扫描确认")
+            alerts.append(("sma20", sym,
+                           f"- **{sym}** 盘中在20日线下 ({t['sma20']:.2f}) — "
+                           f"右侧移动止损以**收盘**为准, 尾盘扫描确认"))
         if r["earnings"]:
             days = (date.fromisoformat(r["earnings"]) - now_et.date()).days
             if 0 <= days <= s["earnings_alert_days"]:
                 when = "今天" if days == 0 else f"{days} 天内"
-                alerts.append(f"- **{sym}** 财报 {when} ({r['earnings']}) — "
-                              f"short option 不跨财报; LEAP 等财报后")
+                alerts.append(("earnings", sym,
+                               f"- **{sym}** 财报 {when} ({r['earnings']}) — "
+                               f"short option 不跨财报; LEAP 等财报后"))
+    return alerts
+
+
+def render_open(results, regime, now_et, s: dict, insider_meta=None,
+                revisions_meta=None, mnav_meta=None, shortside_meta=None,
+                btcratio_meta=None, k8_meta=None) -> str:
+    d = now_et.strftime("%Y-%m-%d")
+    lines = [f"# 开盘异动 — {d} ({now_et:%H:%M} ET)", ""]
+    lines += regime_block(regime)
+    alerts = [line for _kind, _sym, line in open_alerts(results, now_et, s)]
     if insider_meta is not None:
         # 新申报的内部人买入: Form 4 大多在美东收盘后提交, 开盘报告正好接上
         alerts += insider_new_lines(results)
@@ -4840,6 +5009,16 @@ def _alert_marker(report_path: Path) -> Path:
     return report_path.with_suffix(".alert")
 
 
+def email_skip_quiet() -> bool:
+    """SCAN_EMAIL_SKIP_QUIET=1: quiet 的开盘/尾盘报告不发邮件 (默认关)。
+
+    quiet 只看"今日动作"那一屏 + VIX 阶段 + 内部人新申报 + 取数问题 (见
+    close_subject_summary / open_subject_summary)。空头面进档、mNAV/比值破线、
+    区间过期/漂移提示不在判定里 — 开了这个开关, 只有这几段有动静的日子收不到
+    邮件 (报告照常写盘)。不想漏就别开, 改用邮箱过滤器按主题里的 quiet 分流。"""
+    return os.environ.get("SCAN_EMAIL_SKIP_QUIET", "").strip() == "1"
+
+
 def resend_pending_reports(d: str, now_et: datetime) -> None:
     """补发当日已写盘但没发出去的 canonical 报告 (.md 在而 .sent 不在)。
 
@@ -4858,15 +5037,20 @@ def resend_pending_reports(d: str, now_et: datetime) -> None:
         marker = _sent_marker(p)
         if not p.exists() or marker.exists():
             continue
-        stage = ""
+        stage, summary, quiet = "", None, False
         try:
             latest = json.loads(
                 (REPORTS / f"latest-{mode}.json").read_text(encoding="utf-8"))
             stage = (latest.get("regime") or {}).get("stage", "")
+            # 摘要只在 latest json 确是这一天写的时候才用 — 它是"最近一份",
+            # 不保证和待补发的那份报告同一天
+            if str(latest.get("generated_et", "")).startswith(d):
+                summary = latest.get("subject_summary") or None
+                quiet = bool(latest.get("quiet"))
         except Exception:
             pass
-        subject = (f"[watchlist] {d} {mode} {now_et:%H:%M} ET resend"
-                   + (f" — {stage}" if stage else ""))
+        subject = email_subject(d, mode, now_et, stage, summary, resend=True,
+                                quiet=quiet)
         try:
             why = _alert_marker(p).read_text(encoding="utf-8").strip()
         except OSError:
@@ -5154,8 +5338,28 @@ def main() -> int:
             filings8k.mark_seen(k8_meta, now_et.date(), DATA)
         except OSError as e:
             print(f"  8-K: 记录已报过失败 ({e}) — 下次扫描会重报", file=sys.stderr)
+    # 邮件主题摘要: 要在下面覆盖 latest-close.json 之前算 (尾盘那份要和上一份
+    # 比)。手工跑不比 — 当天的定时报告可能已经写过, 比出来全是"延续"。
+    # 整段包在 try 里: 主题算不出来就退回原格式, 不能因为它丢掉报告和邮件
+    subject_summary, quiet = None, False
+    try:
+        if mode == "close":
+            subject_summary, quiet = close_subject_summary(
+                results, regime, None if manual else load_prev_close())
+        else:
+            subject_summary, quiet = open_subject_summary(
+                open_alerts(results, now_et, settings), results)
+    except Exception as e:
+        print(f"  subject summary failed ({e!r}) — 主题退回原格式",
+              file=sys.stderr)
+    # 带 ALERT 的那封 (止损 / VIX 穿 1.0 / 🔴8-K / 增发🟠) 不能同时标 quiet:
+    # 8-K 和增发不在"今日动作"里, 摘要会判成没新东西, 结果主题既 ALERT 又 quiet,
+    # 邮箱的 quiet 过滤器会把它挪出收件箱, SCAN_EMAIL_SKIP_QUIET 更会直接不发
+    if alert_reasons:
+        quiet = False
     latest = {
         "mode": mode, "generated_et": now_et.isoformat(), "regime": regime,
+        "subject_summary": subject_summary, "quiet": quiet,
         "results": [{k: v for k, v in r.items() if k != "cfg"} for r in results],
     }
     (REPORTS / f"latest-{mode}{suffix}.json").write_text(
@@ -5170,22 +5374,32 @@ def main() -> int:
         # 带上扫描时间: 主题重复时 Gmail 会把多封归进同一会话, 然后把
         # "重复"的正文折叠成 "Show quoted text" / 三个点 —— 报告正文每天
         # 高度相似, 极易命中。每封主题唯一就不会归会话, 也就不会被折叠。
-        subject = (f"[watchlist] {d} {mode} {now_et:%H:%M} ET"
-                   + (" manual" if manual else "")
-                   + f" — {regime['stage']}")
+        subject = email_subject(d, mode, now_et, regime["stage"],
+                                subject_summary, manual=manual, quiet=quiet)
         if alert_reasons:
             subject = alert_subject(subject) + " · " + " · ".join(alert_reasons)
-        try:
-            send_email_report(report_path, subject)
-            # 投递凭证与报告文件分开记账 — dedup 判"跑没跑过"看 .md,
-            # watchdog 判"送没送到"看 .sent, 补发看两者之差
-            _sent_marker(report_path).write_text(now_et.isoformat(),
-                                                 encoding="utf-8")
-            print(f"email sent to {os.environ.get('SCAN_EMAIL_TO')}")
+        if quiet and not alert_reasons and not manual and email_skip_quiet():
+            # 可选 (默认关): 没有新东西的那份不发。报告和 latest json 照常
+            # 写盘; .sent 也照写 (内容注明没发) — 否则下一次 fire 的补发会把
+            # 它补寄出去, 看门狗也会报"已写盘未送达"。心跳照 ping: 这一趟
+            # 扫描是成功的, 只是按配置不出声
+            _sent_marker(report_path).write_text(
+                f"quiet — not sent (SCAN_EMAIL_SKIP_QUIET=1): {subject_summary} "
+                f"{now_et.isoformat()}", encoding="utf-8")
+            print(f"quiet ({subject_summary}) — email not sent (SCAN_EMAIL_SKIP_QUIET=1)")
             ping_heartbeat()
-        except Exception as e:
-            print(f"EMAIL FAILED: {e}", file=sys.stderr)
-            rc = 1
+        else:
+            try:
+                send_email_report(report_path, subject)
+                # 投递凭证与报告文件分开记账 — dedup 判"跑没跑过"看 .md,
+                # watchdog 判"送没送到"看 .sent, 补发看两者之差
+                _sent_marker(report_path).write_text(now_et.isoformat(),
+                                                     encoding="utf-8")
+                print(f"email sent to {os.environ.get('SCAN_EMAIL_TO')}")
+                ping_heartbeat()
+            except Exception as e:
+                print(f"EMAIL FAILED: {e}", file=sys.stderr)
+                rc = 1
     # 扩展快照 (标普 100) 排在报告和邮件之后 —— 发信失败也照存, 快照与投递无关;
     # 闸和 watchlist 那份快照一样: 只有定时尾盘扫描
     if mode == "close" and not manual and revisions_meta is not None:
