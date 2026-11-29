@@ -9380,6 +9380,21 @@ class TestEmailSubjectMain(unittest.TestCase):
         self.assertTrue(self._latest()["quiet"])
         self.assertEqual(self._latest()["generated_et"][:10], self._today())
 
+    def test_alert_report_is_never_quiet(self):
+        # 8-K/增发不在"今日动作"里, 摘要会判 quiet — 但带 ALERT 的那封不能再挂 quiet,
+        # 否则 quiet 过滤器把它挪出收件箱 (SCAN_EMAIL_SKIP_QUIET 时干脆不发)
+        with mock_attr(sc, "close_subject_summary",
+                       lambda results, regime, prev=None: ("无新动作 | 延续 CSP×2", True)), \
+                mock_attr(sc, "report_alert_reasons",
+                          lambda results, regime, k8_meta=None, stops=True: ["8-K🔴 XYZ"]):
+            self.assertEqual(self._main("--mode", "close"), 0)
+        subject = self.sent[0][1]
+        self.assertTrue(subject.startswith("[watchlist] ALERT 无新动作 | 延续 CSP×2 — "),
+                        subject)
+        self.assertTrue(subject.endswith(" ET · NORMAL · 8-K🔴 XYZ"), subject)
+        self.assertNotIn("quiet", subject)
+        self.assertFalse(self._latest()["quiet"])
+
     def test_manual_run_has_no_baseline(self):
         (self.reports / "latest-close.json").write_text(
             json.dumps({"regime": {"stage": "NORMAL"}, "results": []}), encoding="utf-8")
@@ -9516,6 +9531,14 @@ class TestEmailSkipQuiet(unittest.TestCase):
             self.assertEqual(self._main("--mode", "close"), 0)
         self.assertEqual(len(self.sent), 1)
         self.assertNotIn("quiet", self._marker().read_text(encoding="utf-8"))
+
+    def test_alert_report_is_sent_even_if_summary_says_quiet(self):
+        with mock_env("SCAN_EMAIL_SKIP_QUIET", "1"), \
+                mock_attr(sc, "report_alert_reasons",
+                          lambda results, regime, k8_meta=None, stops=True: ["增发🟠 XYZ"]):
+            self.assertEqual(self._main("--mode", "close"), 0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0][1].startswith("[watchlist] ALERT "), self.sent[0][1])
 
     def test_manual_run_always_sends(self):
         with mock_env("SCAN_EMAIL_SKIP_QUIET", "1"):
