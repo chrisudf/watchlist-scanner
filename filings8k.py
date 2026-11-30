@@ -108,6 +108,8 @@ SHARES_CONCEPTS = (("dei", "EntityCommonStockSharesOutstanding", "cover"),
 SHARES_FORMS = ("10-Q", "10-K", "10-Q/A", "10-K/A", "20-F", "40-F")
 SHARES_REFRESH_DAYS = 30
 SHARES_MAX_AGE_DAYS = 400
+SHARES_COVER_STALE_DAYS = 120   # 封面股数比这旧 -> 再看加权股数, 取新的
+MAX_SHARES_FETCH_PER_RUN = 10   # 股本请求单独计数, 不占 MAX_FETCH_PER_RUN
 
 # 7.01/8.01 里的融资公告 -> 升 🟠 (2026-11-28 增发提醒)。144A 可转债、"先发 8-K 后补
 # 招股书"的增发, 最早 (有时唯一) 的 SEC 信号就是这两条: HOOD 2026-06-23 盘前的 8.01
@@ -430,42 +432,43 @@ def shares_outstanding(client, cik: int, today: date, cache: dict,
     """一个发行人的股本 {"shares", "end", "src"} —— 缓存一个月; 取不到 = None.
 
     404 (多类股公司没有 dei 封面股数) 是正常情况, 换下一个口径; 网络错不进缓存
-    (下次再试), 也不算 SEC 挂了 —— 这只是一句附加说明。"""
+    (下次再试), 也不算 SEC 挂了 —— 这只是一句附加说明。封面股数期末超过
+    SHARES_COVER_STALE_DAYS 天时也看加权股数, 取期末新的那个 (IREN 的封面股数只在
+    10-Q 上有, 停在 4/30; 9/30 的加权股数多 11%, 回测 2026-11-30)。"""
     key = str(cik)
     ent = cache.get(key)
     if ent and ent.get("fetched", "") >= (today - timedelta(days=SHARES_REFRESH_DAYS)).isoformat():
         return ent.get("value")
+    stale = (today - timedelta(days=SHARES_COVER_STALE_DAYS)).isoformat()
+    value = None
     for tax, con, src in SHARES_CONCEPTS:
+        # 预算用完 / 取数失败: 手上有 (旧的封面股数) 就先用, 都不进缓存 —— 下次再试
         if budget[0] <= 0:
-            return None
+            return value
         budget[0] -= 1
         try:
             got = pick_shares(client.get_json(CONCEPT_URL.format(cik=cik, tax=tax, con=con)), today)
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 continue
-            return None
+            return value
         except Exception:       # noqa: BLE001 — 附加说明, 任何失败都只是不显示
-            return None
-        if got:
+            return value
+        if got and (value is None or got["end"] > value["end"]):
             value = dict(got, src=src)
+        if value and value["end"] >= stale:
             break
-    else:
-        value = None
     cache[key] = {"fetched": today.isoformat(), "value": value}
     return value
 
 
 def offer_event(form: str, acc: str, filed: str, accepted_raw: str, url: str,
-                info: dict | None, dilution: str = "") -> dict:
+                info: dict | None) -> dict:
     """一份 424B / S-3 -> 与 8-K 同形状的事件 (src="offering", 没有条目号)。
 
     封面没取到的 424B (info=None) 标 pending: 分不出发股还是发债, 先按 ⚪ 列,
-    不记"已报过" —— 下次扫描拉到封面、定了级别, 才按新申报报 (🟠 就进晚间邮件)。
-    dilution = offerings.dilution() 的一句 (只给 🟠), 接在细节后面。"""
+    不记"已报过" —— 下次扫描拉到封面、定了级别, 才按新申报报 (🟠 就进晚间邮件)。"""
     tier, label, detail = offerings.classify(form, info, filed)
-    if dilution and tier == "important":
-        detail = ", ".join(x for x in (detail, dilution) if x)
     return {"acc": acc, "form": form, "filed": filed,
             "accepted": accepted_et(accepted_raw), "timing": timing_label(accepted_raw),
             "items": [], "url": url, "amend": form.endswith("/A"),
@@ -476,7 +479,7 @@ def offer_event(form: str, acc: str, filed: str, accepted_raw: str, url: str,
 
 def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
                mute=(), offer_cache: dict | None = None, *,
-               shares_cache: dict | None = None,
+               shares_cache: dict | None = None, shares_budget: list[int] | None = None,
                price: float | None = None) -> tuple[list[dict], dict]:
     """一个发行人近 WINDOW_DAYS 天、要显示的 8-K 和增发申报 (新的在前).
 
@@ -496,6 +499,7 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
     any_foreign = any(f in FOREIGN_FORMS and rec["filingDate"][i] >= fstart
                       for i, f in enumerate(rec["form"]))
     events, missing, fails = [], 0, [0]
+    dil_todo: list[tuple[dict, dict]] = []      # 🟠 增发, 最后补占总股本
 
     def fetch(url: str, parse):
         """预算内拉一份正文并解析。预算用完 / 单份网络错 = None (调用方记 missing,
@@ -535,14 +539,10 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
                     else:
                         offer_cache[acc] = {"v": offerings.PARSE_VERSION, "filed": filed,
                                             "info": info}
-            dil = ""
-            if (shares_cache is not None and info is not None
-                    and offerings.classify(form, info, filed)[0] == "important"):
-                dil = offerings.dilution(
-                    info, filed, shares_outstanding(client, cik, today, shares_cache, budget),
-                    price)
-            events.append(offer_event(form, acc, filed, col("acceptanceDateTime", i),
-                                      url, info, dil))
+            ev = offer_event(form, acc, filed, col("acceptanceDateTime", i), url, info)
+            if info is not None and ev["tier"] == "important":
+                dil_todo.append((ev, info))
+            events.append(ev)
             continue
         items = parse_items(col("items", i), mute)
         if classify(items, {}) is None:
@@ -569,6 +569,15 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
             "snippet": pick_snippet(cls["labels"], secs, cls["fin"]),
             "body_missing": ent is None,
         })
+    # 占总股本放在最后、用自己的预算: 股本请求不能挤掉 8-K 正文和封面 (回测 2026-11-30:
+    # 共用预算时冷缓存跑满 40 份, GOOG 6/2 两份 🟠 封面被挤成 pending ⚪)
+    if dil_todo and shares_cache is not None:
+        so = shares_outstanding(client, cik, today, shares_cache,
+                                shares_budget if shares_budget is not None else [2])
+        for ev, info in dil_todo:
+            dil = offerings.dilution(info, ev["filed"], so, price)
+            if dil:
+                ev["snippet"] = ", ".join(x for x in (ev["snippet"], dil) if x)
     return events, {"missing": missing, "foreign": any_foreign and not any_8k}
 
 
@@ -614,6 +623,7 @@ def run(symbols: list[str], today: date, *, data_dir: Path,
         return out
 
     budget = [MAX_FETCH_PER_RUN]
+    shares_budget = [MAX_SHARES_FETCH_PER_RUN]
     down: str | None = None
     net_fails = 0
     for sym in symbols:
@@ -628,6 +638,7 @@ def run(symbols: list[str], today: date, *, data_dir: Path,
             events, status = events_for(client, cik, today, cache, budget,
                                         mute=tuple(mutes.get(sym) or ()),
                                         offer_cache=ocache, shares_cache=scache,
+                                        shares_budget=shares_budget,
                                         price=prices.get(sym))
         except SecUnavailable as e:
             down = str(e)

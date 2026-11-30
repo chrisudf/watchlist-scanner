@@ -9001,6 +9001,33 @@ class TestOfferingsRun(unittest.TestCase):
         cache = json.loads((self.dir / k8.SHARES_NAME).read_text(encoding="utf-8"))
         self.assertEqual(cache[str(K8_CIK)]["value"]["src"], "weighted")
 
+    def test_shares_fetch_does_not_eat_cover_budget(self):
+        # 预算刚好够两份封面: 股本请求走自己的预算, 不能把后面那份封面挤成 pending
+        # (回测 2026-11-30: 共用预算时 GOOG 6/2 两份 🟠 封面被挤掉)
+        with mock_attr(k8, "MAX_FETCH_PER_RUN", 2):
+            info = self._run(self._client(), prices={"RKLB": 50.0})["by_symbol"]["RKLB"]
+        ev = {e["acc"]: e for e in info["events"]}
+        self.assertFalse(ev["o-1"]["pending"])
+        self.assertEqual(info["missing"], 0)
+        self.assertIn("总股本", ev["o-3"]["snippet"])
+
+    def test_stale_cover_shares_take_newer_weighted(self):
+        # IREN: 封面股数停在 4/30, 加权股数到 9/30 —— 取期末新的
+        self.subs[_concept_url("EntityCommonStockSharesOutstanding")] = _concept(
+            [(357_000_000, "2026-04-30", "10-Q", "2026-05-10", None)])
+        self.subs[_concept_url("WeightedAverageNumberOfSharesOutstandingBasic")] = _concept(
+            [(398_000_000, "2026-09-30", "10-Q", "2026-11-05", "2026-07-01")])
+        c = self._client()
+        so = k8.shares_outstanding(c, K8_CIK, self.TODAY, {}, [10])
+        self.assertEqual(so, {"shares": 398_000_000, "end": "2026-09-30", "src": "weighted"})
+        self.assertEqual(c.requests, 2)
+        # 封面股数够新就不再拉加权 (setUp 里那份是 11/04)
+        self.subs[_concept_url("EntityCommonStockSharesOutstanding")] = _concept(
+            [(600_000_000, "2026-11-04", "10-Q", "2026-11-09", None)])
+        c = self._client()
+        self.assertEqual(k8.shares_outstanding(c, K8_CIK, self.TODAY, {}, [10])["src"], "cover")
+        self.assertEqual(c.requests, 1)
+
     def test_shares_network_error_not_cached(self):
         class Down(_FakeSec):
             def get_json(self, url):
