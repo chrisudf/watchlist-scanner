@@ -9089,5 +9089,527 @@ class TestAlertSubject(unittest.TestCase):
                          ["8-K🔴 NVDA", "增发🟠 RKLB"])          # 8-K🟠 (董事变动) 不响
         self.assertEqual(sc.report_alert_reasons(res, {}, None), [])   # --no-8k
 
+
+# ---------------------------------------------------------------------------
+# 邮件主题摘要 (2026-11-28) — 主题带"今日动作"摘要, 并与上一份尾盘报告比新旧
+# ---------------------------------------------------------------------------
+
+class TestEmailSubject(unittest.TestCase):
+    CSP = {"exp": "2026-12-18", "strike": 90.0, "mid": 1.20, "delta": -0.12,
+           "annualized_pct": 14.0}
+    LEAP = {"exp": "2028-01-21", "strike": 80.0, "mid": 30.0, "delta": 0.80}
+    SPREAD = {"exp": "2027-03-19", "long_strike": 100.0, "short_strike": 120.0,
+              "debit": 6.0}
+    STOP = "止损触发: 收盘跌破20日线"
+
+    def _r(self, sym, **kw):
+        base = {"symbol": sym, "error": None, "tech": {"close": 100.0},
+                "notes": [], "state": "LEFT_ZONE", "leap": None, "csp": None,
+                "iv30": None, "cfg": {"value_zone": [80, 95], "options": True}}
+        base.update(kw)
+        return base
+
+    def _prev(self, results, stage="NORMAL"):
+        # 与 main() 写 latest-close.json 同一条路: 去掉 cfg, 过一遍 JSON
+        return json.loads(json.dumps(
+            {"regime": {"stage": stage},
+             "results": [{k: v for k, v in r.items() if k != "cfg"} for r in results]},
+            default=str))
+
+    # ---- action_keys ---------------------------------------------------------
+
+    def test_keys_cover_every_actionable_line_of_action_block(self):
+        rs = [self._r("AAA", notes=[self.STOP], state="PULLBACK"),
+              self._r("BBB", csp=dict(self.CSP)),
+              self._r("CCC", leap=dict(self.LEAP), state="CONFIRMED"),
+              self._r("DDD", leap=dict(self.LEAP, iv_gauge={"band": "D", "atm_iv": 0.62})),
+              self._r("EEE", spread=dict(self.SPREAD), state="TREND"),
+              self._r("FFF", retest=True, state="TREND"),
+              self._r("GGG", state="UPTREND")]
+        keys = sc.action_keys(rs)
+        self.assertEqual(keys, [("stop", "AAA"), ("csp", "BBB"), ("leap", "CCC"),
+                                ("leap_iv", "DDD"), ("spread", "EEE"), ("retest", "FFF")])
+        # 主题里点到的每个代码, 正文"今日动作"都有它的一行; 没点到的进"其余无动作"
+        block = "\n".join(sc.action_block(rs))
+        for _kind, sym in keys:
+            self.assertIn(f"**{sym}**", block)
+        self.assertIn("其余今日无动作: GGG", block)
+
+    def test_blocked_tickets_are_not_actions(self):
+        halt = {"skip_reason": "VX 期货全曲线倒挂 — 停开新票", "regime_halt": True}
+        rs = [self._r("AAA", csp={"skip_reason": "年化仅 6.0%"},
+                      leap={"skip_reason": "财报 2026-12-09 就在 6 天后"}),
+              self._r("BBB", csp=dict(halt), spread=dict(halt), retest=True)]
+        self.assertEqual(sc.action_keys(rs), [])
+        self.assertEqual(sc.close_subject_summary(rs, {"stage": "NORMAL"}), ("无动作", True))
+
+    def test_floor_insider_stale_and_error(self):
+        rs = [self._r("AAA", below_floor=True, csp=dict(self.CSP)),
+              self._r("BBB", insider={"new": [{"acc": "x"}], "summary": None}),
+              self._r("CCC", insider={"new": [], "summary": {"value": 1}}),
+              self._r("DDD", stale_data=True),
+              self._r("EEE", error="no price history", tech=None, csp=dict(self.CSP))]
+        self.assertEqual(sc.action_keys(rs),
+                         [("floor", "AAA"), ("csp", "AAA"), ("insider", "BBB"),
+                          ("stale", "DDD"), ("error", "EEE")])
+        # 问题排在机会前面
+        self.assertEqual(sc.close_subject_summary(rs, {"stage": "NORMAL"})[0],
+                         "取数失败 EEE · 日线陈旧 DDD · 破下沿 AAA · CSP AAA · 内部人买入 BBB")
+
+    def test_keys_survive_sparse_prev_rows(self):
+        # 上一份 json 可能是旧版本写的: 缺键、多键都不能抛
+        self.assertEqual(sc.action_keys([{}, {"symbol": "AAA", "tech": {}},
+                                         {"symbol": "BBB", "tech": {"close": 1},
+                                          "notes": None, "csp": dict(self.CSP)}]),
+                         [("csp", "BBB")])
+
+    # ---- close_subject_summary ----------------------------------------------
+
+    def test_no_baseline_lists_everything_without_new_label(self):
+        rs = [self._r("AAA", notes=[self.STOP]), self._r("BBB", csp=dict(self.CSP))]
+        self.assertEqual(sc.close_subject_summary(rs, {"stage": "NORMAL"}, None),
+                         ("止损 AAA · CSP BBB", False))
+
+    def test_continuing_tickets_are_quiet(self):
+        # 区内 CSP 每天重出 (行权价/到期会变) — 同一代码同一类不算新
+        rs = [self._r("BBB", csp=dict(self.CSP)), self._r("CCC", csp=dict(self.CSP))]
+        prev = self._prev([self._r("BBB", csp=dict(self.CSP, strike=85.0)),
+                           self._r("CCC", csp=dict(self.CSP, exp="2026-12-11"))])
+        self.assertEqual(sc.close_subject_summary(rs, {"stage": "NORMAL"}, prev),
+                         ("无新动作 | 延续 CSP×2", True))
+
+    def test_new_ticket_next_to_continuing_ones(self):
+        rs = [self._r("BBB", csp=dict(self.CSP)), self._r("CCC", csp=dict(self.CSP)),
+              self._r("DDD", csp=dict(self.CSP), below_floor=True)]
+        prev = self._prev([self._r("BBB", csp=dict(self.CSP)),
+                           self._r("CCC", csp=dict(self.CSP)), self._r("DDD")])
+        self.assertEqual(sc.close_subject_summary(rs, {"stage": "NORMAL"}, prev),
+                         ("新: 破下沿 DDD · CSP DDD | 延续 CSP×2", False))
+
+    def test_same_symbol_different_kind_is_new(self):
+        rs = [self._r("BBB", leap=dict(self.LEAP))]
+        prev = self._prev([self._r("BBB", csp=dict(self.CSP))])
+        self.assertEqual(sc.close_subject_summary(rs, {"stage": "NORMAL"}, prev),
+                         ("新: LEAP BBB", False))
+
+    def test_stop_insider_and_data_problems_are_always_new(self):
+        rs = [self._r("AAA", notes=[self.STOP]),
+              self._r("BBB", insider={"new": [{"acc": "y"}]}),
+              self._r("CCC", stale_data=True),
+              self._r("DDD", error="boom", tech=None)]
+        prev = self._prev([self._r("AAA", notes=[self.STOP]),
+                           self._r("BBB", insider={"new": [{"acc": "x"}]}),
+                           self._r("CCC", stale_data=True),
+                           self._r("DDD", error="boom", tech=None)])
+        summary, quiet = sc.close_subject_summary(rs, {"stage": "NORMAL"}, prev)
+        self.assertEqual(summary, "新: 取数失败 DDD · 日线陈旧 CCC · 止损 AAA · 内部人买入 BBB")
+        self.assertFalse(quiet)
+
+    def test_stage_change_is_news_even_with_no_tickets(self):
+        prev = self._prev([self._r("AAA")], stage="NORMAL")
+        self.assertEqual(sc.close_subject_summary([self._r("AAA")], {"stage": "INVERTED"}, prev),
+                         ("新: 阶段 NORMAL→INVERTED", False))
+        self.assertEqual(sc.close_subject_summary([self._r("AAA")], {"stage": "NORMAL"}, prev),
+                         ("无动作", True))
+        # 上一份没有阶段 (读坏了/旧文件) 不算"变了"
+        self.assertEqual(sc.close_subject_summary([self._r("AAA")], {"stage": "NORMAL"},
+                                                  {"results": []}), ("无动作", True))
+
+    def test_long_symbol_lists_are_capped(self):
+        rs = [self._r(s_, csp=dict(self.CSP)) for s_ in "ABCDEF"]
+        self.assertEqual(sc.close_subject_summary(rs, {"stage": "NORMAL"})[0],
+                         "CSP A,B,C,D+2")
+
+    # ---- email_subject -------------------------------------------------------
+
+    NOW = datetime(2026, 11, 27, 15, 45, tzinfo=sc.ET)
+
+    def test_subject_without_summary_is_the_old_format(self):
+        self.assertEqual(sc.email_subject("2026-11-27", "close", self.NOW, "NORMAL"),
+                         "[watchlist] 2026-11-27 close 15:45 ET — NORMAL")
+        self.assertEqual(sc.email_subject("2026-11-27", "close", self.NOW, "NORMAL", manual=True),
+                         "[watchlist] 2026-11-27 close 15:45 ET manual — NORMAL")
+        self.assertEqual(sc.email_subject("2026-11-27", "close", self.NOW, "", resend=True),
+                         "[watchlist] 2026-11-27 close 15:45 ET resend")
+        self.assertEqual(sc.email_subject("2026-11-27", "close", self.NOW, "STAGE1", "",
+                                          resend=True),
+                         "[watchlist] 2026-11-27 close 15:45 ET resend — STAGE1")
+
+    def test_subject_leads_with_summary_and_stays_unique_per_run(self):
+        s1 = sc.email_subject("2026-11-27", "close", self.NOW, "NORMAL", "新: CSP GOOG")
+        self.assertEqual(s1, "[watchlist] 新: CSP GOOG — 2026-11-27 close 15:45 ET · NORMAL")
+        # 同一摘要连续两天: 日期在主题里, Gmail 不会归进同一会话
+        s2 = sc.email_subject("2026-11-30", "close", self.NOW, "NORMAL", "新: CSP GOOG")
+        self.assertNotEqual(s1, s2)
+
+    def test_quiet_subject_ends_with_an_ascii_tag_for_mail_filters(self):
+        self.assertEqual(
+            sc.email_subject("2026-11-27", "close", self.NOW, "NORMAL",
+                             "无新动作 | 延续 CSP×3", quiet=True),
+            "[watchlist] 无新动作 | 延续 CSP×3 — 2026-11-27 close 15:45 ET · NORMAL · quiet")
+        # 有事的那封不带; 退回原格式的那封也不带 (没有摘要就谈不上 quiet)
+        self.assertNotIn("quiet", sc.email_subject("2026-11-27", "close", self.NOW,
+                                                   "NORMAL", "新: CSP GOOG"))
+        self.assertNotIn("quiet", sc.email_subject("2026-11-27", "close", self.NOW,
+                                                   "NORMAL", None, quiet=True))
+
+    # ---- 开盘 ---------------------------------------------------------------
+
+    def _o(self, sym, close=100.0, zone=None, **tech):
+        r = TestRenderOpenZoneAlert._r(TestRenderOpenZoneAlert(), sym, close, zone)
+        r["tech"].update(tech)
+        return r
+
+    OPEN_NOW = datetime(2026, 11, 27, 9, 45, tzinfo=sc.ET)
+
+    def _open(self, rs):
+        return sc.open_alerts(rs, self.OPEN_NOW, sc.SETTINGS_DEFAULTS)
+
+    def test_open_alert_kinds_and_body_use_the_same_lines(self):
+        rs = [self._o("AAA", gap_pct=2.1, change_pct=2.4),
+              self._o("BBB", change_pct=-2.5),
+              self._o("CCC", 40.0, [45.0, 57.5]),
+              self._o("DDD", 50.0, [45.0, 57.5]),
+              dict(self._o("EEE", sma20=110.0), prev_state="TREND"),
+              dict(self._o("FFF"), earnings="2026-11-28"),
+              dict(self._o("GGG", 9.0, [13.0, 16.0]), zone_invalid="拆股 2:1 @ 2026-11-20"),
+              dict(self._o("HHH"), tech=None, error="no data")]
+        alerts = self._open(rs)
+        self.assertEqual([(k, s_) for k, s_, _ in alerts],
+                         [("gap", "AAA"), ("move", "BBB"), ("floor", "CCC"), ("zone", "DDD"),
+                          ("sma20", "EEE"), ("earnings", "FFF"), ("zone_invalid", "GGG")])
+        text = sc.render_open(rs, dict(TestRenderOpenZoneAlert.REGIME), self.OPEN_NOW,
+                              sc.SETTINGS_DEFAULTS)
+        for _kind, _sym, line in alerts:
+            self.assertIn(line, text)
+        self.assertEqual(
+            sc.open_subject_summary(alerts, rs),
+            ("取数失败 HHH · gap AAA · 波动 BBB · 20日线下 EEE · 财报 FFF"
+             " | 区间作废×1 · 破下沿×1 · 区内×1", False))
+
+    def test_open_with_only_standing_conditions_is_quiet(self):
+        rs = [self._o("DDD", 50.0, [45.0, 57.5]), self._o("ZZZ")]
+        self.assertEqual(sc.open_subject_summary(self._open(rs), rs), ("无异动 | 区内×1", True))
+        self.assertEqual(sc.open_subject_summary(self._open(rs[1:]), rs[1:]), ("无异动", True))
+
+    def test_open_insider_buy_is_an_event(self):
+        rs = [dict(self._o("SOFI"), insider={"new": [{"acc": "a"}]})]
+        self.assertEqual(sc.open_subject_summary(self._open(rs), rs),
+                         ("内部人买入 SOFI", False))
+
+
+class TestEmailSubjectMain(unittest.TestCase):
+    """main() 的接线: 摘要进主题和 latest json; 尾盘和上一份定时报告比, 手工跑不比;
+    摘要算崩了退回原主题、照常发信; 补发沿用当天那份的摘要。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.reports, self.data = root / "reports", root / "data"
+        self.reports.mkdir()
+        self.sent = []
+        cfg = {**sc.TICKER_DEFAULTS, "value_zone": [13.0, 16.0]}
+        tickers = {"SOFI": cfg, "QQQ": {**sc.TICKER_DEFAULTS, "kind": "index"}}
+        self.patches = [
+            mock_attr(sc, "REPORTS", self.reports), mock_attr(sc, "DATA", self.data),
+            mock_attr(sc, "IV_HISTORY", self.data / "iv_history.csv"),
+            mock_attr(sc, "load_config", lambda: (dict(sc.SETTINGS_DEFAULTS), dict(tickers))),
+            mock_attr(sc, "fetch_regime", lambda s: dict(TestRenderOpenZoneAlert.REGIME)),
+            mock_attr(sc, "batch_history", lambda syms: {s_: None for s_ in syms}),
+            mock_attr(sc, "market_is_live", lambda: True),
+            mock_attr(sc, "next_earnings", lambda tk: None),
+            mock_attr(sc, "load_state", lambda: {}),
+            mock_attr(sc, "save_state", lambda st: None),
+            mock_attr(sc, "append_journal", lambda rows, path=None: 0),
+            mock_attr(sc, "resend_pending_reports", lambda d, t: None),
+            mock_attr(sc, "ping_heartbeat", lambda: None),
+            mock_attr(sc, "send_email_report",
+                      lambda path, subject: self.sent.append((path.name, subject)))]
+        for p_ in self.patches:
+            p_.__enter__()
+
+    def tearDown(self):
+        for p_ in reversed(self.patches):
+            p_.__exit__()
+        self.tmp.cleanup()
+
+    def _main(self, *argv):
+        import contextlib
+        self.err = io.StringIO()
+        with mock_attr(sys, "argv", ["scanner.py", "--no-insider", "--no-8k", "--no-events", "--no-options",
+                                     "--no-shortside", "--no-revisions", "--no-mnav",
+                                     "--no-btcratio", "--email", *argv]), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(self.err):
+            return sc.main()
+
+    def _today(self):
+        return datetime.now(sc.ET).strftime("%Y-%m-%d")
+
+    def _latest(self, name="latest-close.json"):
+        return json.loads((self.reports / name).read_text(encoding="utf-8"))
+
+    def test_scheduled_close_subject_and_latest_json(self):
+        # batch_history 全空 -> 两只都取数失败, 这本身就是该进主题的事
+        self.assertEqual(self._main("--mode", "close"), 0)
+        (name, subject), = self.sent
+        self.assertEqual(name, f"{self._today()}-close.md")
+        self.assertTrue(subject.startswith(
+            f"[watchlist] 取数失败 SOFI,QQQ — {self._today()} close "), subject)
+        self.assertTrue(subject.endswith(" ET · NORMAL"), subject)
+        latest = self._latest()
+        self.assertEqual((latest["subject_summary"], latest["quiet"]),
+                         ("取数失败 SOFI,QQQ", False))
+        self.assertTrue((self.reports / f"{self._today()}-close.sent").exists())
+
+    def test_scheduled_close_compares_against_previous_latest_json(self):
+        prev = {"generated_et": "2026-11-25T15:45:00-05:00", "regime": {"stage": "STAGE1"},
+                "results": []}
+        (self.reports / "latest-close.json").write_text(json.dumps(prev), encoding="utf-8")
+        seen = []
+
+        def spy(results, regime, prev=None):
+            seen.append(prev)
+            return "无新动作", True
+
+        with mock_attr(sc, "close_subject_summary", spy):
+            self.assertEqual(self._main("--mode", "close"), 0)
+        self.assertEqual(seen, [prev])          # 读的是覆盖之前的那份
+        self.assertIn("[watchlist] 无新动作 — ", self.sent[0][1])
+        self.assertTrue(self.sent[0][1].endswith(" ET · NORMAL · quiet"), self.sent[0][1])
+        self.assertTrue(self._latest()["quiet"])
+        self.assertEqual(self._latest()["generated_et"][:10], self._today())
+
+    def test_alert_report_is_never_quiet(self):
+        # 8-K/增发不在"今日动作"里, 摘要会判 quiet — 但带 ALERT 的那封不能再挂 quiet,
+        # 否则 quiet 过滤器把它挪出收件箱 (SCAN_EMAIL_SKIP_QUIET 时干脆不发)
+        with mock_attr(sc, "close_subject_summary",
+                       lambda results, regime, prev=None: ("无新动作 | 延续 CSP×2", True)), \
+                mock_attr(sc, "report_alert_reasons",
+                          lambda results, regime, k8_meta=None, stops=True: ["8-K🔴 XYZ"]):
+            self.assertEqual(self._main("--mode", "close"), 0)
+        subject = self.sent[0][1]
+        self.assertTrue(subject.startswith("[watchlist] ALERT 无新动作 | 延续 CSP×2 — "),
+                        subject)
+        self.assertTrue(subject.endswith(" ET · NORMAL · 8-K🔴 XYZ"), subject)
+        self.assertNotIn("quiet", subject)
+        self.assertFalse(self._latest()["quiet"])
+
+    def test_manual_run_has_no_baseline(self):
+        (self.reports / "latest-close.json").write_text(
+            json.dumps({"regime": {"stage": "NORMAL"}, "results": []}), encoding="utf-8")
+        seen = []
+        with mock_attr(sc, "close_subject_summary",
+                       lambda results, regime, prev=None: seen.append(prev) or ("x", False)):
+            self.assertEqual(self._main("--mode", "close", "--force"), 0)
+        self.assertEqual(seen, [None])
+        self.assertIn(" manual · NORMAL", self.sent[0][1])
+
+    def test_open_subject(self):
+        self.assertEqual(self._main("--mode", "open"), 0)
+        self.assertTrue(self.sent[0][1].startswith(
+            f"[watchlist] 取数失败 SOFI,QQQ — {self._today()} open "), self.sent[0][1])
+        self.assertEqual(self._latest("latest-open.json")["subject_summary"],
+                         "取数失败 SOFI,QQQ")
+
+    def test_summary_crash_falls_back_to_old_subject_and_still_sends(self):
+        def boom(results, regime, prev=None):
+            raise KeyError("iv_gauge")
+        with mock_attr(sc, "close_subject_summary", boom):
+            self.assertEqual(self._main("--mode", "close"), 0)
+        subject = self.sent[0][1]
+        self.assertTrue(subject.startswith(f"[watchlist] {self._today()} close "), subject)
+        self.assertTrue(subject.endswith(" ET — NORMAL"), subject)
+        self.assertIsNone(self._latest()["subject_summary"])
+        self.assertIn("subject summary failed", self.err.getvalue())
+
+    def test_load_prev_close_tolerates_missing_and_broken_files(self):
+        self.assertIsNone(sc.load_prev_close())
+        (self.reports / "latest-close.json").write_text("{not json", encoding="utf-8")
+        self.assertIsNone(sc.load_prev_close())
+        (self.reports / "latest-close.json").write_text("[1, 2]", encoding="utf-8")
+        self.assertIsNone(sc.load_prev_close())
+
+
+class TestEmailSubjectResend(unittest.TestCase):
+    D = "2026-11-27"
+
+    def _resend(self, latest):
+        tmp = Path(tempfile.mkdtemp())
+        import shutil
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / f"{self.D}-close.md").write_text("# 报告", encoding="utf-8")
+        (tmp / "latest-close.json").write_text(json.dumps(latest), encoding="utf-8")
+        sent = []
+        import contextlib
+        with mock_attr(sc, "REPORTS", tmp), mock_attr(sc, "ping_heartbeat", lambda: None), \
+                mock_attr(sc, "send_email_report", lambda p, subj: sent.append(subj)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            sc.resend_pending_reports(
+                self.D, datetime.fromisoformat(f"{self.D}T16:45:00").replace(tzinfo=sc.ET))
+        return sent[0]
+
+    def test_resend_reuses_that_days_summary(self):
+        subj = self._resend({"generated_et": f"{self.D}T15:45:00-05:00",
+                             "regime": {"stage": "NORMAL"},
+                             "subject_summary": "新: CSP GOOG"})
+        self.assertEqual(subj, f"[watchlist] 新: CSP GOOG — {self.D} close 16:45 ET resend · NORMAL")
+        subj = self._resend({"generated_et": f"{self.D}T15:45:00-05:00",
+                             "regime": {"stage": "NORMAL"},
+                             "subject_summary": "无动作", "quiet": True})
+        self.assertEqual(subj, f"[watchlist] 无动作 — {self.D} close 16:45 ET resend · NORMAL · quiet")
+
+    def test_resend_ignores_summary_from_another_day_or_old_json(self):
+        old = f"[watchlist] {self.D} close 16:45 ET resend — NORMAL"
+        self.assertEqual(self._resend({"generated_et": "2026-11-25T15:45:00-05:00",
+                                       "regime": {"stage": "NORMAL"},
+                                       "subject_summary": "新: CSP GOOG"}), old)
+        self.assertEqual(self._resend({"regime": {"stage": "NORMAL"}}), old)
+
+    def _resend_skip(self, alert=""):
+        """开了 SCAN_EMAIL_SKIP_QUIET, 待补发的是当天 quiet 的那份 -> (sent, .sent 内容)。"""
+        tmp = Path(tempfile.mkdtemp())
+        import shutil
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / f"{self.D}-close.md").write_text("# 报告", encoding="utf-8")
+        if alert:
+            (tmp / f"{self.D}-close.alert").write_text(alert, encoding="utf-8")
+        (tmp / "latest-close.json").write_text(json.dumps(
+            {"generated_et": f"{self.D}T15:45:00-05:00", "regime": {"stage": "NORMAL"},
+             "subject_summary": "无新动作 | 延续 CSP×2", "quiet": True}), encoding="utf-8")
+        sent = []
+        import contextlib
+        with mock_attr(sc, "REPORTS", tmp), mock_attr(sc, "ping_heartbeat", lambda: None), \
+                mock_attr(sc, "send_email_report", lambda p, subj: sent.append(subj)), \
+                mock_env("SCAN_EMAIL_SKIP_QUIET", "1"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            sc.resend_pending_reports(
+                self.D, datetime.fromisoformat(f"{self.D}T16:45:00").replace(tzinfo=sc.ET))
+        return sent, (tmp / f"{self.D}-close.sent").read_text(encoding="utf-8")
+
+    def test_resend_honours_skip_quiet(self):
+        # 首发进程死在写 .sent 之前: 补发也不能把 quiet 的那份寄出去
+        sent, marker = self._resend_skip()
+        self.assertEqual(sent, [])
+        self.assertIn("quiet — not sent", marker)
+
+    def test_resend_still_sends_alert_report_with_skip_quiet(self):
+        sent, _marker = self._resend_skip(alert="8-K🔴 XYZ")
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0].startswith("[watchlist] ALERT "), sent[0])
+
+
+class TestLoadPrevClose(unittest.TestCase):
+    """读坏的基准和"没有基准"同样处理 (不分新旧), 但要在 stderr 留痕。"""
+
+    def _load(self, content):
+        tmp = Path(tempfile.mkdtemp())
+        import shutil, contextlib
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        if content is not None:
+            (tmp / "latest-close.json").write_text(content, encoding="utf-8")
+        err = io.StringIO()
+        with mock_attr(sc, "REPORTS", tmp), contextlib.redirect_stderr(err):
+            return sc.load_prev_close(), err.getvalue()
+
+    def test_missing_is_silent(self):
+        self.assertEqual(self._load(None), (None, ""))
+
+    def test_malformed_or_not_a_dict_warns(self):
+        for bad in ("{not json", "[1, 2]"):
+            prev, err = self._load(bad)
+            self.assertIsNone(prev)
+            self.assertIn("不分新旧", err)
+
+    def test_valid(self):
+        self.assertEqual(self._load('{"results": []}'), ({"results": []}, ""))
+
+
+class TestEmailSkipQuiet(unittest.TestCase):
+    """SCAN_EMAIL_SKIP_QUIET=1 (默认关): quiet 的定时报告不发, 但投递闭环不能断 —
+    .sent 照写 (否则补发会把它补寄出去、看门狗报"已写盘未送达"), 心跳照 ping。"""
+
+    # 借 TestEmailSubjectMain 的搭建 (不继承: 继承会把它的用例也再跑一遍)
+    tearDown = TestEmailSubjectMain.tearDown
+    _main = TestEmailSubjectMain._main
+    _today = TestEmailSubjectMain._today
+    _latest = TestEmailSubjectMain._latest
+
+    def setUp(self):
+        TestEmailSubjectMain.setUp(self)
+        self.pings = []
+        self.quiet = True
+        extra = [mock_attr(sc, "ping_heartbeat", lambda: self.pings.append(1)),
+                 mock_attr(sc, "close_subject_summary",
+                           lambda results, regime, prev=None: ("无新动作 | 延续 CSP×2", self.quiet)),
+                 mock_attr(sc, "open_subject_summary",
+                           lambda alerts, results: ("无异动 | 区内×1", self.quiet))]
+        for p_ in extra:
+            p_.__enter__()
+        self.patches += extra
+
+    def _marker(self, mode="close", suffix=""):
+        return self.reports / f"{self._today()}-{mode}{suffix}.sent"
+
+    def test_off_by_default_quiet_report_is_still_sent(self):
+        with mock_env("SCAN_EMAIL_SKIP_QUIET", None):
+            self.assertFalse(sc.email_skip_quiet())
+            self.assertEqual(self._main("--mode", "close"), 0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0][1].endswith(" · quiet"))
+
+    def test_quiet_close_is_not_sent_but_delivery_loop_stays_closed(self):
+        with mock_env("SCAN_EMAIL_SKIP_QUIET", "1"):
+            self.assertEqual(self._main("--mode", "close"), 0)
+        self.assertEqual(self.sent, [])
+        self.assertTrue((self.reports / f"{self._today()}-close.md").exists())
+        self.assertIn("quiet — not sent", self._marker().read_text(encoding="utf-8"))
+        self.assertEqual(self.pings, [1])
+        self.assertTrue(self._latest()["quiet"])
+        # 下一次 fire 的补发不会把它补寄出去
+        for p_ in self.patches:
+            if p_.name == "resend_pending_reports":
+                p_.__exit__()
+                self.patches.remove(p_)
+                break
+        import contextlib
+        with contextlib.redirect_stdout(io.StringIO()):
+            sc.resend_pending_reports(self._today(), datetime.now(sc.ET))
+        self.assertEqual(self.sent, [])
+
+    def test_quiet_open_is_not_sent_either(self):
+        with mock_env("SCAN_EMAIL_SKIP_QUIET", "1"):
+            self.assertEqual(self._main("--mode", "open"), 0)
+        self.assertEqual(self.sent, [])
+        self.assertTrue(self._marker("open").exists())
+
+    def test_eventful_report_is_sent_even_with_the_switch_on(self):
+        self.quiet = False
+        with mock_env("SCAN_EMAIL_SKIP_QUIET", "1"):
+            self.assertEqual(self._main("--mode", "close"), 0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn("quiet", self._marker().read_text(encoding="utf-8"))
+
+    def test_alert_report_is_sent_even_if_summary_says_quiet(self):
+        with mock_env("SCAN_EMAIL_SKIP_QUIET", "1"), \
+                mock_attr(sc, "report_alert_reasons",
+                          lambda results, regime, k8_meta=None, stops=True: ["增发🟠 XYZ"]):
+            self.assertEqual(self._main("--mode", "close"), 0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0][1].startswith("[watchlist] ALERT "), self.sent[0][1])
+
+    def test_manual_run_always_sends(self):
+        with mock_env("SCAN_EMAIL_SKIP_QUIET", "1"):
+            self.assertEqual(self._main("--mode", "close", "--force"), 0)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_only_the_literal_1_turns_it_on(self):
+        for v in ("0", "", "true", "yes"):
+            with mock_env("SCAN_EMAIL_SKIP_QUIET", v):
+                self.assertFalse(sc.email_skip_quiet(), v)
+        with mock_env("SCAN_EMAIL_SKIP_QUIET", " 1 "):
+            self.assertTrue(sc.email_skip_quiet())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
