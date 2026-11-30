@@ -95,6 +95,20 @@ CACHE_NAME = "8k_cache.json"
 SEEN_NAME = "8k_seen.json"          # 8-K 和增发申报共用 (都按申报编号)
 OFFER_CACHE_NAME = "offering_cache.json"
 
+# 增发占总股本的分母 (offerings.dilution)。只在出现 🟠 增发时才拉, 按 CIK 缓存一个月。
+# 2026-11-30 实测 watchlist 20 只个股: dei 封面股数 14 只有; GOOG/META/HOOD/MSTR/COIN/
+# SPCX 多类股 (封面按类分报, companyconcept 不收带维度的数) 404, 退到当季基本加权
+# 股数 —— 所有类加总 (GOOG 121.7 亿)。BRK-B 两个都停在 2011/2015 (同样按类分报),
+# 超过 SHARES_MAX_AGE_DAYS 的当没有。TSLA 封面 39.5 亿 vs 加权 32.4 亿 —— 封面含未归属
+# 的限制性股票; 稀释看的是法定流通股, 所以封面优先。
+SHARES_NAME = "shares_out.json"
+CONCEPT_URL = "https://data.sec.gov/api/xbrl/companyconcept/CIK{cik:010d}/{tax}/{con}.json"
+SHARES_CONCEPTS = (("dei", "EntityCommonStockSharesOutstanding", "cover"),
+                   ("us-gaap", "WeightedAverageNumberOfSharesOutstandingBasic", "weighted"))
+SHARES_FORMS = ("10-Q", "10-K", "10-Q/A", "10-K/A", "20-F", "40-F")
+SHARES_REFRESH_DAYS = 30
+SHARES_MAX_AGE_DAYS = 400
+
 # 7.01/8.01 里的融资公告 -> 升 🟠 (2026-11-28 增发提醒)。144A 可转债、"先发 8-K 后补
 # 招股书"的增发, 最早 (有时唯一) 的 SEC 信号就是这两条: HOOD 2026-06-23 盘前的 8.01
 # "commencement and pricing of a private offering of $2.0 billion ... convertible senior
@@ -394,13 +408,64 @@ def prune_seen(seen: dict, today: date, keep_days: int = SEEN_KEEP_DAYS) -> dict
 # Fetch
 # --------------------------------------------------------------------------
 
+def pick_shares(concept: dict, today: date) -> dict | None:
+    """companyconcept JSON -> 最近一期 {"shares", "end"} (pure)。
+
+    同一期末有季度和年初至今两条 (加权股数) 时取区间最短的那条; 期末超过
+    SHARES_MAX_AGE_DAYS 天 = 没有 (BRK-B 停在 2011)。"""
+    rows = [r for v in (concept.get("units") or {}).values() for r in v
+            if r.get("form") in SHARES_FORMS and r.get("val") and r.get("end")]
+    if not rows:
+        return None
+    end = max(r["end"] for r in rows)
+    if end < (today - timedelta(days=SHARES_MAX_AGE_DAYS)).isoformat():
+        return None
+    r = max((r for r in rows if r["end"] == end),
+            key=lambda r: (r.get("start", ""), r.get("filed", "")))
+    return {"shares": int(r["val"]), "end": end}
+
+
+def shares_outstanding(client, cik: int, today: date, cache: dict,
+                       budget: list[int]) -> dict | None:
+    """一个发行人的股本 {"shares", "end", "src"} —— 缓存一个月; 取不到 = None.
+
+    404 (多类股公司没有 dei 封面股数) 是正常情况, 换下一个口径; 网络错不进缓存
+    (下次再试), 也不算 SEC 挂了 —— 这只是一句附加说明。"""
+    key = str(cik)
+    ent = cache.get(key)
+    if ent and ent.get("fetched", "") >= (today - timedelta(days=SHARES_REFRESH_DAYS)).isoformat():
+        return ent.get("value")
+    for tax, con, src in SHARES_CONCEPTS:
+        if budget[0] <= 0:
+            return None
+        budget[0] -= 1
+        try:
+            got = pick_shares(client.get_json(CONCEPT_URL.format(cik=cik, tax=tax, con=con)), today)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                continue
+            return None
+        except Exception:       # noqa: BLE001 — 附加说明, 任何失败都只是不显示
+            return None
+        if got:
+            value = dict(got, src=src)
+            break
+    else:
+        value = None
+    cache[key] = {"fetched": today.isoformat(), "value": value}
+    return value
+
+
 def offer_event(form: str, acc: str, filed: str, accepted_raw: str, url: str,
-                info: dict | None) -> dict:
+                info: dict | None, dilution: str = "") -> dict:
     """一份 424B / S-3 -> 与 8-K 同形状的事件 (src="offering", 没有条目号)。
 
     封面没取到的 424B (info=None) 标 pending: 分不出发股还是发债, 先按 ⚪ 列,
-    不记"已报过" —— 下次扫描拉到封面、定了级别, 才按新申报报 (🟠 就进晚间邮件)。"""
+    不记"已报过" —— 下次扫描拉到封面、定了级别, 才按新申报报 (🟠 就进晚间邮件)。
+    dilution = offerings.dilution() 的一句 (只给 🟠), 接在细节后面。"""
     tier, label, detail = offerings.classify(form, info, filed)
+    if dilution and tier == "important":
+        detail = ", ".join(x for x in (detail, dilution) if x)
     return {"acc": acc, "form": form, "filed": filed,
             "accepted": accepted_et(accepted_raw), "timing": timing_label(accepted_raw),
             "items": [], "url": url, "amend": form.endswith("/A"),
@@ -410,10 +475,14 @@ def offer_event(form: str, acc: str, filed: str, accepted_raw: str, url: str,
 
 
 def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
-               mute=(), offer_cache: dict | None = None) -> tuple[list[dict], dict]:
+               mute=(), offer_cache: dict | None = None, *,
+               shares_cache: dict | None = None,
+               price: float | None = None) -> tuple[list[dict], dict]:
     """一个发行人近 WINDOW_DAYS 天、要显示的 8-K 和增发申报 (新的在前).
 
-    offer_cache=None = 不看增发 (424B / S-3)。-> (events, status); status =
+    offer_cache=None = 不看增发 (424B / S-3)。shares_cache 给了才算 🟠 增发占总股本
+    (只在真有 🟠 增发时拉股本); price = 现价, 封面没价格时把金额折成股数。
+    -> (events, status); status =
     {"missing": 8-K 正文 / 424B 封面没拉到的份数,
     "foreign": 窗口内只有 6-K/20-F 没有 8-K (外国发行人, 8-K 部分不覆盖)}。"""
     subs = client.get_json(SUBMISSIONS_URL.format(cik=cik))
@@ -466,8 +535,14 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
                     else:
                         offer_cache[acc] = {"v": offerings.PARSE_VERSION, "filed": filed,
                                             "info": info}
+            dil = ""
+            if (shares_cache is not None and info is not None
+                    and offerings.classify(form, info, filed)[0] == "important"):
+                dil = offerings.dilution(
+                    info, filed, shares_outstanding(client, cik, today, shares_cache, budget),
+                    price)
             events.append(offer_event(form, acc, filed, col("acceptanceDateTime", i),
-                                      url, info))
+                                      url, info, dil))
             continue
         items = parse_items(col("items", i), mute)
         if classify(items, {}) is None:
@@ -503,7 +578,8 @@ def new_events(events: list[dict], seen: dict) -> list[dict]:
 
 def run(symbols: list[str], today: date, *, data_dir: Path,
         mutes: dict[str, list[str]] | None = None,
-        email: str | None = None, client=None, with_offerings: bool = True) -> dict:
+        email: str | None = None, client=None, with_offerings: bool = True,
+        prices: dict[str, float] | None = None) -> dict:
     """scanner 的入口 -> {"enabled", "reason", "requests", "by_symbol": {sym: info}}.
 
     info = {"cik", "events", "new", "missing", "foreign"} 或 {"error": "..."}。
@@ -525,6 +601,9 @@ def run(symbols: list[str], today: date, *, data_dir: Path,
     cache = _load_json(cache_path, {})
     ocache_path = data_dir / OFFER_CACHE_NAME
     ocache = _load_json(ocache_path, {}) if with_offerings else None
+    shares_path = data_dir / SHARES_NAME
+    scache = _load_json(shares_path, {}) if with_offerings else None
+    prices = prices or {}
     seen = _load_json(data_dir / SEEN_NAME, {})
     out: dict = {"enabled": True, "reason": None, "by_symbol": {}}
     try:
@@ -548,7 +627,8 @@ def run(symbols: list[str], today: date, *, data_dir: Path,
         try:
             events, status = events_for(client, cik, today, cache, budget,
                                         mute=tuple(mutes.get(sym) or ()),
-                                        offer_cache=ocache)
+                                        offer_cache=ocache, shares_cache=scache,
+                                        price=prices.get(sym))
         except SecUnavailable as e:
             down = str(e)
             out["by_symbol"][sym] = {"error": down}
@@ -569,6 +649,10 @@ def run(symbols: list[str], today: date, *, data_dir: Path,
     _save_json(cache_path, prune_cache(cache, today))
     if ocache is not None:
         _save_json(ocache_path, prune_cache(ocache, today))
+    if scache:
+        cut = (today - timedelta(days=SHARES_REFRESH_DAYS * 3)).isoformat()
+        _save_json(shares_path, {k: v for k, v in scache.items()
+                                 if v.get("fetched", "") >= cut})
     out["requests"] = client.requests - req0
     return out
 

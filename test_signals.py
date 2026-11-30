@@ -8585,6 +8585,16 @@ class TestScanner8k(unittest.TestCase):
         self.assertEqual(res[0]["notes"], ["🔴 近 7 天有重大 8-K: 资产减值 (申报 11-12) "
                                            "— 新开 CSP/LEAP 前先读原文"])
         self.assertIsNone(res[1]["8k"])
+        self.assertEqual(seen_kw["prices"], {})
+
+        # 增发折股的现价: 扫描用 tech 快照, 晚间检查用日线 (last_closes), tech 优先
+        hist = {"SOFI": pd.DataFrame({"Close": [10.0, 12.5, float("nan")]}),
+                "BAD": None}
+        self.assertEqual(sc.last_closes(hist), {"SOFI": 12.5})
+        res = [{"symbol": "SOFI", "notes": [], "tech": {"close": 13.0}}]
+        with mock_attr(sc.filings8k, "run", fake):
+            sc.attach_8k(res, tickers, date(2026, 11, 16), prices={"SOFI": 12.5, "X": 1.0})
+        self.assertEqual(seen_kw["prices"], {"SOFI": 13.0, "X": 1.0})
 
         def boom(*a, **kw):
             raise RuntimeError("bug")
@@ -8866,6 +8876,65 @@ class TestFinancingAnnouncement(unittest.TestCase):
         self.assertTrue(s.startswith("On June 22, 2026, Robinhood"), s)
 
 
+SHARES_COVER = {"shares": 632_020_915, "end": "2026-11-04", "src": "cover"}
+
+
+def _concept(rows):
+    """companyconcept JSON: rows = [(val, end, form, filed, start|None)]。"""
+    return {"units": {"shares": [
+        dict({"val": v, "end": e, "form": f, "filed": fd}, **({"start": s} if s else {}))
+        for v, e, f, fd, s in rows]}}
+
+
+def _concept_url(con, cik=K8_CIK):
+    tax = "dei" if con.startswith("Entity") else "us-gaap"
+    return k8.CONCEPT_URL.format(cik=cik, tax=tax, con=con)
+
+
+class TestOfferingsDilution(unittest.TestCase):
+
+    def _dil(self, text, filed="2026-06-04", shares=SHARES_COVER, price=None):
+        return of.dilution(of.summarize(text), filed, shares, price)
+
+    def test_priced_uses_cover_shares(self):
+        # 5,455 万股 / 6.32 亿股 —— 定价增发不用现价
+        d = self._dil(COVER_PRICED, "2025-12-05", price=999.0)
+        self.assertTrue(d.startswith("≈ 总股本 8.6% ("), d)
+        self.assertNotIn("折股", d)
+        self.assertIn("分母 6.32 亿股, 封面股本 2026-11-04", d)
+
+    def test_atm_dollar_cap_converted_at_price(self):
+        # $3B / $50 = 6,000 万股 ≈ 9.5%
+        d = self._dil(COVER_ATM, price=50.0)
+        self.assertTrue(d.startswith("≈ 总股本 9.5% (按 $50.00 折股; "), d)
+        self.assertEqual(self._dil(COVER_ATM), "")          # 没价格就不算
+
+    def test_preliminary_equity_and_weighted_denominator(self):
+        d = self._dil(COVER_PRELIM_EQ, price=300.0, shares={
+            "shares": 12_169_000_000, "end": "2026-09-30", "src": "weighted"})
+        # $15B / $300 = 5,000 万股 / 121.69 亿
+        self.assertTrue(d.startswith("≈ 总股本 0.4% (按 $300.00 折股; "), d)
+        self.assertIn("当季加权 2026-09-30", d)
+
+    def test_preferred_units_not_counted_as_common(self):
+        # 存托股份数不是普通股数, 也没有面值总额 -> 不算
+        self.assertEqual(self._dil(COVER_MANDATORY, price=300.0), "")
+        self.assertEqual(self._dil(COVER_DEBT, price=300.0), "")
+        self.assertEqual(self._dil(COVER_ATM, price=50.0, shares=None), "")
+
+    def test_pick_shares_latest_shortest_period_and_stale(self):
+        today = date(2026, 11, 30)
+        j = _concept([(900, "2026-06-30", "10-Q", "2026-07-30", "2026-04-01"),
+                      (1010, "2026-09-30", "10-Q", "2026-10-30", "2026-01-01"),   # 年初至今
+                      (1000, "2026-09-30", "10-Q", "2026-10-30", "2026-07-01"),   # 当季
+                      (5, "2026-10-01", "8-K", "2026-10-02", None)])
+        self.assertEqual(k8.pick_shares(j, today), {"shares": 1000, "end": "2026-09-30"})
+        # BRK-B: 停在 2011
+        self.assertIsNone(k8.pick_shares(
+            _concept([(1, "2011-04-29", "10-Q", "2011-05-06", None)]), today))
+        self.assertIsNone(k8.pick_shares({}, today))
+
+
 class TestOfferingsRun(unittest.TestCase):
     TODAY = date(2026, 11, 16)
 
@@ -8876,6 +8945,8 @@ class TestOfferingsRun(unittest.TestCase):
             ("o-3", "2026-11-14", "424B5", "", "2026-11-14T21:23:00.000Z", "atm.htm"),
             ("o-2", "2026-11-13", "S-3ASR", "", "2026-11-13T20:32:00.000Z", "s3.htm"),
             ("o-1", "2026-11-12", "424B2", "", "2026-11-12T21:00:00.000Z", "debt.htm")])
+        self.subs[_concept_url("EntityCommonStockSharesOutstanding")] = _concept(
+            [(600_000_000, "2026-11-04", "10-Q", "2026-11-09", None)])
         self.docs = {"atm.htm": f"<html><p>{COVER_ATM}</p></html>".encode(),
                      "debt.htm": f"<html><p>{COVER_DEBT}</p></html>".encode()}
 
@@ -8897,13 +8968,51 @@ class TestOfferingsRun(unittest.TestCase):
         self.assertEqual(ev["o-3"]["src"], "offering")
         self.assertEqual((ev["o-2"]["tier"], ev["o-1"]["tier"]), ("headline", "headline"))
         self.assertTrue(k8.has_alert(info))
-        # 代码表 + submissions + 2 份封面 (S-3ASR 不拉正文)
-        self.assertEqual(c.requests, 4)
+        # 代码表 + submissions + 2 份封面 (S-3ASR 不拉正文) + 1 份股本 (只为 🟠 拉)
+        self.assertEqual(c.requests, 5)
         line = k8.event_line("RKLB", ev["o-3"], new=True)
         self.assertTrue(line.startswith("- 🟠 🆕 **RKLB** 424B5: ATM 新额度"), line)
+        self.assertNotIn("总股本", ev["o-3"]["snippet"])     # 没传现价, $3B 折不了股
         c2 = self._client(docs={})
-        self._run(c2)
-        self.assertEqual(c2.requests, 1)        # 封面走缓存
+        info2 = self._run(c2, prices={"RKLB": 50.0})["by_symbol"]["RKLB"]
+        self.assertEqual(c2.requests, 1)        # 封面、股本都走缓存
+        snip = next(e for e in info2["events"] if e["acc"] == "o-3")["snippet"]
+        # $3B / $50 / 6 亿股 = 10%
+        self.assertIn("上限 $3B, ≈ 总股本 10.0% (按 $50.00 折股; 分母 6 亿股, 封面股本 2026-11-04)",
+                      snip)
+        # 债券 ⚪ 不加占比
+        self.assertNotIn("总股本", next(e for e in info2["events"] if e["acc"] == "o-1")["snippet"])
+
+    def test_shares_falls_back_to_weighted_on_404(self):
+        dei = _concept_url("EntityCommonStockSharesOutstanding")
+        del self.subs[dei]
+        self.subs[_concept_url("WeightedAverageNumberOfSharesOutstandingBasic")] = _concept(
+            [(12_169_000_000, "2026-09-30", "10-Q", "2026-10-29", "2026-07-01")])
+
+        class MultiClass(_FakeSec):
+            def get_json(self, url):
+                if url == dei:
+                    self._hit(url)
+                    raise _urlerr.HTTPError(url, 404, "Not Found", None, None)
+                return super().get_json(url)
+        info = self._run(self._client(cls=MultiClass), prices={"RKLB": 50.0})["by_symbol"]["RKLB"]
+        snip = next(e for e in info["events"] if e["acc"] == "o-3")["snippet"]
+        self.assertIn("当季加权 2026-09-30", snip)
+        cache = json.loads((self.dir / k8.SHARES_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(cache[str(K8_CIK)]["value"]["src"], "weighted")
+
+    def test_shares_network_error_not_cached(self):
+        class Down(_FakeSec):
+            def get_json(self, url):
+                if "companyconcept" in url:
+                    self._hit(url)
+                    raise _urlerr.URLError("timeout")
+                return super().get_json(url)
+        info = self._run(self._client(cls=Down), prices={"RKLB": 50.0})["by_symbol"]["RKLB"]
+        e = next(e for e in info["events"] if e["acc"] == "o-3")
+        self.assertEqual(e["tier"], "important")             # 提醒照常, 只是没有占比
+        self.assertNotIn("总股本", e["snippet"])
+        self.assertFalse((self.dir / k8.SHARES_NAME).exists())
 
     def test_with_offerings_off(self):
         info = self._run(self._client(), with_offerings=False)["by_symbol"]["RKLB"]

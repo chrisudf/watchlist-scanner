@@ -312,3 +312,58 @@ def classify(form: str, info: dict | None, filed: str) -> tuple[str, str, str]:
                 "封面没解析出价格, 看原文"]
         return "important", "股票发行", ", ".join(x for x in bits if x)
     return "headline", "其他招股书补充", "没认出类型, 看原文"
+
+
+# --------------------------------------------------------------------------
+# 占总股本 (pure) —— 2026-11-30 加
+# --------------------------------------------------------------------------
+# 同样 $5 亿的 ATM, 对 MSTR 和对 RKLB 分量完全不同 —— 🟠 只说"有增发", 这里补一句
+# 有多大。分母是 SEC 申报的股本 (filings8k.shares_outstanding: 10-Q/10-K 封面股数,
+# 多类股公司封面按类分报、SEC 接口取不到, 退到当季基本加权股数 —— 所有类加总)。
+# 分子按封面能拿到的最直接的数: 股数 > 金额 ÷ 价格 (定价价 > 封面前收 > 现价)。
+# 优先股 / 可转债的"股数"不是普通股, 只给面值占市值。配股、权证不算 (分母不清)。
+
+def _pct(x: float) -> str:
+    return "<0.1%" if x < 0.001 else f"{x * 100:.1f}%"
+
+
+def dilution(info: dict | None, filed: str, shares_out: dict | None,
+             price: float | None = None) -> str:
+    """🟠 增发的规模占比 -> "≈ 总股本 2.3% (按 $40.10 折股; 分母 6.32 亿股, 封面股本 2026-11-04)";
+    算不出 = ""。shares_out = {"shares", "end", "src"}; price = 现价 (封面没价格时用)。"""
+    if not info or not shares_out or not shares_out.get("shares"):
+        return ""
+    c = info["cover"]
+    out_n = shares_out["shares"]
+    reason = c.get("reason")
+    near_last = c.get("last_price") if _near(c.get("last_date"), filed) else None
+    ref = c.get("price") or near_last or price
+    amt = info.get("amount")
+    usd = amt[1] if amt and amt[0] in ("$", "US$") else None
+    n, via = None, ""
+    if c.get("kind") == "priced_equity":
+        n = c.get("shares")
+        if not n and c.get("deal_usd_text") and c.get("price"):
+            n = c["deal_usd_text"] / c["price"]
+    elif reason == "atm":
+        n = c.get("atm_shares")
+        if not n and c.get("atm_usd") and ref:
+            n, via = c["atm_usd"] / ref, f"按 ${ref:,.2f} 折股"
+    elif info.get("security") == "equity" and reason not in ("debt", "ipo", "warrants_offering") \
+            and not info.get("rights") and not info.get("merger") and not info.get("resale"):
+        n = info.get("units")
+        if not n and usd and ref:
+            n, via = usd / ref, f"按 ${ref:,.2f} 折股"
+    elif info.get("security") == "pref" and usd and ref:
+        # 优先股 / 可转债: 面值占市值 (转股价没解析, 不折成普通股)
+        return (f"面值 ≈ 市值 {_pct(usd / (ref * out_n))} "
+                f"(按 ${ref:,.2f} 算市值; {_denom(shares_out)})")
+    if not n:
+        return ""
+    return f"≈ 总股本 {_pct(n / out_n)} (" + "; ".join(
+        x for x in (via, _denom(shares_out)) if x) + ")"
+
+
+def _denom(shares_out: dict) -> str:
+    kind = "当季加权" if shares_out.get("src") == "weighted" else "封面股本"
+    return f"分母 {units(shares_out['shares'])}, {kind} {shares_out['end']}"

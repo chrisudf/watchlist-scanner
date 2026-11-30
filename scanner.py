@@ -3301,7 +3301,7 @@ def insider_block(results, meta) -> list[str]:
 # 非业绩 8-K 重大事件 (filings8k.py) — 只做提示, 不进状态机/门控/票据
 # --------------------------------------------------------------------------
 
-def attach_8k(results, tickers, today: date, client=None) -> dict:
+def attach_8k(results, tickers, today: date, client=None, prices=None) -> dict:
     """给每个个股结果挂上 r["8k"] (ETF/指数 = None), 返回运行概况.
 
     近 7 天有 🔴 的标的在 notes 里加一句"开仓前先读原文" —— 尾盘报告的
@@ -3312,7 +3312,11 @@ def attach_8k(results, tickers, today: date, client=None) -> dict:
     try:
         meta = filings8k.run(
             stocks, today, data_dir=DATA, client=client,
-            mutes={s_: list(tickers[s_].get("mute_8k") or ()) for s_ in stocks})
+            mutes={s_: list(tickers[s_].get("mute_8k") or ()) for s_ in stocks},
+            # 增发占总股本: 封面只给金额 (ATM 上限) 时按现价折股
+            prices={**(prices or {}),
+                    **{r["symbol"]: r["tech"]["close"] for r in results
+                       if (r.get("tech") or {}).get("close")}})
     except Exception as e:      # noqa: BLE001
         meta = {"enabled": True, "reason": None, "requests": 0,
                 "by_symbol": {s_: {"error": f"8-K 模块异常: "
@@ -3328,6 +3332,19 @@ def attach_8k(results, tickers, today: date, client=None) -> dict:
             r["notes"].append(f"🔴 近 {filings8k.WINDOW_DAYS} 天有重大 8-K: {what} "
                               f"(申报 {e['filed'][5:]}) — 新开 CSP/LEAP 前先读原文")
     return meta
+
+
+def last_closes(hist) -> dict[str, float]:
+    """日线最后一个有效收盘价 (晚间检查没有 tech 快照, 增发折股用)。"""
+    out = {}
+    for s_, h in (hist or {}).items():
+        try:
+            c = h["Close"].dropna()
+            if len(c):
+                out[s_] = float(c.iloc[-1])
+        except (KeyError, TypeError, AttributeError):
+            continue
+    return out
 
 
 def k8_status_lines(results, meta) -> list[str]:
@@ -3771,7 +3788,8 @@ def run_insider_check(args, now_et: datetime) -> int:
     # 8-K 与内部人共用这次的 submissions —— 只多出几份正文请求
     k8_meta = None
     if not getattr(args, "no_8k", False):   # 测试里手搓的 Namespace 没这个键
-        k8_meta = attach_8k(results, tickers, now_et.date(), client=client)
+        k8_meta = attach_8k(results, tickers, now_et.date(), client=client,
+                            prices=last_closes(hist))
         print(f"8-K: {k8_meta.get('requests', 0)} SEC 请求"
               + ("" if k8_meta.get("enabled") else f" (未启用: {k8_meta.get('reason')})"))
     hits = [r["symbol"] for r in results if (r.get("insider") or {}).get("new")]
