@@ -4147,13 +4147,23 @@ def email_subject(d: str, mode: str, now_et: datetime, stage: str = "",
 
 def load_prev_close() -> dict | None:
     """上一份定时尾盘的 latest-close.json — 必须在本次覆盖它之前读。
-    读不到/读坏了返回 None (主题退回"不分新旧"), 绝不让主题弄死扫描。"""
+    读不到/读坏了返回 None (主题退回"不分新旧"), 绝不让主题弄死扫描。
+    不分新旧 = 全部列出, 比退回旧格式信息多, 所以"不存在"和"读坏了"同样处理;
+    但读坏了说明哪里出了问题, 打一行 stderr 留痕 (PR #40 评审)。"""
+    path = REPORTS / "latest-close.json"
     try:
-        prev = json.loads(
-            (REPORTS / "latest-close.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        prev = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return None
-    return prev if isinstance(prev, dict) else None
+    except (OSError, ValueError) as e:
+        print(f"  subject: {path.name} 读不了 ({e!r}) — 本次主题不分新旧",
+              file=sys.stderr)
+        return None
+    if not isinstance(prev, dict):
+        print(f"  subject: {path.name} 不是 JSON 对象 — 本次主题不分新旧",
+              file=sys.stderr)
+        return None
+    return prev
 
 
 def sig_marks(sig: dict) -> str:
@@ -5057,6 +5067,15 @@ def resend_pending_reports(d: str, now_et: datetime) -> None:
             why = ""
         if why:
             subject = alert_subject(subject) + " · " + why
+        if quiet and not why and email_skip_quiet():
+            # 和 main() 同一个判定: quiet 的那份首发时本就不该发。只有首发进程死在
+            # 写 .sent 之前才会走到这里 — 照样记"没发", 不补寄 (PR #40 评审)
+            marker.write_text(
+                f"quiet — not sent (SCAN_EMAIL_SKIP_QUIET=1, resend): {summary} "
+                f"{now_et.isoformat()}", encoding="utf-8")
+            print(f"quiet {p.name} — resend skipped (SCAN_EMAIL_SKIP_QUIET=1)")
+            ping_heartbeat()
+            continue
         try:
             send_email_report(p, subject)
             marker.write_text(now_et.isoformat(), encoding="utf-8")

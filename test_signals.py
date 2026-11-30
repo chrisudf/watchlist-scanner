@@ -9466,6 +9466,64 @@ class TestEmailSubjectResend(unittest.TestCase):
                                        "subject_summary": "新: CSP GOOG"}), old)
         self.assertEqual(self._resend({"regime": {"stage": "NORMAL"}}), old)
 
+    def _resend_skip(self, alert=""):
+        """开了 SCAN_EMAIL_SKIP_QUIET, 待补发的是当天 quiet 的那份 -> (sent, .sent 内容)。"""
+        tmp = Path(tempfile.mkdtemp())
+        import shutil
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / f"{self.D}-close.md").write_text("# 报告", encoding="utf-8")
+        if alert:
+            (tmp / f"{self.D}-close.alert").write_text(alert, encoding="utf-8")
+        (tmp / "latest-close.json").write_text(json.dumps(
+            {"generated_et": f"{self.D}T15:45:00-05:00", "regime": {"stage": "NORMAL"},
+             "subject_summary": "无新动作 | 延续 CSP×2", "quiet": True}), encoding="utf-8")
+        sent = []
+        import contextlib
+        with mock_attr(sc, "REPORTS", tmp), mock_attr(sc, "ping_heartbeat", lambda: None), \
+                mock_attr(sc, "send_email_report", lambda p, subj: sent.append(subj)), \
+                mock_env("SCAN_EMAIL_SKIP_QUIET", "1"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            sc.resend_pending_reports(
+                self.D, datetime.fromisoformat(f"{self.D}T16:45:00").replace(tzinfo=sc.ET))
+        return sent, (tmp / f"{self.D}-close.sent").read_text(encoding="utf-8")
+
+    def test_resend_honours_skip_quiet(self):
+        # 首发进程死在写 .sent 之前: 补发也不能把 quiet 的那份寄出去
+        sent, marker = self._resend_skip()
+        self.assertEqual(sent, [])
+        self.assertIn("quiet — not sent", marker)
+
+    def test_resend_still_sends_alert_report_with_skip_quiet(self):
+        sent, _marker = self._resend_skip(alert="8-K🔴 XYZ")
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0].startswith("[watchlist] ALERT "), sent[0])
+
+
+class TestLoadPrevClose(unittest.TestCase):
+    """读坏的基准和"没有基准"同样处理 (不分新旧), 但要在 stderr 留痕。"""
+
+    def _load(self, content):
+        tmp = Path(tempfile.mkdtemp())
+        import shutil, contextlib
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        if content is not None:
+            (tmp / "latest-close.json").write_text(content, encoding="utf-8")
+        err = io.StringIO()
+        with mock_attr(sc, "REPORTS", tmp), contextlib.redirect_stderr(err):
+            return sc.load_prev_close(), err.getvalue()
+
+    def test_missing_is_silent(self):
+        self.assertEqual(self._load(None), (None, ""))
+
+    def test_malformed_or_not_a_dict_warns(self):
+        for bad in ("{not json", "[1, 2]"):
+            prev, err = self._load(bad)
+            self.assertIsNone(prev)
+            self.assertIn("不分新旧", err)
+
+    def test_valid(self):
+        self.assertEqual(self._load('{"results": []}'), ({"results": []}, ""))
+
 
 class TestEmailSkipQuiet(unittest.TestCase):
     """SCAN_EMAIL_SKIP_QUIET=1 (默认关): quiet 的定时报告不发, 但投递闭环不能断 —
