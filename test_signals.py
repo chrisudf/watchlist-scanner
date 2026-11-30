@@ -8922,6 +8922,25 @@ class TestOfferingsDilution(unittest.TestCase):
         self.assertEqual(self._dil(COVER_DEBT, price=300.0), "")
         self.assertEqual(self._dil(COVER_ATM, price=50.0, shares=None), "")
 
+    def test_atm_uses_cover_prior_close_before_current_price(self):
+        # ATM 封面的前收存在 atm_last_*; 近期的前收优先于现价
+        text = COVER_ATM + (" The last reported sale price of our common stock on the Nasdaq "
+                            "on June 2, 2026 was $60.00 per share.")
+        d = self._dil(text, price=50.0)
+        self.assertTrue(d.startswith("≈ 总股本 7.9% (按 $60.00 折股; "), d)   # $3B / $60
+        # 前收太旧 -> 退回现价
+        self.assertTrue(self._dil(text, filed="2026-08-01", price=50.0)
+                        .startswith("≈ 总股本 9.5% (按 $50.00 折股; "))
+
+    def test_secondary_not_dilution_mixed_is_upper_bound(self):
+        cover = {"kind": "priced_equity", "price": 40.0, "shares": 63_200_000}
+        info = lambda who: {"cover": dict(cover, who=who)}
+        self.assertEqual(of.dilution(info("secondary"), "2026-06-04", SHARES_COVER), "")
+        d = of.dilution(info("mixed"), "2026-06-04", SHARES_COVER)
+        self.assertTrue(d.startswith("≈ 总股本 10.0% (含老股东卖的部分, 是上限; "), d)
+        self.assertTrue(of.dilution(info("primary"), "2026-06-04", SHARES_COVER)
+                        .startswith("≈ 总股本 10.0% (分母"))
+
     def test_pick_shares_latest_shortest_period_and_stale(self):
         today = date(2026, 11, 30)
         j = _concept([(900, "2026-06-30", "10-Q", "2026-07-30", "2026-04-01"),

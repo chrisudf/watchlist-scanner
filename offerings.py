@@ -336,15 +336,22 @@ def dilution(info: dict | None, filed: str, shares_out: dict | None,
     c = info["cover"]
     out_n = shares_out["shares"]
     reason = c.get("reason")
-    near_last = c.get("last_price") if _near(c.get("last_date"), filed) else None
+    # 封面前收: 定价封面存 last_*, ATM 封面存 atm_last_*
+    last_px = c.get("last_price") or c.get("atm_last_price")
+    last_dt = c.get("last_date") or c.get("atm_last_date")
+    near_last = last_px if _near(last_dt, filed) else None
     ref = c.get("price") or near_last or price
     amt = info.get("amount")
     usd = amt[1] if amt and amt[0] in ("$", "US$") else None
     n, via = None, ""
     if c.get("kind") == "priced_equity":
+        if c.get("who") == "secondary":
+            return ""                       # 纯老股东减持: 公司不发新股, 不稀释
         n = c.get("shares")
         if not n and c.get("deal_usd_text") and c.get("price"):
             n = c["deal_usd_text"] / c["price"]
+        if n and c.get("who") == "mixed":
+            via = "含老股东卖的部分, 是上限"  # 封面总股数没拆新股/老股
     elif reason == "atm":
         n = c.get("atm_shares")
         if not n and c.get("atm_usd") and ref:
