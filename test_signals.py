@@ -5401,7 +5401,7 @@ class TestInsiderEvening(unittest.TestCase):
         self.assertEqual(self.sent, [("2026-10-05-insider.md",
                                       "[watchlist] 2026-10-05 晚间 SEC — 8-K🟠 HOOD")])
         text = (self.reports / "2026-10-05-insider.md").read_text(encoding="utf-8")
-        self.assertTrue(text.startswith("# 重大事件 8-K / 增发 — 2026-10-05 晚间"))
+        self.assertTrue(text.startswith("# 重大事件 8-K / 增发 / 13D — 2026-10-05 晚间"))
         self.assertIn("- 🟠 🆕 **HOOD** 8-K: 1.01 签订重大协议", text)
         # ⚪ 不进晚间邮件, 也不记已报过 —— 明早开盘报告带 🆕 出
         self.assertNotIn("**SOFI**", text)
@@ -8650,7 +8650,7 @@ class TestScanner8k(unittest.TestCase):
             "CCC": {"error": "取数失败: URLError: x"}})
         lines = sc.k8_block(res, {"enabled": True})
         body = "\n".join(lines)
-        self.assertEqual(lines[0], "## 重大事件 8-K / 增发 (近 7 天)")
+        self.assertEqual(lines[0], "## 重大事件 8-K / 增发 / 13D (近 7 天)")
         order = [l for l in lines if l.startswith("- 🔴") or l.startswith("- 🟠")
                  or l.startswith("- ⚪")]
         self.assertEqual([l.split("**")[1] for l in order], ["BBB", "AAA", "AAA"])
@@ -8779,7 +8779,7 @@ class TestFilings8kMain(unittest.TestCase):
             with self._scheduled(mode, hm):
                 self.assertEqual(self._main("--mode", mode), 0)
             md = next(self.reports.glob(f"*-{mode}.md")).read_text(encoding="utf-8")
-            self.assertIn("## 重大事件 8-K / 增发 (近 7 天)", md)
+            self.assertIn("## 重大事件 8-K / 增发 / 13D (近 7 天)", md)
             self.assertIn("**SOFI** 8-K: 1.01 签订重大协议", md)
         self.assertIn("k-9", self._seen())
 
@@ -10317,3 +10317,169 @@ class TestOptflowReview(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# --------------------------------------------------------------------------
+# Schedule 13D (sched13d.py) —— 样本是 SEC 上的真实申报 (testdata/13d/), 日期 / 股数 /
+# 价格逐条对过原文
+# --------------------------------------------------------------------------
+import sched13d as sd  # noqa: E402
+
+D13_DIR = Path(__file__).resolve().parent / "testdata" / "13d"
+COHR_CIK, RKLB_CIK, BRK_CIK, KO_CIK = 820318, 1819994, 1067983, 21344
+
+
+def _d13(name, cik=None):
+    info = sd.parse_xml((D13_DIR / name).read_bytes())
+    return info, sd.summarize(info, cik if cik is not None else info["issuer_cik"])
+
+
+class TestSched13D(unittest.TestCase):
+
+    def test_parse_cover_fields(self):
+        info, _ = _d13("COHR_2026-02-11.xml")
+        self.assertEqual((info["form"], info["amendment"], info["event_date"], info["issuer_cik"]),
+                         ("SCHEDULE 13D/A", 6, "2026-02-09", COHR_CIK))
+        self.assertEqual(info["persons"], [{"name": "BCPE Watson (DE) BML, LP",
+                                            "shares": 0.0, "pct": 0.0}])
+
+    def test_block_sale_exit(self):
+        # Bain 2/9 以 $235.58 大宗卖出 9,437,238 股, 合计 $2,223,224,528.04, 持股降到 0
+        _, s = _d13("COHR_2026-02-11.xml")
+        self.assertEqual((s["tier"], s["label"]), ("important", "大股东清仓 / 降到 5% 以下"))
+        self.assertIn("持 0 股 (0%), 事件日 2026-02-09", s["detail"])
+        self.assertIn("02-09 大宗卖出 9,437,238 股 @ $235.58 (≈$22.23 亿)", s["detail"])
+        self.assertIn("拟分给合伙人用于慈善捐赠 338,608 股", s["detail"])
+
+    def test_conversion_lists_every_source_class(self):
+        # 11/24: 20,977 股 B-1 + 33,135 股 B-2 优先股 -> 7,592,307 股普通股, 当天大宗卖出
+        # 7,500,000 @ $143.37, 剩下 92,307 股拟分给合伙人 (7,592,307 - 7,500,000)
+        _, s = _d13("COHR_2025-11-24.xml")
+        self.assertEqual(s["label"], "大股东减持")
+        self.assertIn("11-24 转换 20,977 股 Series B-1 可转换优先股 + 33,135 股 Series B-2 "
+                      "可转换优先股 → 7,592,307 股 普通股", s["detail"])
+        self.assertIn("11-24 大宗卖出 7,500,000 股 @ $143.37 (≈$10.75 亿)", s["detail"])
+        self.assertIn("92,307 股", s["detail"])
+        self.assertNotIn("in accordance", s["detail"])
+
+    def test_sell_to_cover_aggregate_with_checked_vwap(self):
+        # 合计 18,857 股 = 5 笔 (1,349 + 951 + 3,465 + 11,010 + 2,082), 加权均价 $69.59;
+        # 合计句和第一笔只隔冒号 —— 不能把第一笔的 $66.8288 当成均价
+        _, s = _d13("RKLB_2026-03-30.xml")
+        self.assertEqual(s["label"], "大股东签 10b5-1 卖出计划")
+        self.assertIn("03-27 签 10b5-1 卖出计划, 最多 5,000,000 股, 2026-07-08 到期", s["detail"])
+        self.assertIn("03-02 卖出 18,857 股 @ 均价 $69.59", s["detail"])
+        self.assertIn("RSU 归属代扣税 (sell-to-cover), 5 笔", s["detail"])
+        self.assertNotIn("66.83", s["detail"])
+        acts = sd.actions(sd.parse_xml((D13_DIR / "RKLB_2026-03-30.xml").read_bytes())["tx"])
+        sale = next(a for a in acts if a["kind"] == "sell")
+        self.assertAlmostEqual(sale["price"], (1349 * 66.8288 + 951 * 67.9207 + 3465 * 69.1034
+                                               + 11010 * 70.0313 + 2082 * 70.6170) / 18857)
+
+    def test_aggregate_without_matching_legs_has_no_price(self):
+        text = ("During the past sixty days, X sold an aggregate of 1,000 shares of Common Stock "
+                "as follows: On March 2, 2026, X sold 600 shares at a weighted average price of "
+                "$10.00. On March 3, 2026, X sold 300 shares at a weighted average price of $11.00.")
+        sale = next(a for a in sd.actions(text) if a["kind"] == "sell")
+        self.assertEqual((sale["shares"], sale["price"]), (1000, None))     # 600+300 ≠ 1000
+
+    def test_plan_dates_from_following_sentence(self):
+        _, s = _d13("RKLB_2025-06-17.xml")
+        self.assertIn("06-13 签 10b5-1 卖出计划, 最多 5,000,000 股, 09-15 起可卖, 2025-12-17 到期",
+                      s["detail"])
+
+    def test_gift_total_counts_each_recipient(self):
+        # 900 万股给 Susan Thompson Buffett 基金会 + 100 万股给另外三家各一份 = 1,200 万股,
+        # 正好是当天 8,000 股 A 转出的 B 股数
+        _, s = _d13("BRK-B_2026-07-15.xml")
+        self.assertEqual((s["tier"], s["label"]), ("headline", "大股东捐赠"))
+        # 13D 报的是 A 股 —— 写明, 不然 188,290 看着像 B 股
+        self.assertIn("Warren E. Buffett 持 188,290 股 Class A 普通股 (38.2%)", s["detail"])
+        self.assertIn("07-14 转换 8,000 股 Class A 普通股 → 12,000,000 股 Class B 普通股", s["detail"])
+        self.assertIn("07-14 捐赠 12,000,000 股 (无对价)", s["detail"])
+        self.assertEqual(sd._recipients("to each of the Sherwood Foundation, the Howard G. "
+                                        "Buffett Foundation and the NoVo Foundation."), 3)
+
+    def test_fund_distribution_range_and_boilerplate(self):
+        # Khosla: 1/10~2/4 共 7 次分给 LP, 合计 1,150 万股; Item 4 是套话, 不算表态
+        info, s = _d13("RKLB_2025-02-18.xml")
+        self.assertEqual((s["tier"], s["label"]), ("headline", "基金实物分配给出资人"))
+        self.assertIn("01-10~02-04 实物分配给出资人 11,500,000 股", s["detail"])
+        self.assertIsNone(sd.activist(info["purpose"]))
+
+    def test_company_as_filer_is_not_listed(self):
+        # KO 申报的是它持有的 Coca-Cola Consolidated —— 不是 KO 的大股东
+        info, s = _d13("KO_2025-11-10.xml", KO_CIK)
+        self.assertEqual(info["issuer"], "Coca-Cola Consolidated, Inc.")
+        self.assertIsNone(s)
+
+    def test_activist_needs_affirmative_sentence(self):
+        self.assertEqual(sd.activist("On May 1, 2026, the Reporting Persons delivered a letter "
+                                     "to the Board urging a review of strategic alternatives."),
+                         "letter to the Board")
+        self.assertIsNotNone(sd.activist("The Reporting Persons intend to nominate two "
+                                         "director candidates at the 2027 annual meeting."))
+        self.assertIsNone(sd.activist("The Reporting Persons do not currently have any plans or "
+                                      "proposals relating to a proxy contest or board representation."))
+
+    def test_xml_url(self):
+        self.assertEqual(sd.xml_url("https://www.sec.gov/Archives/edgar/data/1/0001/"
+                                    "xslSCHEDULE_13D_X02/primary_doc.xml"),
+                         "https://www.sec.gov/Archives/edgar/data/1/0001/primary_doc.xml")
+
+
+class TestSched13DEvents(unittest.TestCase):
+    TODAY = date(2026, 2, 12)
+
+    def _client(self, doc, cik=COHR_CIK, form="SCHEDULE 13D/A"):
+        subs = _subs8k(cik, [("0001-26-000001", "2026-02-11", form, "",
+                              "2026-02-11T16:30:00.000Z", "xslSCHEDULE_13D_X02/primary_doc.xml")])
+        docs = {"primary_doc.xml": doc} if doc is not None else {}
+        return _FakeSec(subs, docs, tickers={"0": {"ticker": "COHR", "cik_str": cik}})
+
+    def test_event_shape_and_cache(self):
+        c = self._client((D13_DIR / "COHR_2026-02-11.xml").read_bytes())
+        cache = {}
+        evs, st = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache=cache)
+        self.assertEqual(len(evs), 1)
+        e = evs[0]
+        self.assertEqual((e["src"], e["form"], e["tier"], e["amend"], e["pending"]),
+                         ("13d", "13D/A", "important", False, False))
+        self.assertTrue(c.urls[-1].endswith("/000126000001/primary_doc.xml"))   # 原始 XML
+        self.assertIn("xslSCHEDULE_13D_X02", e["url"])                           # 链接给渲染页
+        line = k8.event_line("COHR", e, new=True)
+        self.assertTrue(line.startswith("- 🟠 🆕 **COHR** 13D/A: 大股东清仓 / 降到 5% 以下"), line)
+        self.assertIn("@ $235.58", line)
+        n = c.requests
+        k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache=cache)
+        self.assertEqual(c.requests, n + 1)          # 只多 submissions, XML 走缓存
+        self.assertEqual(sc._sec_kind(e), "13D")
+
+    def test_filer_side_13d_skipped_and_cached(self):
+        c = self._client((D13_DIR / "KO_2025-11-10.xml").read_bytes(), cik=KO_CIK)
+        cache = {}
+        evs, _ = k8.events_for(c, KO_CIK, self.TODAY, {}, [40], d13_cache=cache)
+        self.assertEqual(evs, [])
+        self.assertTrue(next(iter(cache.values()))["info"]["skip"])
+
+    def test_missing_xml_is_pending_headline(self):
+        c = self._client(None)
+        c.get = lambda url: (_ for _ in ()).throw(_urlerr.URLError("timeout"))
+        evs, st = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache={})
+        self.assertEqual((evs[0]["tier"], evs[0]["pending"], st["missing"]), ("headline", True, 1))
+
+    def test_bad_xml_does_not_break_symbol(self):
+        c = self._client(b"<not xml")
+        evs, _ = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache={})
+        self.assertIn("原文解析失败", evs[0]["snippet"])
+
+    def test_disabled_without_cache(self):
+        c = self._client((D13_DIR / "COHR_2026-02-11.xml").read_bytes())
+        evs, _ = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40])
+        self.assertEqual(evs, [])
+
+    def test_alert_reason_and_hits(self):
+        e = k8.d13_event("SCHEDULE 13D/A", "a1", "2026-02-11", "", "u",
+                         {"tier": "important", "label": "大股东减持", "detail": "x"})
+        res = [{"symbol": "COHR", "8k": {"events": [e], "new": [e]}}]
+        self.assertEqual(sc.k8_alert_hits(res), {("13D", "important"): ["COHR"]})

@@ -46,6 +46,7 @@ from zoneinfo import ZoneInfo
 
 import insider
 import offerings
+import sched13d
 from insider import SecClient, SecUnavailable, _load_json, _save_json
 
 ET = ZoneInfo("America/New_York")
@@ -94,6 +95,7 @@ PARSE_VERSION = 3          # 改了 item_sections 的切法就加 1, 旧缓存�
 CACHE_NAME = "8k_cache.json"
 SEEN_NAME = "8k_seen.json"          # 8-K 和增发申报共用 (都按申报编号)
 OFFER_CACHE_NAME = "offering_cache.json"
+D13_CACHE_NAME = "13d_cache.json"     # 13D 摘要 (按申报编号; 不是这只票的也记, 免得重拉)
 
 # 增发占总股本的分母 (offerings.dilution)。只在出现 🟠 增发时才拉, 按 CIK 缓存一个月。
 # 2026-11-30 实测 watchlist 20 只个股: dei 封面股数 14 只有; GOOG/META/HOOD/MSTR/COIN/
@@ -477,13 +479,47 @@ def offer_event(form: str, acc: str, filed: str, accepted_raw: str, url: str,
             "pending": info is None and form in offerings.PROSPECTUS_FORMS}
 
 
+def d13_event(form: str, acc: str, filed: str, accepted_raw: str, url: str,
+              summ: dict | None) -> dict:
+    """一份 Schedule 13D -> 与 8-K 同形状的事件 (src="13d")。summ=None = 原文没取到:
+    先按 ⚪ 列、标 pending (不记已报过, 下次拉到再定级)。"""
+    if summ is None or summ.get("error"):
+        tier, label = "headline", "13D 大股东申报"
+        detail = ("原文没取到, 下次扫描补齐" if summ is None
+                  else f"原文解析失败 ({summ['error']}), 看原文")
+    else:
+        tier, label, detail = summ["tier"], summ["label"], summ["detail"]
+    return {"acc": acc, "form": form.replace("SCHEDULE ", ""), "filed": filed,
+            "accepted": accepted_et(accepted_raw), "timing": timing_label(accepted_raw),
+            # 13D/A 是例行修正, 不加 "(修正)"
+            "items": [], "url": url, "amend": False,
+            "tier": tier, "labels": [("", label, tier)], "cxo": False,
+            "snippet": detail, "body_missing": False, "src": "13d",
+            "pending": summ is None}
+
+
+def _summ13d(raw: bytes, cik: int) -> dict:
+    """XML -> 摘要; 不是这只票的 -> {"skip": True}; XML 坏了 -> {"error": ...}
+    (不往上抛: 一份坏 XML 不能拖垮这只票的 8-K)。"""
+    try:
+        summ = sched13d.summarize(sched13d.parse_xml(raw), cik)
+    except Exception as e:      # noqa: BLE001
+        return {"error": type(e).__name__}
+    if summ is None:
+        return {"skip": True}
+    summ.pop("actions", None)
+    return summ
+
+
 def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
                mute=(), offer_cache: dict | None = None, *,
                shares_cache: dict | None = None, shares_budget: list[int] | None = None,
-               price: float | None = None) -> tuple[list[dict], dict]:
+               price: float | None = None,
+               d13_cache: dict | None = None) -> tuple[list[dict], dict]:
     """一个发行人近 WINDOW_DAYS 天、要显示的 8-K 和增发申报 (新的在前).
 
-    offer_cache=None = 不看增发 (424B / S-3)。shares_cache 给了才算 🟠 增发占总股本
+    offer_cache=None = 不看增发 (424B / S-3); d13_cache=None = 不看 13D。
+    shares_cache 给了才算 🟠 增发占总股本
     (只在真有 🟠 增发时拉股本); price = 现价, 封面没价格时把金额折成股数。
     -> (events, status); status =
     {"missing": 8-K 正文 / 424B 封面没拉到的份数,
@@ -519,11 +555,30 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
 
     for i, form in enumerate(rec["form"]):
         filed = rec["filingDate"][i]
-        if filed < start or (form not in FORMS and form not in offerings.FORMS):
+        if filed < start or (form not in FORMS and form not in offerings.FORMS
+                             and form not in sched13d.FORMS):
             continue
         acc = rec["accessionNumber"][i]
         doc = col("primaryDocument", i)
         url = DOC_URL.format(cik=cik, acc=acc.replace("-", ""), doc=doc) if doc else ""
+        if form in sched13d.FORMS:
+            if d13_cache is None:
+                continue
+            ent = d13_cache.get(acc)
+            if ent is None or ent.get("v") != sched13d.PARSE_VERSION:
+                # 渲染页 -> 原始 XML; 解析出来不是这只票 (它自己申报持有别家) 也记缓存
+                summ = fetch(sched13d.xml_url(url), lambda raw: _summ13d(raw, cik))
+                ent = None
+                if summ is None:
+                    missing += 1
+                else:
+                    ent = {"v": sched13d.PARSE_VERSION, "filed": filed, "info": summ}
+                    d13_cache[acc] = ent
+            if ent is not None and ent["info"].get("skip"):
+                continue
+            events.append(d13_event(form, acc, filed, col("acceptanceDateTime", i), url,
+                                    ent["info"] if ent else None))
+            continue
         if form in offerings.FORMS:
             if offer_cache is None:
                 continue
@@ -588,11 +643,12 @@ def new_events(events: list[dict], seen: dict) -> list[dict]:
 def run(symbols: list[str], today: date, *, data_dir: Path,
         mutes: dict[str, list[str]] | None = None,
         email: str | None = None, client=None, with_offerings: bool = True,
-        prices: dict[str, float] | None = None) -> dict:
+        prices: dict[str, float] | None = None, with_13d: bool = True) -> dict:
     """scanner 的入口 -> {"enabled", "reason", "requests", "by_symbol": {sym: info}}.
 
     info = {"cik", "events", "new", "missing", "foreign"} 或 {"error": "..."}。
-    events 里 8-K 和增发申报 (src="offering", with_offerings=False 时不看) 混排。
+    events 里 8-K、增发申报 (src="offering", with_offerings=False 时不看) 和 13D
+    (src="13d", with_13d=False 时不看) 混排。
     取数失败不等于没有 8-K —— 失败的标的带 error, 报告必须写出来。这里只读
     "已报过", 不写 —— 写由调用方在报告落盘 / 邮件发出之后调 mark_seen()。
 
@@ -610,6 +666,8 @@ def run(symbols: list[str], today: date, *, data_dir: Path,
     cache = _load_json(cache_path, {})
     ocache_path = data_dir / OFFER_CACHE_NAME
     ocache = _load_json(ocache_path, {}) if with_offerings else None
+    d13_path = data_dir / D13_CACHE_NAME
+    d13 = _load_json(d13_path, {}) if with_13d else None
     shares_path = data_dir / SHARES_NAME
     scache = _load_json(shares_path, {}) if with_offerings else None
     prices = prices or {}
@@ -639,7 +697,7 @@ def run(symbols: list[str], today: date, *, data_dir: Path,
                                         mute=tuple(mutes.get(sym) or ()),
                                         offer_cache=ocache, shares_cache=scache,
                                         shares_budget=shares_budget,
-                                        price=prices.get(sym))
+                                        price=prices.get(sym), d13_cache=d13)
         except SecUnavailable as e:
             down = str(e)
             out["by_symbol"][sym] = {"error": down}
@@ -660,6 +718,8 @@ def run(symbols: list[str], today: date, *, data_dir: Path,
     _save_json(cache_path, prune_cache(cache, today))
     if ocache is not None:
         _save_json(ocache_path, prune_cache(ocache, today))
+    if d13 is not None:
+        _save_json(d13_path, prune_cache(d13, today))
     if scache:
         cut = (today - timedelta(days=SHARES_REFRESH_DAYS * 3)).isoformat()
         _save_json(shares_path, {k: v for k, v in scache.items()
