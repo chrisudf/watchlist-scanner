@@ -2587,6 +2587,23 @@ class TestIntradayLevel(unittest.TestCase):
         r = self._regime(intraday_value=lambda n: (20.0, y, "Yahoo"))
         self.assertFalse(r["intraday"])
         self.assertIsNone(r["intraday_error"])
+        self.assertIn("Yahoo", r["intraday_stale"])
+        # 盘前 / 手工跑: 不该有盘中点, 不告警
+        self.assertNotIn("盘中 VIX/VIX3M 取不到", "\n".join(sc.regime_block(r)))
+
+    def test_live_scan_with_stale_point_warns(self):
+        # 自动开盘/收盘扫描 (SPY 已确认在交易) 却拿到昨天的点 = 源在回旧数据,
+        # 没有任何异常 —— 11/20 那种静默只能靠这条抓
+        y = datetime.now(sc.ET).replace(tzinfo=None) - timedelta(days=1)
+        r = self._regime(intraday_value=lambda n: (20.0, y, "Yahoo"))
+        r["expect_intraday"] = True
+        text = "\n".join(sc.regime_block(r))
+        self.assertIn("⚠️ 盘中 VIX/VIX3M 取不到 (拿到的不是今天的点: VIX", text)
+        # 今天的点嫁接上了就不告警
+        now = datetime.now(sc.ET).replace(tzinfo=None)
+        ok = self._regime(intraday_value=lambda n: (20.0, now, "Yahoo"))
+        ok["expect_intraday"] = True
+        self.assertNotIn("盘中 VIX/VIX3M 取不到", "\n".join(sc.regime_block(ok)))
 
 
 class TestRR25(unittest.TestCase):

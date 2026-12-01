@@ -1141,7 +1141,7 @@ def fetch_regime(s: dict) -> dict:
     # a provisional intraday point on top — a day-one inversion must gate
     # TODAY's tickets, not tomorrow's.
     intraday = False
-    intraday_date = intraday_src = intraday_error = None
+    intraday_date = intraday_src = intraday_error = intraday_stale = None
     try:
         v_now, v_ts, src1 = _intraday_level("VIX")
         v3_now, v3_ts, src3 = _intraday_level("VIX3M")
@@ -1155,6 +1155,11 @@ def fetch_regime(s: dict) -> dict:
             intraday = True
             intraday_date = str(today_et)
             intraday_src = src1 if src1 == src3 else f"{src1}/{src3}"
+        else:
+            # 没报错但不是今天的点 (开盘前正常; 盘中出现 = 源在回旧数据)。
+            # 记下来, 由调用方按"此刻该不该有盘中点"决定要不要告警。
+            intraday_stale = (f"VIX {v_ts:%m-%d %H:%M} {src1}, "
+                              f"VIX3M {v3_ts:%m-%d %H:%M} {src3}")
     except Exception as e:
         # 结算序列照用; 但两个源都挂要在报告里写出来 —— 之前这里静默 pass,
         # CBOE 403 了一整天报告上看不出来。开盘前取到昨天的点不算错。
@@ -1185,7 +1190,7 @@ def fetch_regime(s: dict) -> dict:
         "as_of": as_of,
         "source": source, "stale_days": age_days, "intraday": intraday,
         "intraday_date": intraday_date, "intraday_src": intraday_src,
-        "intraday_error": intraday_error,
+        "intraday_error": intraday_error, "intraday_stale": intraday_stale,
         "vx": vx,
         "halt_csp": gates["halt_csp"],
         "halt_new_longs": gates["halt_new_longs"],
@@ -4285,8 +4290,14 @@ def regime_block(regime: dict) -> list[str]:
         if h and h not in seen_halts:
             seen_halts.append(h)
             lines.append(f"- ⛔ {h}")
-    if regime.get("intraday_error"):
-        lines.append("- ⚠️ 盘中 VIX/VIX3M 取不到 (" + regime["intraday_error"][:200]
+    # 盘中点该有却没有: 两个源都报错, 或 (自动开盘/收盘扫描, 已确认 SPY 在交易)
+    # 拿到的点不是今天的。11/20-11/30 CBOE 被封时只少了"盘中"两个字, 没人看见。
+    missing = regime.get("intraday_error") or (
+        regime.get("expect_intraday") and not regime.get("intraday")
+        and (f"拿到的不是今天的点: {regime.get('intraday_stale')}"
+             if regime.get("intraday_stale") else "没有盘中点"))
+    if missing:
+        lines.append("- ⚠️ 盘中 VIX/VIX3M 取不到 (" + str(missing)[:200]
                      + ") — ratio 用的是上一结算日, 今天新出的倒挂要等明天才算进门控")
     if regime["stale_days"] > 5:
         lines.append(f"- ⚠️ **VIX 数据已 {regime['stale_days']} 天未更新** — "
@@ -5249,6 +5260,8 @@ def main() -> int:
 
     print(f"mode={mode} {d} {now_et:%H:%M} ET — {len(symbols)} tickers")
     regime = fetch_regime(settings)
+    # 走到这里且不是 --force = market_is_live() 刚确认 SPY 在交易, 盘中点必须是今天的
+    regime["expect_intraday"] = not args.force
     hist = batch_history(symbols)
     state = load_state()
 
