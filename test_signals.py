@@ -2245,7 +2245,7 @@ class TestRenderCloseZoneLines(unittest.TestCase):
         self.assertEqual(_split(row)[1], "315-340 (区内)")
         self.assertEqual(_split(row)[2], "335.31")
         self.assertEqual(_split(row)[3], "价值区内(左侧)")
-        self.assertEqual(len(_split(row)), 11)     # 列数不变, 只换位
+        self.assertEqual(len(_split(row)), 12)     # 换位不增列; 第 12 列是 2026-12 加的期权异动
 
     def test_ladder_all_rungs_below_close_no_note(self):
         text = self._render(self._result(400.0, (315.0, 340.0), 310.0,
@@ -6071,6 +6071,7 @@ class TestRevisionsMain(unittest.TestCase):
         self.patches = [
             mock_attr(sc, "REPORTS", self.reports), mock_attr(sc, "DATA", self.data),
             mock_attr(sc, "IV_HISTORY", self.data / "iv_history.csv"),
+            mock_attr(sc, "OPTFLOW_HISTORY", self.data / "optflow_history.csv"),
             mock_attr(sc, "load_config", lambda: (dict(sc.SETTINGS_DEFAULTS), dict(tickers))),
             mock_attr(sc, "fetch_regime", lambda s: dict(TestRenderOpenZoneAlert.REGIME)),
             mock_attr(sc, "batch_history", lambda syms: {s_: None for s_ in syms}),
@@ -6724,6 +6725,7 @@ class TestMnavMain(unittest.TestCase):
         self.patches = [
             mock_attr(sc, "REPORTS", self.reports), mock_attr(sc, "DATA", self.data),
             mock_attr(sc, "IV_HISTORY", self.data / "iv_history.csv"),
+            mock_attr(sc, "OPTFLOW_HISTORY", self.data / "optflow_history.csv"),
             mock_attr(sc, "load_config", lambda: (dict(settings), dict(tickers))),
             mock_attr(sc, "fetch_regime", lambda s: dict(TestRenderOpenZoneAlert.REGIME)),
             mock_attr(sc, "batch_history", lambda syms: {s_: None for s_ in syms}),
@@ -7576,6 +7578,7 @@ class TestShortsideMain(unittest.TestCase):
         self.patches = [
             mock_attr(sc, "REPORTS", self.reports), mock_attr(sc, "DATA", self.data),
             mock_attr(sc, "IV_HISTORY", self.data / "iv_history.csv"),
+            mock_attr(sc, "OPTFLOW_HISTORY", self.data / "optflow_history.csv"),
             mock_attr(sc, "load_config", lambda: (dict(sc.SETTINGS_DEFAULTS), dict(tickers))),
             mock_attr(sc, "fetch_regime", lambda s: dict(TestRenderOpenZoneAlert.REGIME)),
             mock_attr(sc, "batch_history", lambda syms: {s_: None for s_ in syms}),
@@ -8256,6 +8259,7 @@ class TestBtcratioMain(unittest.TestCase):
         self.patches = [
             mock_attr(sc, "REPORTS", self.reports), mock_attr(sc, "DATA", self.data),
             mock_attr(sc, "IV_HISTORY", self.data / "iv_history.csv"),
+            mock_attr(sc, "OPTFLOW_HISTORY", self.data / "optflow_history.csv"),
             mock_attr(sc, "load_config", lambda: (dict(settings), dict(tickers))),
             mock_attr(sc, "fetch_regime", lambda s: dict(TestRenderOpenZoneAlert.REGIME)),
             mock_attr(sc, "batch_history", lambda syms: {s_: None for s_ in syms}),
@@ -8730,6 +8734,7 @@ class TestFilings8kMain(unittest.TestCase):
         self.patches = [
             mock_attr(sc, "REPORTS", self.reports), mock_attr(sc, "DATA", self.data),
             mock_attr(sc, "IV_HISTORY", self.data / "iv_history.csv"),
+            mock_attr(sc, "OPTFLOW_HISTORY", self.data / "optflow_history.csv"),
             mock_attr(sc, "load_config", lambda: (dict(sc.SETTINGS_DEFAULTS), dict(tickers))),
             mock_attr(sc, "fetch_regime", lambda s: dict(TestRenderOpenZoneAlert.REGIME)),
             mock_attr(sc, "batch_history", lambda syms: {s_: None for s_ in syms}),
@@ -9564,6 +9569,7 @@ class TestEmailSubjectMain(unittest.TestCase):
         self.patches = [
             mock_attr(sc, "REPORTS", self.reports), mock_attr(sc, "DATA", self.data),
             mock_attr(sc, "IV_HISTORY", self.data / "iv_history.csv"),
+            mock_attr(sc, "OPTFLOW_HISTORY", self.data / "optflow_history.csv"),
             mock_attr(sc, "load_config", lambda: (dict(sc.SETTINGS_DEFAULTS), dict(tickers))),
             mock_attr(sc, "fetch_regime", lambda s: dict(TestRenderOpenZoneAlert.REGIME)),
             mock_attr(sc, "batch_history", lambda syms: {s_: None for s_ in syms}),
@@ -9860,6 +9866,317 @@ class TestEmailSkipQuiet(unittest.TestCase):
                 self.assertFalse(sc.email_skip_quiet(), v)
         with mock_env("SCAN_EMAIL_SKIP_QUIET", " 1 "):
             self.assertTrue(sc.email_skip_quiet())
+
+
+# --------------------------------------------------------------------------
+# 期权异动 (optflow.py)
+# --------------------------------------------------------------------------
+
+import optflow as of_
+
+
+def _of_settings(**kw):
+    return {**sc.SETTINGS_DEFAULTS, **kw}
+
+
+def _chain_df(rows):
+    """rows: (strike, lastPrice, volume, openInterest, iv)"""
+    return pd.DataFrame(rows, columns=["strike", "lastPrice", "volume",
+                                       "openInterest", "impliedVolatility"])
+
+
+OF_NOW = datetime(2026, 12, 1, 15, 45, tzinfo=ZoneInfo("America/New_York"))
+
+
+class TestOptflowSummary(unittest.TestCase):
+    def test_bs_abs_delta_put_call_parity(self):
+        c = of_.bs_abs_delta(100, 100, 30 / 365, 0.3, True)
+        p = of_.bs_abs_delta(100, 100, 30 / 365, 0.3, False)
+        self.assertAlmostEqual(c + p, 1.0, places=9)
+        self.assertGreater(c, 0.5)                  # ATM call 略高于 0.5 (利率)
+        self.assertIsNone(of_.bs_abs_delta(100, 100, 0, 0.3, True))
+        self.assertIsNone(of_.bs_abs_delta(100, 100, 0.1, 0.0, True))
+
+    def test_years_to_expiry_zero_dte_floor(self):
+        late = OF_NOW.replace(hour=15, minute=59)
+        self.assertAlmostEqual(of_.years_to_expiry("2026-12-01", late),
+                               15 * 60 / (365 * 86400))
+        self.assertAlmostEqual(of_.years_to_expiry("2026-12-02", OF_NOW),
+                               (24 * 3600 + 15 * 60) / (365 * 86400))
+
+    def test_three_measures_and_splits(self):
+        calls = _chain_df([(100, 2.00, 1000, 5000, 0.30),     # ATM
+                           (130, 0.05, 20000, 9000, 0.40),    # 几美分虚值
+                           (120, 0.50, 0, 3000, 0.35)])       # 无成交: 只进 OI
+        puts = _chain_df([(90, 1.00, 500, 2000, 0.35)])
+        sm = of_.summarize_chain([("2026-12-18", calls, puts)], 100.0, OF_NOW)
+        self.assertEqual(sm["contracts"], 21500)
+        self.assertEqual(sm["call_contracts"], 21000)
+        self.assertEqual(sm["put_contracts"], 500)
+        self.assertAlmostEqual(sm["premium"], (1000 * 2 + 20000 * 0.05 + 500 * 1) * 100)
+        self.assertEqual(sm["cheap_contracts"], 20000)
+        self.assertEqual(sm["oi"], 19000)
+        self.assertEqual(sm["delta_covered"], 21500)
+        # 2 万张几美分虚值的 Δ 敞口远小于 1000 张平值
+        T = of_.years_to_expiry("2026-12-18", OF_NOW)
+        atm = 1000 * of_.bs_abs_delta(100, 100, T, 0.30, True) * 100
+        self.assertAlmostEqual(sm["call_delta_sh"] - atm,
+                               20000 * of_.bs_abs_delta(100, 130, T, 0.40, True) * 100)
+        self.assertLess(sm["call_delta_sh"] - atm, atm)
+        self.assertEqual(sm["top"]["strike"], 100)            # 金额最大, 不是张数最大
+        self.assertEqual(sm["top"]["side"], "call")
+
+    def test_placeholder_iv_falls_back_to_iv30(self):
+        calls = _chain_df([(60, 40.0, 1000, 10, 1e-05)])      # 深度实值, IV 占位
+        no_fb = of_.summarize_chain([("2027-01-15", calls, None)], 100.0, OF_NOW)
+        self.assertEqual(no_fb["delta_covered"], 0)
+        self.assertEqual(no_fb["delta_sh"], 0)
+        fb = of_.summarize_chain([("2027-01-15", calls, None)], 100.0, OF_NOW,
+                                 fallback_iv=0.25)
+        self.assertEqual(fb["delta_covered"], 1000)
+        self.assertAlmostEqual(fb["delta_sh"], 1000 * 100, delta=500)   # delta ≈ 1
+
+    def test_oi_unavailable_when_traded_contracts_mostly_zero_oi(self):
+        calls = _chain_df([(60, 40.0, 3000, 0, 0.3), (100, 2.0, 1000, 800, 0.3)])
+        sm = of_.summarize_chain([("2027-01-15", calls, None)], 100.0, OF_NOW)
+        self.assertIsNone(sm["oi"])
+        calls = _chain_df([(60, 40.0, 1000, 0, 0.3), (100, 2.0, 3000, 800, 0.3)])
+        sm = of_.summarize_chain([("2027-01-15", calls, None)], 100.0, OF_NOW)
+        self.assertEqual(sm["oi"], 800)
+
+    def test_deep_itm_call_premium(self):
+        calls = _chain_df([(80, 21.0, 100, 50, 0.3), (95, 6.0, 100, 50, 0.3)])
+        puts = _chain_df([(120, 20.0, 100, 50, 0.3)])          # 实值 put 不算
+        sm = of_.summarize_chain([("2027-01-15", calls, puts)], 100.0, OF_NOW)
+        self.assertAlmostEqual(sm["deep_itm_call_premium"], 100 * 21.0 * 100)
+
+    def test_nan_fields_ignored(self):
+        calls = _chain_df([(100, float("nan"), float("nan"), float("nan"), float("nan")),
+                           (105, 1.0, 10, float("nan"), 0.3)])
+        sm = of_.summarize_chain([("2026-12-18", calls, None)], 100.0, OF_NOW)
+        self.assertEqual(sm["contracts"], 10)
+        self.assertIsNone(sm["oi"])                 # 唯一有成交的合约 OI 缺失
+
+
+class TestOptflowClassify(unittest.TestCase):
+    S = _of_settings()
+
+    def tag(self, rc, rp, rd):
+        return of_.classify(rc, rp, rd, self.S)[0]
+
+    def test_quick_judgements(self):
+        self.assertEqual(self.tag(2.5, 2.2, 2.1), "🔥全面放量")
+        self.assertEqual(self.tag(2.5, 1.0, 2.0), "①张高额平")
+        self.assertEqual(self.tag(2.5, 1.8, 1.0), "③张高Δ低")
+        self.assertEqual(self.tag(1.0, 2.5, 1.8), "②张平额高")
+        self.assertEqual(self.tag(1.6, 1.6, 2.4), "Δ放量")
+        self.assertEqual(self.tag(2.5, 1.7, 1.7), "放量")
+        self.assertIsNone(self.tag(1.2, 1.3, 1.9))
+
+    def test_one_and_three_together_mentions_both(self):
+        tag, label = of_.classify(3.0, 1.0, 1.0, self.S)
+        self.assertEqual(tag, "①张高额平")
+        self.assertIn("低 Delta", label)
+
+    def test_delta_unknown_does_not_block_full_surge(self):
+        self.assertEqual(self.tag(2.5, 2.5, None), "🔥全面放量")
+
+
+def _of_hist(n, contracts=1000, premium=1e5, delta_sh=5e4, oi=1e4,
+             symbol="XYZ", start="2026-10-01", method=None):
+    days = pd.bdate_range(start, periods=n).strftime("%Y-%m-%d")
+    return pd.DataFrame({"date": days, "symbol": symbol,
+                         "method": method or of_.METHOD,
+                         "contracts": contracts, "premium": premium,
+                         "delta_sh": delta_sh, "oi": oi})
+
+
+def _of_summary(contracts=1000, premium=1e5, delta_sh=5e4, oi=1e4, cov=1.0):
+    return {"contracts": contracts, "premium": premium, "delta_sh": delta_sh,
+            "oi": oi, "delta_covered": contracts * cov,
+            "call_contracts": contracts, "put_contracts": 0,
+            "call_premium": premium, "put_premium": 0,
+            "call_delta_sh": delta_sh, "put_delta_sh": 0,
+            "cheap_contracts": 0, "deep_itm_call_premium": 0,
+            "zero_oi_contracts": 0, "expiries": 3, "spot": 50.0, "top": None}
+
+
+class TestOptflowCompare(unittest.TestCase):
+    S = _of_settings()
+
+    def test_bootstrap_gives_count_only(self):
+        c = of_.compare(_of_summary(), _of_hist(4), self.S)
+        self.assertIsNone(c["ratios"])
+        self.assertEqual((c["n"], c["need"]), (4, 10))
+        self.assertEqual(of_.overview_cell({"cmp": c}), "积累 4/10")
+
+    def test_ratios_and_cheap_churn(self):
+        c = of_.compare(_of_summary(contracts=3000, premium=1.1e5, delta_sh=5.5e4),
+                        _of_hist(20), self.S)
+        self.assertAlmostEqual(c["ratios"]["contracts"], 3.0)
+        self.assertAlmostEqual(c["ratios"]["premium"], 1.1)
+        self.assertEqual(c["tag"], "①张高额平")
+
+    def test_baseline_window_is_last_n(self):
+        h = pd.concat([_of_hist(10, contracts=100_000, start="2026-06-01"),
+                       _of_hist(10, contracts=1000, start="2026-10-01")])
+        c = of_.compare(_of_summary(contracts=2000), h,
+                        _of_settings(optflow_baseline_days=10))
+        self.assertAlmostEqual(c["ratios"]["contracts"], 2.0)
+
+    def test_low_delta_coverage_drops_delta_ratio(self):
+        c = of_.compare(_of_summary(contracts=3000, premium=1e5, delta_sh=1e4, cov=0.3),
+                        _of_hist(20), self.S)
+        self.assertIsNone(c["ratios"]["delta_sh"])
+        self.assertEqual(c["tag"], "①张高额平")
+
+    def test_oi_change_vs_previous_row(self):
+        c = of_.compare(_of_summary(oi=12_000), _of_hist(3, oi=10_000), self.S)
+        self.assertAlmostEqual(c["oi_chg_pct"], 20.0)
+        c = of_.compare(_of_summary(oi=None), _of_hist(3), self.S)
+        self.assertIsNone(c["oi_chg_pct"])
+        h = _of_hist(3)
+        h.loc[h.index[-1], "oi"] = float("nan")      # 上次 OI 不可用
+        self.assertIsNone(of_.compare(_of_summary(), h, self.S)["oi_chg_pct"])
+
+    def test_history_rows_filters_symbol_method_and_today(self):
+        h = pd.concat([_of_hist(5), _of_hist(5, symbol="ABC"),
+                       _of_hist(5, method="v0", start="2026-11-01"),
+                       _of_hist(1, start="2026-12-01")])
+        rows = of_.history_rows(h, "XYZ", "2026-12-01")
+        self.assertEqual(len(rows), 5)
+        self.assertTrue((rows["method"] == of_.METHOD).all())
+        self.assertEqual(len(of_.history_rows(None, "XYZ", "2026-12-01")), 0)
+
+
+class TestOptflowHistory(unittest.TestCase):
+    def test_append_dedups_and_skips_stale(self):
+        rs = [{"symbol": "XYZ", "optflow": {"summary": _of_summary(oi=None)}},
+              {"symbol": "ABC", "optflow": {"summary": _of_summary()},
+               "stale_data": True},
+              {"symbol": "DEF"}]
+        df = of_.append_history(None, rs, "2026-12-01")
+        self.assertEqual(list(df["symbol"]), ["XYZ"])
+        self.assertTrue(pd.isna(df.iloc[0]["oi"]))
+        again = of_.append_history(df, rs, "2026-12-01")
+        self.assertEqual(len(again), 1)
+        nxt = of_.append_history(df, rs, "2026-12-02")
+        self.assertEqual(len(nxt), 2)
+        self.assertEqual(list(nxt.columns), of_.HISTORY_COLS)
+
+    def test_csv_roundtrip_feeds_compare(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "h.csv"
+            df = None
+            for i in range(10):
+                day = (date(2026, 11, 1) + timedelta(days=i)).isoformat()
+                df = of_.append_history(df, [{"symbol": "XYZ", "optflow": {
+                    "summary": _of_summary()}}], day)
+            df.to_csv(path, index=False)
+            back = pd.read_csv(path)
+            c = of_.compare(_of_summary(contracts=2500, premium=2.5e5, delta_sh=1.25e5),
+                            of_.history_rows(back, "XYZ", "2026-12-01"), _of_settings())
+            self.assertEqual(c["tag"], "🔥全面放量")
+
+
+class TestOptflowRender(unittest.TestCase):
+    S = _of_settings()
+
+    def _of(self, sm=None, hist_n=20, exdiv_days=None, **kw):
+        sm = sm or _of_summary(**kw)
+        return {"summary": sm, "cmp": of_.compare(sm, _of_hist(hist_n), self.S),
+                "exdiv_days": exdiv_days}
+
+    def test_block_rows_and_notes(self):
+        hot = _of_summary(contracts=3000, premium=1e5, delta_sh=5e4)
+        hot["top"] = {"exp": "2026-12-18", "strike": 130.0, "side": "call",
+                      "volume": 2000, "oi": 500, "price": 0.05, "premium": 1e4,
+                      "delta": 0.04}
+        rs = [{"symbol": "XYZ", "optflow": self._of(hot)},
+              {"symbol": "ABC", "optflow": self._of(hist_n=2)},
+              {"symbol": "DEF"}]
+        text = "\n".join(of_.block(rs, self.S))
+        self.assertIn("## 期权异动", text)
+        self.assertIn("| XYZ | 3.0K (3.0x) |", text)
+        self.assertIn("①张高额平", text)
+        self.assertIn("基线积累中 2/10", text)
+        self.assertNotIn("| DEF |", text)
+        self.assertIn("XYZ 2026-12-18 130C: 2,000 张 @ ~0.05", text)
+        self.assertIn("成交/OI 4.0", text)
+
+    def test_block_empty_without_optflow(self):
+        self.assertEqual(of_.block([{"symbol": "XYZ"}], self.S), [])
+
+    def test_dividend_play_note_even_without_baseline(self):
+        sm = _of_summary(premium=1e6)
+        sm["deep_itm_call_premium"] = 9e5
+        rs = [{"symbol": "XYZ", "optflow": self._of(sm, hist_n=0, exdiv_days=0)}]
+        text = "\n".join(of_.block(rs, self.S))
+        self.assertIn("今天除息", text)
+        self.assertIn("股息套利", text)
+        rs[0]["optflow"]["exdiv_days"] = 9                      # 太远: 不点名
+        self.assertNotIn("股息套利", "\n".join(of_.block(rs, self.S)))
+
+    def test_oi_unavailable_renders_dashes(self):
+        sm = _of_summary(oi=None)
+        sm["top"] = {"exp": "2026-12-18", "strike": 60.0, "side": "call",
+                     "volume": 100, "oi": 0, "price": 40.0, "premium": 4e5,
+                     "delta": 1.0}
+        text = "\n".join(of_.block([{"symbol": "XYZ", "optflow": self._of(sm)}],
+                                   self.S))
+        self.assertNotIn("全是新开", text)
+
+    def test_manual_and_truncated_notes(self):
+        sm = _of_summary()
+        sm["truncated"] = 3
+        rs = [{"symbol": "XYZ", "optflow": self._of(sm)}]
+        text = "\n".join(of_.block(rs, self.S, manual_note="手工跑: xx"))
+        self.assertIn("远月 3 个到期日未计", text)
+        self.assertIn("> 手工跑: xx", text)
+
+    def test_overview_cell(self):
+        self.assertEqual(of_.overview_cell(None), "—")
+        self.assertEqual(of_.overview_cell(self._of()), "·")
+        self.assertEqual(of_.overview_cell(self._of(contracts=3000)), "①张高额平")
+
+
+class TestOptflowScannerWiring(unittest.TestCase):
+    def test_attach_optflow_exdiv_days(self):
+        rs = [{"symbol": "XYZ", "optflow_summary": _of_summary(),
+               "exdiv": "2026-12-03"},
+              {"symbol": "ABC"}]
+        sc.attach_optflow(rs, _of_hist(12), _of_settings(), "2026-12-01")
+        self.assertEqual(rs[0]["optflow"]["exdiv_days"], 2)
+        self.assertEqual(rs[0]["optflow"]["cmp"]["n"], 12)
+        self.assertNotIn("optflow", rs[1])
+
+    def test_optflow_summary_includes_zero_dte_and_caps(self):
+        class FakeCC:
+            def all_expiries(self_):
+                return ["2026-12-01", "2026-12-02", "2026-12-03"]
+
+            def chain(self_, exp):
+                df = _chain_df([(100, 1.0, 10, 100, 0.3)])
+                return type("Ch", (), {"calls": df, "puts": df})()
+        sm = sc.optflow_summary(FakeCC(), 100.0,
+                                _of_settings(optflow_max_expiries=2), 0.3)
+        self.assertEqual(sm["expiries"], 2)
+        self.assertEqual(sm["truncated"], 1)
+        self.assertEqual(sm["contracts"], 40)
+
+    def test_render_close_has_column_and_block(self):
+        text = sc.render_close([], dict(TestRenderOpenZoneAlert.REGIME), pd.DataFrame(),
+                               datetime(2026, 12, 1, 15, 45, tzinfo=ZoneInfo("America/New_York")),
+                               optflow_lines=["## 期权异动 (测试)", ""])
+        self.assertIn("| 期权异动 |", text)
+        self.assertIn("## 期权异动 (测试)", text)
+
+    def test_settings_defaults_validate(self):
+        for k in ("optflow_enabled", "optflow_hot", "optflow_normal",
+                  "optflow_min_days", "optflow_exdiv_days"):
+            self.assertIn(k, sc.SETTINGS_DEFAULTS)
+        self.assertLess(sc.SETTINGS_DEFAULTS["optflow_normal"],
+                        sc.SETTINGS_DEFAULTS["optflow_hot"])
 
 
 if __name__ == "__main__":
