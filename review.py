@@ -945,7 +945,14 @@ def summarize(res: list[dict]) -> str:
     return "\n".join(L)
 
 
-def summarize_md(res: list[dict], title="推荐复盘") -> str:
+def _md_path(md_out: str) -> Path:
+    mp = (BASE / "reports" / f"review-{date.today().isoformat()}.md"
+          if md_out == "AUTO" else Path(md_out))
+    mp.parent.mkdir(exist_ok=True)
+    return mp
+
+
+def summarize_md(res: list[dict], title="推荐复盘", extra: list[str] | None = None) -> str:
     """Markdown 报表。数字与 summarize() 同源 (compute_stats), 这里只排版。
 
     为什么值得单出一份 md: 扫描器本身的日报就是 markdown (邮件推送 + 手机阅读),
@@ -1064,8 +1071,35 @@ def summarize_md(res: list[dict], title="推荐复盘") -> str:
               "| 标的 | 作废 | 每股合计 |", "|---|---|--:|"]
         for sym, o, tot, pnl in st["by_symbol"]:
             M.append(f"| {sym} | {o}/{tot} | {pnl:+.2f} |")
+    if extra:
+        M += [""] + extra
     M += ["", "---", "", "分析工具输出，不构成投资建议。"]
     return "\n".join(M)
+
+
+def optflow_section(today: date | None = None) -> list[str]:
+    """月度复盘的期权异动段: 读 data/optflow_history.csv, 拉相关标的日线算
+    放量后的波动。没文件 / 取数失败都返回能读的一段, 不让整份复盘失败。"""
+    import optflow
+    settings = dict(sc.SETTINGS_DEFAULTS)
+    try:
+        settings, _t = sc.load_config()
+    except Exception:
+        pass
+    path = sc.OPTFLOW_HISTORY
+    if not path.exists():
+        return optflow.review_md(optflow.review_stats(None, {}, settings), settings)
+    df = pd.read_csv(path)
+    closes = {}
+    if not df.empty:
+        today = today or datetime.now(sc.ET).date()
+        start = date.fromisoformat(df["date"].min()) - timedelta(days=60)
+        try:
+            closes = _closes(set(df["symbol"]), start, today + timedelta(days=1))
+        except Exception as e:      # noqa: BLE001 — 只影响波动那两列
+            print(f"optflow 复盘: 日线取不到 ({type(e).__name__}), 波动列留空")
+    st = optflow.review_stats(df, closes, settings, holidays=sc.NYSE_HOLIDAYS)
+    return optflow.review_md(st, settings)
 
 
 def main() -> int:
@@ -1085,8 +1119,13 @@ def main() -> int:
     ap.add_argument("--demo", action="store_true",
                     help="造 MOCK 数据看报表长什么样 (写 data/demo_journal.jsonl, "
                          "**不碰**真实流水账; 报表顶部会打死免责声明)")
+    ap.add_argument("--no-optflow", action="store_true",
+                    help="markdown 报表里不加期权异动复盘段 (data/optflow_history.csv)")
     a = ap.parse_args()
     path = Path(a.journal) if a.journal else sc.JOURNAL
+    # 期权异动段和推荐流水账无关: 流水账为空也要出 (只在 --md 时算, 要拉日线)
+    of_lines = (optflow_section() if a.md_out and not a.demo and not a.no_optflow
+                else [])
 
     if a.demo:
         # 硬拦: mock 行一旦混进真实流水账, source 字段就是唯一的区分手段 —— 太脆。
@@ -1125,14 +1164,18 @@ def main() -> int:
         print(f"流水账为空: {path}")
         print("  收盘扫描 (非 --force/--tickers 的手工跑) 会自动记录; "
               "历史用 --backfill 从报告反解。")
+        if of_lines:
+            mp = _md_path(a.md_out)
+            mp.write_text("\n".join(["# 推荐复盘", "", "推荐流水账为空。", ""]
+                                    + of_lines + ["---", "", "分析工具输出，不构成投资建议。"])
+                          + chr(10), encoding="utf-8")
+            print(chr(10) + f"markdown -> {mp}")
         return 0
     res = resolve(rows, datetime.now(sc.ET).date())
     print(summarize(res))
     if a.md_out:
-        mp = (BASE / "reports" / f"review-{date.today().isoformat()}.md"
-              if a.md_out == "AUTO" else Path(a.md_out))
-        mp.parent.mkdir(exist_ok=True)
-        mp.write_text(summarize_md(res) + chr(10), encoding="utf-8")
+        mp = _md_path(a.md_out)
+        mp.write_text(summarize_md(res, extra=of_lines) + chr(10), encoding="utf-8")
         print(chr(10) + f"markdown -> {mp}")
     if a.json_out:
         Path(a.json_out).write_text(
