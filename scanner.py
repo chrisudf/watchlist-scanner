@@ -60,6 +60,7 @@ import calendar_events
 import filings8k
 import insider
 import mnav
+import optflow
 import revisions
 import shortside
 
@@ -73,6 +74,7 @@ REPORTS = BASE / "reports"
 DATA = BASE / "data"
 STATE_FILE = DATA / "state.json"
 IV_HISTORY = DATA / "iv_history.csv"
+OPTFLOW_HISTORY = DATA / "optflow_history.csv"   # 期权异动的自建基线 (optflow.py)
 # iv_history.csv 里 iv30 的算法版本 (2026-09-28, lesson.md "30 天平值 IV 换算法")。
 # 自建 IVP 只拿同一版本的行排位, 旧版本的行留在文件里备查、不参与 —— 换算法
 # 等于重置 IVP 历史, 但不删数据。以后再换口径: 改这个值, 旧行自动退出排位。
@@ -271,6 +273,18 @@ SETTINGS_DEFAULTS = {
     # rebate 可能触发, 但那种标的本来也值得看一眼 (2026-09-04 实测: 陈旧
     # 一天的日线造成 2.0%~16.5% 的差, 3% 会漏掉 MSFT 这档)
     "rr_spot_gap_warn": 0.015,
+    # 期权异动 (optflow.py, 2026-12-01): 收盘跑时把每个标的所有到期日的当天成交
+    # 按 张数 / 权利金金额 / Delta 敞口 三个口径汇总, 各自对比本标的的尾盘基线。
+    # 每标的多拉 ~20-30 条链 (每条 ~0.2s, 4 线程), 上限 optflow_max_expiries
+    "optflow_enabled": True,
+    "optflow_max_expiries": 40,
+    "optflow_baseline_days": 90,     # 基线 = 最近 N 个尾盘样本的均值
+    "optflow_min_days": 10,          # 样本少于此只印绝对值, 不给倍数/判断
+    "optflow_hot": 2.0,              # >= 此倍数 = 高
+    "optflow_normal": 1.5,           # <  此倍数 = 平常 (三个快速判断的"平常")
+    "optflow_cheap_px": 0.10,        # 成交价低于此 = "几美分合约", 单列占比
+    "optflow_min_delta_cov": 0.6,    # 有可用 IV 的成交张数占比低于此, Δ 口径不下结论
+    "optflow_exdiv_days": 5,         # 除息在 N 天内 + 深度实值 call 占金额过半 = 股息套利提示
     # 空头面 (shortside.py, 2026-10-28; 2026-11-14 按回测改): FINRA 空头股数 + IBKR
     # 借券费, 只做提示。占比档位出自 research/shortside_backtest.py (S&P 1500,
     # 2022-06~2026-05 入场, 满 6 个月约 13 万个样本): 占比越高之后波动越大、涨跌两头
@@ -1593,10 +1607,52 @@ class ChainCache:
                 out.append((exp, dte))
         return sorted(out, key=lambda x: x[1])
 
+    def all_expiries(self) -> list[str]:
+        """含 0DTE 的全部到期日 (期权异动要算当天到期的成交; expiries() 排除 0DTE)。"""
+        if self._expiries is None:
+            self._expiries = list(self.tk.options)
+        today = datetime.now(ET).date().isoformat()
+        return sorted(e for e in self._expiries if e >= today)
+
     def chain(self, exp: str):
         if exp not in self._chains:
             self._chains[exp] = self.tk.option_chain(exp)
         return self._chains[exp]
+
+
+def optflow_summary(cc: ChainCache, spot: float, s: dict,
+                    iv30: float | None = None) -> dict:
+    """所有到期日 (含 0DTE, 上限 optflow_max_expiries) 的当天成交汇总。"""
+    exps = cc.all_expiries()
+    take = exps[:int(s["optflow_max_expiries"])]
+    frames = []
+    for exp in take:
+        ch = cc.chain(exp)
+        frames.append((exp, ch.calls, ch.puts))
+    out = optflow.summarize_chain(frames, spot, datetime.now(ET),
+                                  s["optflow_cheap_px"], fallback_iv=iv30)
+    out["truncated"] = len(exps) - len(take)
+    return out
+
+
+def attach_optflow(results, df: pd.DataFrame | None, s: dict, d: str) -> None:
+    """每个有汇总的标的挂 r["optflow"] = {summary, cmp} (对比早于今天的历史)。"""
+    for r in results:
+        sm = r.get("optflow_summary")
+        if sm is None:
+            continue
+        hist = optflow.history_rows(df, r["symbol"], d)
+        ex = r.get("exdiv")
+        r["optflow"] = {
+            "summary": sm, "cmp": optflow.compare(sm, hist, s),
+            "exdiv_days": ((date.fromisoformat(ex) - date.fromisoformat(d)).days
+                           if ex else None)}
+
+
+def load_optflow_history() -> pd.DataFrame:
+    if OPTFLOW_HISTORY.exists():
+        return pd.read_csv(OPTFLOW_HISTORY)
+    return pd.DataFrame(columns=optflow.HISTORY_COLS)
 
 
 def atm_iv30(cc: ChainCache, spot: float, legacy: bool = False) -> float | None:
@@ -2889,6 +2945,14 @@ def analyze_ticker(sym: str, cfg: dict, hist: pd.DataFrame | None,
             r["rr25"] = rr25_snapshot(cc, tech["close"], s)
         except Exception:
             pass
+        # 期权异动: 陈旧日线时 spot 对不上期权报价, delta 口径失真 — 不算
+        # (该标的这天不进基线, 表里也不出行)。获取失败同样沉默, 记原因供日志
+        if s["optflow_enabled"] and not stale_msg:
+            try:
+                r["optflow_summary"] = optflow_summary(cc, tech["close"], s,
+                                                       r["iv30"])
+            except Exception as e:
+                r["optflow_error"] = f"{type(e).__name__}: {e}"
         rr = r["rr25"]
         gap = (rr or {}).get("spot_gap_pct")
         # 日线**不**陈旧 (日期对得上) 却仍有大幅 forward/现货背离 = 持有成本
@@ -4340,7 +4404,8 @@ def events_block(results, tickers, today: date) -> list[str]:
 
 def render_close(results, regime, ivdf, now_et, insider_meta=None,
                  revisions_meta=None, mnav_meta=None, shortside_meta=None,
-                 btcratio_meta=None, k8_meta=None, events_lines=None) -> str:
+                 btcratio_meta=None, k8_meta=None, events_lines=None,
+                 optflow_lines=None) -> str:
     d = now_et.strftime("%Y-%m-%d")
     lines = [f"# 左右侧 watchlist 扫描 — {d} 尾盘 "
              f"({now_et:%H:%M} ET)", ""]
@@ -4352,14 +4417,14 @@ def render_close(results, regime, ivdf, now_et, insider_meta=None,
     ordered = by_actionability(results)
     lines += ["## 概览 (按可操作性排序)", "",
               "| 标的 | 价值区 | 收盘 | 状态 | 操作 | Δ% | vs20日 "
-              "| 量比 | 三选二 | iv/rv | IVP(30天) |",
-              "|---|---|---|---|---|---|---|---|---|---|---|"]
+              "| 量比 | 三选二 | iv/rv | IVP(30天) | 期权异动 |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in ordered:
         t = r["tech"]
         if t is None:
             lines.append(f"| {r['symbol']} | — | — "
                          f"| {STATE_LABEL['NO_DATA']} "
-                         f"| — | — | — | — | — | — | — |")
+                         f"| — | — | — | — | — | — | — | — |")
             continue
         zone = r["cfg"]["value_zone"]
         if r.get("zone_invalid"):
@@ -4379,7 +4444,8 @@ def render_close(results, regime, ivdf, now_et, insider_meta=None,
             f"| {STATE_LABEL[r['state']]} | {action_label(r)} "
             f"| {t['change_pct']:+.1f} | {t['vs_sma20_pct']:+.1f}% "
             f"| {t['vol_ratio']:.1f}x | {sig_marks(t['signals'])} "
-            f"| {ivrv} | {fmt(ivp, '.0f')} |")
+            f"| {ivrv} | {fmt(ivp, '.0f')} "
+            f"| {optflow.overview_cell(r.get('optflow'))} |")
     lines += [
         "",
         "> 三选二: **低**=不再新低(近5日低点 > 前15日低点) · **收**=放量收复"
@@ -4387,6 +4453,7 @@ def render_close(results, regime, ivdf, now_et, insider_meta=None,
         "≥2个✓且有真实回调前提才算确认。价值区: 上方+X% = 现价高于接货带"
         "上沿X%(等回落), 区内 = 可接货, 破下沿 = 检查论点。",
         ""]
+    lines += optflow_lines or []
     lines += events_lines or []
     lines += insider_block(results, insider_meta)
     lines += k8_block(results, k8_meta)
@@ -5163,6 +5230,8 @@ def main() -> int:
                     help="skip FINRA short interest + IBKR borrow-fee fetch")
     ap.add_argument("--no-btcratio", action="store_true",
                     help="skip stock/BTC ratio fetch ([btcratio.*] in watchlist.toml)")
+    ap.add_argument("--no-optflow", action="store_true",
+                    help="skip per-ticker option-flow summary (all expiries' volume; optflow.py)")
     ap.add_argument("--no-events", action="store_true",
                     help="skip the next-10-trading-days event table in the close report "
                          "(calendar_events.py)")
@@ -5200,6 +5269,8 @@ def main() -> int:
         return SKIP
 
     settings, tickers = load_config()
+    if args.no_optflow:
+        settings["optflow_enabled"] = False
     if args.tickers:
         keep = {t.strip().upper() for t in args.tickers.split(",")}
         tickers = {k: v for k, v in tickers.items() if k in keep}
@@ -5305,6 +5376,25 @@ def main() -> int:
                          + (" (缓存)" if a.get("from_cache") else "")))
 
     ivdf = load_iv_history()
+    optflow_lines = None
+    if mode == "close" and fetch_options and settings["optflow_enabled"]:
+        ofdf = load_optflow_history()
+        attach_optflow(results, ofdf, settings, d)
+        if not manual:
+            # 与 iv_history 同一个 manual 闸: 手工跑的时点不是尾盘, 盘中累计
+            # 的量进了基线会把均值拉低
+            new_df = optflow.append_history(ofdf, results, d)
+            if len(new_df) != len(ofdf):
+                DATA.mkdir(exist_ok=True)
+                new_df.to_csv(OPTFLOW_HISTORY, index=False)
+        optflow_lines = optflow.block(
+            results, settings,
+            manual_note=("手工跑: 成交量是运行时刻的盘中累计, 倍数对比的是尾盘基线, "
+                         "非尾盘时段会偏低; 这次不写进基线") if manual else None)
+        errs = [f"{r['symbol']}({r['optflow_error']})" for r in results
+                if r.get("optflow_error")]
+        if errs:
+            print("  optflow 取不到: " + ", ".join(errs))
     if mode == "close":
         if manual:
             for r in results:
@@ -5343,7 +5433,7 @@ def main() -> int:
                         else events_block(results, tickers, now_et.date()))
         report = render_close(results, regime, ivdf, now_et, insider_meta,
                               revisions_meta, mnav_meta, shortside_meta, btcratio_meta,
-                              k8_meta, events_lines)
+                              k8_meta, events_lines, optflow_lines)
     else:
         report = render_open(results, regime, now_et, settings, insider_meta,
                              revisions_meta, mnav_meta, shortside_meta, btcratio_meta,
