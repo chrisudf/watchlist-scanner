@@ -901,8 +901,8 @@ def _yahoo_intraday(name: str) -> tuple[float, datetime]:
 
 def _intraday_level(name: str) -> tuple[float, datetime, str]:
     """盘中临时点: CBOE 延迟报价优先, 失败退 Yahoo -> (点位, 时间, 来源)。
-    2026-11-30 起 CBOE delayed_quotes 对脚本回 403 (跳转 cdn-api.cboe.com),
-    盘中嫁接静默失效 —— 倒挂第一天要当天拦票, 不能晚一天。两边都挂才抛错,
+    约 2026-11-20 起 CBOE delayed_quotes 跳转 cdn-api.cboe.com 后被 Cloudflare 拦 (403),
+    盘中嫁接静默失效 (报告 11/20 收盘起不再带"盘中") —— 倒挂第一天要当天拦票, 不能晚一天。两边都挂才抛错,
     错误信息带两边原因。"""
     try:
         v, ts = _cboe_delayed(name)
