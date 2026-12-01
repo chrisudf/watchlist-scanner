@@ -57,6 +57,7 @@ import yfinance as yf
 
 import btcratio
 import calendar_events
+import cta_state
 import filings8k
 import insider
 import mnav
@@ -1150,6 +1151,10 @@ def fetch_regime(s: dict) -> dict:
     # staleness/as-of judged on SETTLED closes only (the honest date)
     age_days = (datetime.now(ET).date() - settled.index[-1].date()).days
     as_of = str(settled.index[-1].date())
+    # CTA 状态段只用收盘对收盘: 记下嫁接盘中点之前的最后一个结算收盘
+    _v, _v3 = float(vix.loc[settled.index[-1]]), float(vix3m.loc[settled.index[-1]])
+    vix_close = {"as_of": as_of, "vix": round(_v, 2), "vix3m": round(_v3, 2),
+                 "ratio": round(_v / _v3, 3)}
 
     # The daily file lags a session (CBOE settles after the close), so graft
     # a provisional intraday point on top — a day-one inversion must gate
@@ -1201,7 +1206,7 @@ def fetch_regime(s: dict) -> dict:
         "qual_episode": qualifying_episode(episodes, s),
         "episode_min_days": s["episode_min_days"],
         "episode_milestones": s["episode_milestones"],
-        "as_of": as_of,
+        "as_of": as_of, "vix_close": vix_close,
         "source": source, "stale_days": age_days, "intraday": intraday,
         "intraday_date": intraday_date, "intraday_src": intraday_src,
         "intraday_error": intraday_error, "intraday_stale": intraday_stale,
@@ -4296,6 +4301,25 @@ def sig_marks(sig: dict) -> str:
             f"破{m(sig['breakout'])}")
 
 
+def attach_cta(regime: dict, now_et: datetime, fetch=None) -> None:
+    """QQQ/SPY 的 CTA 状态 (cta_state.py) 挂到 regime["cta"]; 取不到记在
+    regime["cta_error"], 不让整次扫描失败。VIX 用结算收盘, 不用盘中点。"""
+    try:
+        kw = {"fetch": fetch} if fetch else {}
+        regime["cta"] = cta_state.compute(regime.get("vix_close"), now_et, **kw)
+    except Exception as e:
+        regime["cta"] = None
+        regime["cta_error"] = f"{type(e).__name__}: {e}"
+
+
+def cta_block(regime: dict) -> list[str]:
+    """报告开头的「市场状态（CTA）」段。regime 里没有 cta 键 (没跑 attach_cta)
+    时不出这段。"""
+    if "cta" not in (regime or {}):
+        return []
+    return cta_state.block(regime["cta"], regime.get("cta_error"))
+
+
 def regime_block(regime: dict) -> list[str]:
     lines = [
         "## 市场状态 (VIX/VIX3M)",
@@ -4462,6 +4486,7 @@ def render_close(results, regime, ivdf, now_et, insider_meta=None,
     d = now_et.strftime("%Y-%m-%d")
     lines = [f"# 左右侧 watchlist 扫描 — {d} 尾盘 "
              f"({now_et:%H:%M} ET)", ""]
+    lines += cta_block(regime)
     lines += action_block(results)
     lines += regime_block(regime)
     # 空头面紧跟市场状态 (10/28 用户要的): 和市场状态一样是背景读数, 先看再看个股
@@ -4705,6 +4730,7 @@ def render_open(results, regime, now_et, s: dict, insider_meta=None,
                 btcratio_meta=None, k8_meta=None) -> str:
     d = now_et.strftime("%Y-%m-%d")
     lines = [f"# 开盘异动 — {d} ({now_et:%H:%M} ET)", ""]
+    lines += cta_block(regime)
     lines += regime_block(regime)
     alerts = [line for _kind, _sym, line in open_alerts(results, now_et, s)]
     if insider_meta is not None:
@@ -5333,6 +5359,12 @@ def main() -> int:
     regime = fetch_regime(settings)
     # 走到这里且不是 --force = market_is_live() 刚确认 SPY 在交易, 盘中点必须是今天的
     regime["expect_intraday"] = not args.force
+    attach_cta(regime, now_et)
+    if regime.get("cta"):
+        print("  cta: " + ", ".join(f"{k} {v['state']}"
+                                     for k, v in regime["cta"]["indexes"].items()))
+    else:
+        print(f"  cta: 取不到 ({regime.get('cta_error')})")
     hist = batch_history(symbols)
     state = load_state()
 
