@@ -10179,5 +10179,141 @@ class TestOptflowScannerWiring(unittest.TestCase):
                         sc.SETTINGS_DEFAULTS["optflow_hot"])
 
 
+class TestOptflowReview(unittest.TestCase):
+    """月度复盘的期权异动段: 重放判断、放量后 OI/波动、OPEX、渲染、review.py 接线。"""
+    S = _of_settings()
+
+    def _hist(self, n=30, spike_at=(), sym="XYZ", start="2026-09-01"):
+        """n 个工作日样本; spike_at 里的下标张数/金额/Δ 都翻 3 倍, 下一行 OI +50%。"""
+        days = list(pd.bdate_range(start, periods=n).strftime("%Y-%m-%d"))
+        rows, oi = [], 10_000.0
+        for i, d in enumerate(days):
+            k = 3.0 if i in spike_at else 1.0
+            if i - 1 in spike_at:
+                oi *= 1.5
+            rows.append({"date": d, "symbol": sym, "method": of_.METHOD,
+                         "contracts": 1000 * k, "premium": 1e5 * k,
+                         "delta_sh": 5e4 * k, "oi": oi, "delta_covered": 1000 * k})
+        return pd.DataFrame(rows), days
+
+    def test_replay_is_causal_and_tags_spikes(self):
+        df, days = self._hist(20, spike_at=(15,))
+        rep = of_.replay(df, self.S)
+        self.assertEqual(len(rep), 20)
+        self.assertTrue(rep.iloc[:10]["rc"].isna().all())      # 前 10 行基线没满
+        self.assertAlmostEqual(rep.iloc[12]["rc"], 1.0)
+        self.assertEqual(rep.iloc[15]["tag"], "🔥全面放量")
+        self.assertAlmostEqual(rep.iloc[15]["oi_next"], 50.0)   # 第二天 OI 跟上
+        self.assertTrue(pd.isna(rep.iloc[16]["tag"]))
+        self.assertTrue(pd.isna(rep.iloc[-1]["oi_next"]))       # 最后一行没有"下一次"
+
+    def test_replay_uses_current_thresholds(self):
+        df, _ = self._hist(20, spike_at=(15,))
+        rep = of_.replay(df, _of_settings(optflow_hot=4.0))
+        self.assertTrue(rep["tag"].isna().all())
+
+    def test_replay_old_rows_without_delta_covered(self):
+        df, _ = self._hist(15, spike_at=(12,))
+        df = df.drop(columns=["delta_covered"])
+        rep = of_.replay(df, self.S)
+        self.assertEqual(rep.iloc[12]["tag"], "🔥全面放量")
+        self.assertTrue(of_.replay(None, self.S).empty)
+
+    def test_low_delta_coverage_replayed(self):
+        df, _ = self._hist(15, spike_at=(12,))
+        df.loc[12, "delta_covered"] = 100                       # 覆盖率 3%
+        rep = of_.replay(df, self.S)
+        self.assertTrue(pd.isna(rep.iloc[12]["rd"]))
+
+    def test_forward_moves_normalized(self):
+        rep = pd.DataFrame({"date": ["2026-11-02"], "symbol": ["XYZ"]})
+        idx = [date(2026, 10, 26) + timedelta(days=i) for i in range(14)]
+        px = [100.0] * len(idx)
+        for i in range(len(idx)):                      # 平常每天 ±1%
+            px[i] = 100.0 * (1.01 if i % 2 else 1.0)
+        k = idx.index(date(2026, 11, 2))
+        px[k + 1] = px[k] * 1.05                      # 第二天 5%
+        out = of_.forward_moves(rep, {"XYZ": pd.Series(px, index=idx)})
+        self.assertAlmostEqual(out.at[0, "fwd1"], 0.05, places=6)
+        self.assertGreater(out.at[0, "fwd1_norm"], 3)
+        self.assertIsNotNone(out.at[0, "fwd5"])
+        late = pd.DataFrame({"date": [idx[-1].isoformat()], "symbol": ["XYZ"]})
+        out = of_.forward_moves(late, {"XYZ": pd.Series(px, index=idx)})
+        self.assertIsNone(out.at[0, "fwd1"])          # 后面没有交易日
+
+    def test_opex(self):
+        self.assertEqual(of_.third_friday(2026, 12), date(2026, 12, 18))
+        self.assertTrue(of_.is_opex("2026-12-18"))
+        self.assertFalse(of_.is_opex("2026-12-11"))
+        # 第三个周五休市 → 周四
+        self.assertTrue(of_.is_opex("2027-03-18", holidays=frozenset({date(2027, 3, 19)})))
+
+    def test_stats_and_md(self):
+        df, days = self._hist(40, spike_at=(15, 25))
+        idx = [date.fromisoformat(d) for d in days] + [date(2026, 12, 30)]
+        px = [100.0 + (i % 2) for i in range(len(idx))]
+        st = of_.review_stats(df, {"XYZ": pd.Series(px, index=idx)}, self.S)
+        self.assertEqual((st["rows"], st["ready"], st["days"]), (40, 30, 40))
+        self.assertEqual(dict(st["tags"]), {"🔥全面放量": 2})
+        self.assertAlmostEqual(st["per_day"], 2 / 30)
+        groups = {g["name"]: g for g in st["groups"]}
+        self.assertEqual(groups["任一标签"]["n"], 2)
+        self.assertAlmostEqual(groups["任一标签"]["oi_next"], 50.0)
+        self.assertAlmostEqual(groups["无标签 (对照)"]["oi_next"], 0.0)
+        self.assertIsNotNone(st["opex"])
+        md = "\n".join(of_.review_md(st, self.S))
+        self.assertIn("## 期权异动复盘", md)
+        self.assertIn("| 🔥全面放量 | 2 |", md)
+        self.assertIn("基线已满", md)
+        self.assertIn("OPEX", md)
+
+    def test_md_empty_and_bootstrap(self):
+        md = "\n".join(of_.review_md(of_.review_stats(None, {}, self.S), self.S))
+        self.assertIn("还没有样本", md)
+        df, _ = self._hist(5)
+        md = "\n".join(of_.review_md(of_.review_stats(df, {}, self.S), self.S))
+        self.assertIn("基线还没攒满", md)
+
+    def test_review_section_and_md_wiring(self):
+        import review
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "optflow_history.csv"
+            with mock_attr(sc, "OPTFLOW_HISTORY", path), \
+                    mock_attr(sc, "load_config",
+                              lambda: (dict(sc.SETTINGS_DEFAULTS), {})), \
+                    mock_attr(review, "_closes", lambda *a, **k: {}):
+                self.assertIn("还没有样本", "\n".join(review.optflow_section()))
+                self._hist(12)[0].to_csv(path, index=False)
+                lines = review.optflow_section(today=date(2026, 12, 1))
+        self.assertIn("基线已满", "\n".join(lines))
+        md = review.summarize_md([], extra=["## 期权异动复盘", "x"])
+        self.assertIn("## 期权异动复盘", md)
+        self.assertLess(md.index("## 期权异动复盘"), md.index("不构成投资建议"))
+
+    def test_review_section_survives_price_failure(self):
+        import contextlib
+        import review
+
+        def boom(*a, **k):
+            raise RuntimeError("Too Many Requests")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "optflow_history.csv"
+            self._hist(15, spike_at=(12,))[0].to_csv(path, index=False)
+            with mock_attr(sc, "OPTFLOW_HISTORY", path), \
+                    mock_attr(sc, "load_config",
+                              lambda: (dict(sc.SETTINGS_DEFAULTS), {})), \
+                    mock_attr(review, "_closes", boom), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                md = "\n".join(review.optflow_section(today=date(2026, 12, 1)))
+        self.assertIn("🔥全面放量", md)
+        self.assertIn("— (0)", md)                     # 波动列留空
+
+    def test_history_keeps_delta_covered(self):
+        df = of_.append_history(None, [{"symbol": "XYZ",
+                                        "optflow": {"summary": _of_summary(cov=0.5)}}],
+                                "2026-12-01")
+        self.assertEqual(df.iloc[0]["delta_covered"], 500)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

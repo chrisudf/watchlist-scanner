@@ -54,7 +54,9 @@ METHOD = "v1"
 
 HISTORY_COLS = ["date", "symbol", "method", "contracts", "premium", "delta_sh",
                 "call_contracts", "put_contracts", "call_premium", "put_premium",
-                "call_delta_sh", "put_delta_sh", "oi", "spot"]
+                "call_delta_sh", "put_delta_sh", "oi", "spot", "delta_covered"]
+# delta_covered 是 2026-12-01 复盘段加的 (有可用 IV 的成交张数): 复盘重放判断时
+# 要知道当天 Δ 口径是否被 optflow_min_delta_cov 作废。没有这列的旧行按全覆盖算
 
 DEEP_ITM = 0.10      # call 行权价低于现价 10% 以上 = 深度实值 (股息套利识别用)
 
@@ -366,3 +368,215 @@ def block(results, s: dict, manual_note: str | None = None) -> list[str]:
         lines.append(f"> {manual_note}")
     lines.append("")
     return lines
+
+
+# --------------------------------------------------------------------------
+# 月度复盘 (review.py 调用) —— 从历史 CSV 重放每天的判断, 看阈值和有没有用
+# --------------------------------------------------------------------------
+
+REVIEW_MIN_N = 30        # 一组样本少于此, 只列数字不下结论
+FWD_DAYS = (1, 5)
+
+
+def _row_summary(row) -> dict:
+    """历史行 → compare() 吃的汇总 dict。旧行没有 delta_covered = 按全覆盖。"""
+    contracts = _num(row.get("contracts"))
+    cov = row.get("delta_covered")
+    oi = row.get("oi")
+    return {"contracts": contracts, "premium": _num(row.get("premium")),
+            "delta_sh": _num(row.get("delta_sh")),
+            "delta_covered": contracts if cov is None or pd.isna(cov) else float(cov),
+            "oi": None if oi is None or pd.isna(oi) or float(oi) <= 0 else float(oi)}
+
+
+def replay(df: pd.DataFrame | None, s: dict) -> pd.DataFrame:
+    """每一行用"当时之前"的历史重算倍数和标签 (和当天报告同一套 compare),
+    再给每行挂 oi_next = 下一个样本的 OI 相对本行的变化 (成交是否留成持仓)。
+
+    用当前的 settings 重放 —— 调阈值后重跑复盘, 看到的就是新阈值下的频率。"""
+    cols = ["date", "symbol", "rc", "rp", "rd", "tag", "oi_next"]
+    if df is None or df.empty:
+        return pd.DataFrame(columns=cols)
+    d = df[df["method"] == METHOD] if "method" in df else df
+    out = []
+    for sym, g in d.sort_values("date").groupby("symbol", sort=True):
+        g = g.drop_duplicates("date", keep="last").reset_index(drop=True)
+        for i in range(len(g)):
+            row = g.iloc[i]
+            c = compare(_row_summary(row), g.iloc[:i], s)
+            r = c["ratios"] or {}
+            oi_next = None
+            if i + 1 < len(g):
+                nxt = compare(_row_summary(g.iloc[i + 1]), g.iloc[:i + 1], s)
+                oi_next = nxt["oi_chg_pct"]
+            out.append({"date": row["date"], "symbol": sym,
+                        "rc": r.get("contracts"), "rp": r.get("premium"),
+                        "rd": r.get("delta_sh"), "tag": c["tag"],
+                        "oi_next": oi_next})
+    return pd.DataFrame(out, columns=cols)
+
+
+def third_friday(y: int, m: int):
+    from datetime import date as _d, timedelta as _td
+    first = _d(y, m, 1)
+    fri = first + _td(days=(4 - first.weekday()) % 7)
+    return fri + _td(days=14)
+
+
+def is_opex(day: str, holidays=frozenset()) -> bool:
+    """月度 OPEX = 第三个周五; 那天休市则提前到周四。"""
+    from datetime import date as _d, timedelta as _td
+    d = _d.fromisoformat(day)
+    tf = third_friday(d.year, d.month)
+    if tf in holidays:
+        tf -= _td(days=1)
+    return d == tf
+
+
+def forward_moves(rep: pd.DataFrame, closes: dict) -> pd.DataFrame:
+    """给每行加 |1 日| / |5 日| 收益, 以及除以本标的日常 |1 日收益| 均值的
+    归一化版本 (跨标的才能放一起比: TSLA 的 3% 和 KO 的 3% 不是一回事)。
+
+    起点 = 样本当天收盘 (扫描在 15:45, 与收盘差 15 分钟, 可忽略); 后面不够
+    N 个交易日的行留空。closes: {sym: Series(index=date, 收盘)}。"""
+    from datetime import date as _d
+    rep = rep.copy()
+    for n in FWD_DAYS:
+        rep[f"fwd{n}"] = None
+        rep[f"fwd{n}_norm"] = None
+    for sym, ser in closes.items():
+        if ser is None or len(ser) < 3:
+            continue
+        ser = ser.sort_index()
+        # 均值不用中位数: |收益| 肥尾, 均值 ≈ 中位数 × 1.3-1.6 —— 用中位数时对照组
+        # 自己就是 1.5x 左右 (2026-12-01 实测), "1.00x = 平常" 读不通
+        typical = float(ser.pct_change().abs().dropna().mean())
+        idx = list(ser.index)
+        for i in rep.index[rep["symbol"] == sym]:
+            day = _d.fromisoformat(rep.at[i, "date"])
+            pos = [k for k, x in enumerate(idx) if x <= day]
+            if not pos:
+                continue
+            k = pos[-1]
+            base = float(ser.iloc[k])
+            for n in FWD_DAYS:
+                if k + n < len(idx) and base > 0:
+                    mv = abs(float(ser.iloc[k + n]) / base - 1)
+                    rep.at[i, f"fwd{n}"] = mv
+                    if typical > 0:
+                        rep.at[i, f"fwd{n}_norm"] = mv / (typical * n ** 0.5)
+    return rep
+
+
+def _mean(x) -> float | None:
+    v = pd.to_numeric(pd.Series(x), errors="coerce").dropna()
+    return float(v.mean()) if len(v) else None
+
+
+def _median(x) -> float | None:
+    v = pd.to_numeric(pd.Series(x), errors="coerce").dropna()
+    return float(v.median()) if len(v) else None
+
+
+TAG_ORDER = ("🔥全面放量", "Δ放量", "放量", "①张高额平", "②张平额高", "③张高Δ低")
+
+
+def review_stats(df: pd.DataFrame | None, closes: dict, s: dict,
+                 holidays=frozenset()) -> dict:
+    """复盘用的全部数字。df = optflow_history.csv; closes 见 forward_moves。"""
+    rep = replay(df, s)
+    st = {"rows": len(rep), "ready": 0, "days": 0, "symbols": 0,
+          "first": None, "last": None, "tags": [], "per_day": None,
+          "top_symbols": [], "groups": [], "opex": None}
+    if rep.empty:
+        return st
+    st.update(days=rep["date"].nunique(), symbols=rep["symbol"].nunique(),
+              first=rep["date"].min(), last=rep["date"].max())
+    ready = rep[rep["rc"].notna()].copy()
+    st["ready"] = len(ready)
+    if ready.empty:
+        return st
+    ready = forward_moves(ready, closes)
+    flagged = ready[ready["tag"].notna()]
+    ready_days = ready["date"].nunique()
+    st["per_day"] = len(flagged) / ready_days if ready_days else None
+    st["flag_rate"] = len(flagged) / len(ready)
+    for tag in TAG_ORDER:
+        g = ready[ready["tag"] == tag]
+        if len(g):
+            st["tags"].append((tag, len(g)))
+    st["top_symbols"] = (flagged.groupby("symbol").size()
+                         .sort_values(ascending=False).head(5).items())
+    st["top_symbols"] = [(k, int(v)) for k, v in st["top_symbols"]]
+
+    def group(name, g):
+        return {"name": name, "n": len(g),
+                "oi_next": _median(g["oi_next"]),
+                "fwd1": _mean(g["fwd1_norm"]), "fwd5": _mean(g["fwd5_norm"]),
+                "n_fwd5": int(pd.to_numeric(g["fwd5_norm"], errors="coerce").notna().sum())}
+
+    st["groups"].append(group("无标签 (对照)", ready[ready["tag"].isna()]))
+    st["groups"].append(group("任一标签", flagged))
+    for tag, _n in st["tags"]:
+        st["groups"].append(group(tag, ready[ready["tag"] == tag]))
+
+    op = ready[ready["date"].map(lambda d: is_opex(d, holidays))]
+    rest = ready[~ready.index.isin(op.index)]
+    st["opex"] = {"n_days": op["date"].nunique(),
+                  "rc": _median(op["rc"]), "rp": _median(op["rp"]),
+                  "rc_rest": _median(rest["rc"]), "rp_rest": _median(rest["rp"]),
+                  "flag_rate": (op["tag"].notna().mean() if len(op) else None),
+                  "flag_rate_rest": (rest["tag"].notna().mean() if len(rest) else None)}
+    return st
+
+
+def _f(v, spec="{:.2f}", none="—"):
+    return none if v is None else spec.format(v)
+
+
+def review_md(st: dict, s: dict) -> list[str]:
+    """月度复盘里的"期权异动"段 (markdown 行)。"""
+    M = ["## 期权异动复盘", ""]
+    if not st["rows"]:
+        return M + ["还没有样本 —— 定时尾盘扫描写 `data/optflow_history.csv` 后才有。", ""]
+    M.append(f"样本 {st['first']} ~ {st['last']}: {st['days']} 个尾盘 × "
+             f"{st['symbols']} 个标的 = {st['rows']} 行, 其中基线已满 "
+             f"(≥{s['optflow_min_days']} 个样本) **{st['ready']}** 行。"
+             "判断按**当前参数**重放 (调了阈值再跑一次就是新阈值下的结果)。")
+    if not st["ready"]:
+        return M + ["", "基线还没攒满, 本月只有样本数。", ""]
+    M += ["", "### 1. 标签频率 (阈值松紧)", "",
+          f"有标签的行占 **{st['flag_rate']:.0%}**, 平均每个交易日亮 "
+          f"**{st['per_day']:.1f}** 个标的。"
+          f"当前阈值 ≥{s['optflow_hot']:g}x 算高。"
+          "每天都亮好几个 = 太松, 读的人会麻木, 调高 `optflow_hot`; 一个月一次都不亮 = 太紧。",
+          "", "| 标签 | 次数 |", "|---|--:|"]
+    M += [f"| {tag} | {n} |" for tag, n in st["tags"]] or ["| (无) | 0 |"]
+    if st["top_symbols"]:
+        M += ["", "亮得最多的标的: " + ", ".join(f"{k} {v} 次" for k, v in st["top_symbols"])
+              + " —— 某只票常年在亮, 说明它的基线不稳 (比如财报月/除息季), 不是天天有事。"]
+    M += ["", "### 2. 放量后发生了什么", "",
+          "| 组 | 行数 | 下一次 OI 变化 (中位) | 之后 1 日波动 | 之后 5 日波动 (行数) |",
+          "|---|--:|--:|--:|--:|"]
+    for g in st["groups"]:
+        M.append(f"| {g['name']} | {g['n']} | {_f(g['oi_next'], '{:+.1f}%')} "
+                 f"| {_f(g['fwd1'], '{:.2f}x')} | {_f(g['fwd5'], '{:.2f}x')} ({g['n_fwd5']}) |")
+    M += ["",
+          "> **OI 变化**: 放量那天的成交第二天有多少留成了持仓 —— 放量组明显高于"
+          "对照组 = 是在建仓, 接近对照组 = 当天进出/平仓移仓, 分量轻。",
+          "> **波动**: |收益| ÷ 本标的这段时间的平均 |1 日收益| (5 日再除以 √5), "
+          "1.00x ≈ 平常幅度, 拿对照组那行当基准。看的是**幅度**不是方向 (Yahoo 没有买卖方向)。"
+          "放量组持续高于对照组, 才说明这个信号对「接下来会不会大动」有信息量; "
+          f"每组少于 {REVIEW_MIN_N} 行时别下结论。"]
+    op = st["opex"]
+    if op and op["n_days"]:
+        M += ["", "### 3. OPEX 日", "",
+              f"样本里有 {op['n_days']} 个月度 OPEX 日 (第三个周五)。张数倍数中位 "
+              f"{_f(op['rc'], '{:.2f}x')} vs 其他日 {_f(op['rc_rest'], '{:.2f}x')}; "
+              f"金额 {_f(op['rp'], '{:.2f}x')} vs {_f(op['rp_rest'], '{:.2f}x')}; "
+              f"亮标签比例 {_f(op['flag_rate'], '{:.0%}')} vs "
+              f"{_f(op['flag_rate_rest'], '{:.0%}')}。"
+              "OPEX 日系统性偏高、且标签多 = 到期日的移仓/平仓在冒充异动, "
+              "考虑在报告里给 OPEX 日加注或从基线剔除。"]
+    M.append("")
+    return M
