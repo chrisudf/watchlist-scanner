@@ -2457,7 +2457,7 @@ class TestVVIXStaleness(unittest.TestCase):
         from unittest.mock import patch
         with patch.object(sc, "_cboe_series",
                           return_value=self._frozen_series(15)), \
-             patch.object(sc, "_cboe_delayed",
+             patch.object(sc, "_intraday_level",
                           side_effect=RuntimeError("down")):
             out = sc.fetch_vvix()
         self.assertIn("error", out)
@@ -2467,7 +2467,7 @@ class TestVVIXStaleness(unittest.TestCase):
         from unittest.mock import patch
         with patch.object(sc, "_cboe_series",
                           return_value=self._frozen_series(1, val=91.25)), \
-             patch.object(sc, "_cboe_delayed",
+             patch.object(sc, "_intraday_level",
                           side_effect=RuntimeError("down")):
             out = sc.fetch_vvix()
         self.assertAlmostEqual(out["value"], 91.25)
@@ -2480,7 +2480,7 @@ class TestVVIXStaleness(unittest.TestCase):
         today = datetime.now(sc.ET)
         with patch.object(sc, "_cboe_series",
                           side_effect=RuntimeError("csv 500")), \
-             patch.object(sc, "_cboe_delayed", return_value=(112.0, today)):
+             patch.object(sc, "_intraday_level", return_value=(112.0, today, "CBOE")):
             out = sc.fetch_vvix()
         self.assertNotIn("error", out)
         self.assertAlmostEqual(out["value"], 112.0)
@@ -2490,7 +2490,7 @@ class TestVVIXStaleness(unittest.TestCase):
         from unittest.mock import patch
         with patch.object(sc, "_cboe_series",
                           side_effect=RuntimeError("csv 500")), \
-             patch.object(sc, "_cboe_delayed",
+             patch.object(sc, "_intraday_level",
                           side_effect=RuntimeError("quote down")):
             out = sc.fetch_vvix()
         self.assertIn("error", out)
@@ -2503,11 +2503,90 @@ class TestVVIXStaleness(unittest.TestCase):
         today = datetime.now(sc.ET)
         with patch.object(sc, "_cboe_series",
                           return_value=self._frozen_series(15)), \
-             patch.object(sc, "_cboe_delayed",
-                          return_value=(95.5, today)):
+             patch.object(sc, "_intraday_level",
+                          return_value=(95.5, today, "CBOE")):
             out = sc.fetch_vvix()
         self.assertAlmostEqual(out["value"], 95.5)
         self.assertIn("盘中", out["as_of"])
+
+
+class TestIntradayLevel(unittest.TestCase):
+    """盘中临时点: CBOE 延迟报价 403 (2026-11-30 起) 时退 Yahoo, 两边都挂要报出来。"""
+
+    def test_cboe_first(self):
+        from unittest.mock import patch
+        ts = datetime(2026, 12, 1, 11, 0)
+        with patch.object(sc, "_cboe_delayed", return_value=(20.0, ts)),              patch.object(sc, "_yahoo_intraday", side_effect=AssertionError("不该调")):
+            self.assertEqual(sc._intraday_level("VIX"), (20.0, ts, "CBOE"))
+
+    def test_yahoo_fallback_on_cboe_403(self):
+        from unittest.mock import patch
+        ts = datetime(2026, 12, 1, 11, 0)
+        with patch.object(sc, "_cboe_delayed", side_effect=RuntimeError("HTTP 403")),              patch.object(sc, "_yahoo_intraday", return_value=(21.5, ts)):
+            self.assertEqual(sc._intraday_level("VIX3M"), (21.5, ts, "Yahoo"))
+
+    def test_both_down_raises_with_both_reasons(self):
+        from unittest.mock import patch
+        with patch.object(sc, "_cboe_delayed", side_effect=RuntimeError("HTTP 403")),              patch.object(sc, "_yahoo_intraday", side_effect=RuntimeError("empty")):
+            with self.assertRaises(RuntimeError) as cm:
+                sc._intraday_level("VIX")
+        self.assertIn("CBOE", str(cm.exception))
+        self.assertIn("Yahoo", str(cm.exception))
+
+    def test_yahoo_intraday_last_bar_in_et(self):
+        from unittest.mock import patch, MagicMock
+        idx = pd.DatetimeIndex(["2026-12-01 10:58", "2026-12-01 10:59"],
+                               tz="America/New_York")
+        hist = pd.DataFrame({"Close": [22.0, 22.4]}, index=idx)
+        with patch.object(sc.yf, "Ticker", return_value=MagicMock(
+                history=MagicMock(return_value=hist))):
+            v, ts = sc._yahoo_intraday("VIX")
+        self.assertEqual((v, ts), (22.4, datetime(2026, 12, 1, 10, 59)))
+        with patch.object(sc.yf, "Ticker", return_value=MagicMock(
+                history=MagicMock(return_value=pd.DataFrame()))):
+            with self.assertRaises(RuntimeError):
+                sc._yahoo_intraday("VIX")
+
+    def _regime(self, intraday_side_effect=None, intraday_value=None):
+        from unittest.mock import patch
+        idx = pd.bdate_range(end=pd.Timestamp(datetime.now(sc.ET).date())
+                             - pd.offsets.BDay(1), periods=60)
+        vix = pd.Series([20.0] * 60, index=idx)
+        vix3m = pd.Series([21.0] * 60, index=idx)
+        series = {"VIX": vix, "VIX3M": vix3m}
+        kw = ({"side_effect": intraday_side_effect} if intraday_side_effect
+              else {"side_effect": intraday_value})
+        with patch.object(sc, "_cboe_series",
+                          side_effect=lambda n: series[n] if n in series
+                          else (_ for _ in ()).throw(RuntimeError("no vxn"))),              patch.object(sc, "_intraday_level", **kw),              patch.object(sc, "fetch_vx_curve", return_value={}),              patch.object(sc, "fetch_vvix", return_value={}),              patch.object(sc, "fetch_move", return_value={}):
+            return sc.fetch_regime(sc.SETTINGS_DEFAULTS)
+
+    def test_regime_grafts_yahoo_point_and_labels_it(self):
+        now = datetime.now(sc.ET).replace(tzinfo=None)
+        r = self._regime(intraday_value=lambda n: (
+            {"VIX": 23.0, "VIX3M": 22.0}[n], now, "Yahoo"))
+        self.assertTrue(r["intraday"])
+        self.assertEqual(r["intraday_src"], "Yahoo")
+        self.assertIsNone(r["intraday_error"])
+        self.assertAlmostEqual(r["ratio"], 23.0 / 22.0)          # 今天的倒挂今天就算
+        text = "\n".join(sc.regime_block(r))
+        self.assertIn("盘中 Yahoo [结算", text)
+        self.assertNotIn("盘中 VIX/VIX3M 取不到", text)
+
+    def test_regime_reports_when_both_sources_down(self):
+        r = self._regime(intraday_side_effect=RuntimeError(
+            "CBOE HTTPError: HTTP Error 403; Yahoo RuntimeError: empty"))
+        self.assertFalse(r["intraday"])
+        self.assertIn("403", r["intraday_error"])
+        text = "\n".join(sc.regime_block(r))
+        self.assertIn("⚠️ 盘中 VIX/VIX3M 取不到", text)
+        self.assertIn("等明天", text)
+
+    def test_premarket_yesterday_point_is_not_an_error(self):
+        y = datetime.now(sc.ET).replace(tzinfo=None) - timedelta(days=1)
+        r = self._regime(intraday_value=lambda n: (20.0, y, "Yahoo"))
+        self.assertFalse(r["intraday"])
+        self.assertIsNone(r["intraday_error"])
 
 
 class TestRR25(unittest.TestCase):

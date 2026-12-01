@@ -883,6 +883,39 @@ def _cboe_delayed(name: str) -> tuple[float, datetime]:
     return float(d["current_price"]), datetime.fromisoformat(d["last_trade_time"])
 
 
+YAHOO_INDEX = {"VIX": "^VIX", "VIX3M": "^VIX3M", "VVIX": "^VVIX"}
+
+
+def _yahoo_intraday(name: str) -> tuple[float, datetime]:
+    """Yahoo 1 分钟线的最后一根 -> (点位, 时间 ET naive)。开盘前回的是上一交易日,
+    由调用方按日期判断。"""
+    h = yf.Ticker(YAHOO_INDEX[name]).history(period="1d", interval="1m",
+                                             auto_adjust=False)
+    c = h["Close"].dropna() if "Close" in h else pd.Series(dtype=float)
+    if c.empty:
+        raise RuntimeError("Yahoo 1m 无数据")
+    ts = c.index[-1]
+    ts = (ts.tz_convert(ET).tz_localize(None) if ts.tzinfo else ts).to_pydatetime()
+    return float(c.iloc[-1]), ts
+
+
+def _intraday_level(name: str) -> tuple[float, datetime, str]:
+    """盘中临时点: CBOE 延迟报价优先, 失败退 Yahoo -> (点位, 时间, 来源)。
+    2026-11-30 起 CBOE delayed_quotes 对脚本回 403 (跳转 cdn-api.cboe.com),
+    盘中嫁接静默失效 —— 倒挂第一天要当天拦票, 不能晚一天。两边都挂才抛错,
+    错误信息带两边原因。"""
+    try:
+        v, ts = _cboe_delayed(name)
+        return v, ts, "CBOE"
+    except Exception as e:
+        cboe_err = f"CBOE {type(e).__name__}: {e}"
+    try:
+        v, ts = _yahoo_intraday(name)
+        return v, ts, "Yahoo"
+    except Exception as e:
+        raise RuntimeError(f"{cboe_err}; Yahoo {type(e).__name__}: {e}") from e
+
+
 VX_SETTLE_URL = ("https://www.cboe.com/us/futures/market_statistics/"
                  "settlement/csv?dt={}")
 
@@ -997,9 +1030,9 @@ def fetch_vvix() -> dict:
     except Exception as e:
         errs.append(f"history {type(e).__name__}: {e}")
     try:
-        v_now, v_ts = _cboe_delayed("VVIX")
+        v_now, v_ts, v_src = _intraday_level("VVIX")
         if v_ts.date() == datetime.now(ET).date():
-            val, as_of, fresh = v_now, f"{v_ts.date()} 盘中", True
+            val, as_of, fresh = v_now, f"{v_ts.date()} 盘中 {v_src}", True
         else:
             errs.append(f"delayed 非当日 ({v_ts.date()})")
     except Exception as e:
@@ -1108,10 +1141,10 @@ def fetch_regime(s: dict) -> dict:
     # a provisional intraday point on top — a day-one inversion must gate
     # TODAY's tickets, not tomorrow's.
     intraday = False
-    intraday_date = None
+    intraday_date = intraday_src = intraday_error = None
     try:
-        v_now, v_ts = _cboe_delayed("VIX")
-        v3_now, v3_ts = _cboe_delayed("VIX3M")
+        v_now, v_ts, src1 = _intraday_level("VIX")
+        v3_now, v3_ts, src3 = _intraday_level("VIX3M")
         today_et = datetime.now(ET).date()
         if v_ts.date() == today_et == v3_ts.date():
             stamp = pd.Timestamp(today_et)
@@ -1121,8 +1154,11 @@ def fetch_regime(s: dict) -> dict:
                 [vix3m[vix3m.index < stamp], pd.Series([v3_now], index=[stamp])])
             intraday = True
             intraday_date = str(today_et)
-    except Exception:
-        pass  # settled series still stands; staleness warning covers the gap
+            intraday_src = src1 if src1 == src3 else f"{src1}/{src3}"
+    except Exception as e:
+        # 结算序列照用; 但两个源都挂要在报告里写出来 —— 之前这里静默 pass,
+        # CBOE 403 了一整天报告上看不出来。开盘前取到昨天的点不算错。
+        intraday_error = str(e)
 
     ratio = (vix / vix3m).dropna()
     stage, episodes = classify_regime(ratio, s)
@@ -1148,7 +1184,8 @@ def fetch_regime(s: dict) -> dict:
         "episode_milestones": s["episode_milestones"],
         "as_of": as_of,
         "source": source, "stale_days": age_days, "intraday": intraday,
-        "intraday_date": intraday_date,
+        "intraday_date": intraday_date, "intraday_src": intraday_src,
+        "intraday_error": intraday_error,
         "vx": vx,
         "halt_csp": gates["halt_csp"],
         "halt_new_longs": gates["halt_new_longs"],
@@ -4200,8 +4237,10 @@ def regime_block(regime: dict) -> list[str]:
         # 与 VVIX/MOVE 同口径: 嫁接了盘中点就报盘中日期, 结算日放括号里。
         # 此前这行固定显示结算日 (前一交易日), 而相邻的 VVIX 行显示当日
         # "盘中" —— 同一段里两套写法, 驱动整个 regime 判定的那行看起来最旧
-        + (f"  (as of {regime['intraday_date']} 盘中·延迟15min "
-           f"[结算 {regime['as_of']}], {regime['source']})"
+        + (f"  (as of {regime['intraday_date']} 盘中 "
+           + ("Yahoo" if regime.get("intraday_src") == "Yahoo"
+              else "延迟15min")
+           + f" [结算 {regime['as_of']}], {regime['source']})"
            if regime.get("intraday")
            else f"  (as of {regime['as_of']}, {regime['source']})"),
         f"- 阶段: **{regime['stage']}** — {REGIME_NOTES[regime['stage']]}",
@@ -4246,6 +4285,9 @@ def regime_block(regime: dict) -> list[str]:
         if h and h not in seen_halts:
             seen_halts.append(h)
             lines.append(f"- ⛔ {h}")
+    if regime.get("intraday_error"):
+        lines.append("- ⚠️ 盘中 VIX/VIX3M 取不到 (" + regime["intraday_error"][:200]
+                     + ") — ratio 用的是上一结算日, 今天新出的倒挂要等明天才算进门控")
     if regime["stale_days"] > 5:
         lines.append(f"- ⚠️ **VIX 数据已 {regime['stale_days']} 天未更新** — "
                      "阶段判定不可信, 手动核对 CBOE/moomoo")
