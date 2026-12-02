@@ -10315,8 +10315,6 @@ class TestOptflowReview(unittest.TestCase):
         self.assertEqual(df.iloc[0]["delta_covered"], 500)
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
 
 
 # --------------------------------------------------------------------------
@@ -10375,6 +10373,17 @@ class TestSched13D(unittest.TestCase):
         sale = next(a for a in acts if a["kind"] == "sell")
         self.assertAlmostEqual(sale["price"], (1349 * 66.8288 + 951 * 67.9207 + 3465 * 69.1034
                                                + 11010 * 70.0313 + 2082 * 70.6170) / 18857)
+
+    def test_direct_per_share_price(self):
+        # #49 评审: "at $10.00 per share" 和 "price of $10.00" 一样明确
+        a = sd.actions("On March 2, 2026, the Reporting Person sold 100 shares of Common Stock "
+                       "at $10.00 per share.")[0]
+        self.assertEqual((a["date"], a["shares"], a["price"], a["vwap"]), ("2026-03-02", 100, 10.0, False))
+        a = sd.actions("On March 2, 2026, X sold 1,000 shares at a weighted average of "
+                       "$12.50 per share.")[0]
+        self.assertEqual((a["price"], a["vwap"]), (12.5, True))
+        self.assertIn("@ $10.00", sd.action_text(sd.actions(
+            "On March 2, 2026, X sold 100 shares at $10.00 per share.")[0]))
 
     def test_aggregate_without_matching_legs_has_no_price(self):
         text = ("During the past sixty days, X sold an aggregate of 1,000 shares of Common Stock "
@@ -10460,7 +10469,28 @@ class TestSched13DEvents(unittest.TestCase):
         cache = {}
         evs, _ = k8.events_for(c, KO_CIK, self.TODAY, {}, [40], d13_cache=cache)
         self.assertEqual(evs, [])
-        self.assertTrue(next(iter(cache.values()))["info"]["skip"])
+        self.assertEqual(next(iter(cache.values()))["doc"]["issuer_cik"], 317540)
+
+    def test_cache_is_subject_independent(self):
+        # #49 评审: 同一份申报先在申报人 (KO) 那里看到、再在被持有方那里看到 ——
+        # 缓存不能把"对 KO 跳过"的结论带给被持有方
+        raw = (D13_DIR / "KO_2025-11-10.xml").read_bytes()
+        cache = {}
+        k8.events_for(self._client(raw, cik=KO_CIK), KO_CIK, self.TODAY, {}, [40], d13_cache=cache)
+        c2 = self._client(raw, cik=317540)
+        evs, _ = k8.events_for(c2, 317540, self.TODAY, {}, [40], d13_cache=cache)
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(c2.requests, 1)                 # 只有 submissions, XML 走缓存
+        self.assertIn("THE COCA-COLA COMPANY", evs[0]["snippet"])
+
+    def test_13d_has_its_own_fetch_budget(self):
+        # #49 评审: 13D 不能用掉 8-K 正文 / 增发封面的预算
+        c = self._client((D13_DIR / "COHR_2026-02-11.xml").read_bytes())
+        budget, d13b = [0], [1]
+        evs, st = k8.events_for(c, COHR_CIK, self.TODAY, {}, budget, d13_cache={}, d13_budget=d13b)
+        self.assertEqual((budget, d13b, evs[0]["tier"]), ([0], [0], "important"))
+        evs, st = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache={}, d13_budget=[0])
+        self.assertEqual((evs[0]["pending"], st["missing"]), (True, 1))
 
     def test_missing_xml_is_pending_headline(self):
         c = self._client(None)
@@ -10483,3 +10513,7 @@ class TestSched13DEvents(unittest.TestCase):
                          {"tier": "important", "label": "大股东减持", "detail": "x"})
         res = [{"symbol": "COHR", "8k": {"events": [e], "new": [e]}}]
         self.assertEqual(sc.k8_alert_hits(res), {("13D", "important"): ["COHR"]})
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

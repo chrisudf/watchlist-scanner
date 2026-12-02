@@ -21,7 +21,7 @@ import xml.etree.ElementTree as ET_XML
 from datetime import datetime
 
 FORMS = ("SCHEDULE 13D", "SCHEDULE 13D/A")
-PARSE_VERSION = 1
+PARSE_VERSION = 2          # 2: 缓存 parse_xml 的结果, 不缓存对某只票的摘要
 MAX_ACTIONS = 3
 
 _MONTHS = ("January|February|March|April|May|June|July|August|September|October|"
@@ -150,10 +150,14 @@ def _shares_after(s: str, verb: str) -> int | None:
 
 
 def _price(s: str) -> tuple[float | None, bool]:
+    """"(weighted average) price of $X" 或 "at $X per share" (#49 评审: 后一种同样明确)。"""
     m = re.search(rf"(weighted[- ]average\s+)?(?:sale\s+|purchase\s+)?price\s+of\s+{MONEY}", s, re.I)
-    if not m:
-        return None, False
-    return float(m.group(2).replace(",", "")), bool(m.group(1))
+    if m:
+        return float(m.group(2).replace(",", "")), bool(m.group(1))
+    m = re.search(rf"\bat\s+(?:a\s+|an\s+)?(weighted[- ]average\s+(?:of\s+)?)?{MONEY}\s+per\s+share", s, re.I)
+    if m:
+        return float(m.group(2).replace(",", "")), bool(m.group(1))
+    return None, False
 
 
 def _total(s: str) -> float | None:

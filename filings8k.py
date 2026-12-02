@@ -112,6 +112,7 @@ SHARES_REFRESH_DAYS = 30
 SHARES_MAX_AGE_DAYS = 400
 SHARES_COVER_STALE_DAYS = 120   # 封面股数比这旧 -> 再看加权股数, 取新的
 MAX_SHARES_FETCH_PER_RUN = 10   # 股本请求单独计数, 不占 MAX_FETCH_PER_RUN
+MAX_13D_FETCH_PER_RUN = 10      # 13D XML 也单独计数: 不能挤掉 8-K 正文 / 增发封面 (#49 评审)
 
 # 7.01/8.01 里的融资公告 -> 升 🟠 (2026-11-28 增发提醒)。144A 可转债、"先发 8-K 后补
 # 招股书"的增发, 最早 (有时唯一) 的 SEC 信号就是这两条: HOOD 2026-06-23 盘前的 8.01
@@ -498,11 +499,24 @@ def d13_event(form: str, acc: str, filed: str, accepted_raw: str, url: str,
             "pending": summ is None}
 
 
-def _summ13d(raw: bytes, cik: int) -> dict:
-    """XML -> 摘要; 不是这只票的 -> {"skip": True}; XML 坏了 -> {"error": ...}
-    (不往上抛: 一份坏 XML 不能拖垮这只票的 8-K)。"""
+def _parse13d(raw: bytes) -> dict:
+    """XML -> parse_xml 的结果 (和哪只票无关, 可以按申报编号缓存); XML 坏了 ->
+    {"error": ...} (不往上抛: 一份坏 XML 不能拖垮这只票的 8-K)。"""
     try:
-        summ = sched13d.summarize(sched13d.parse_xml(raw), cik)
+        return sched13d.parse_xml(raw)
+    except Exception as e:      # noqa: BLE001
+        return {"error": type(e).__name__}
+
+
+def _summ13d(doc: dict, cik: int) -> dict:
+    """缓存的解析结果 + 这只票 -> 摘要; 不是这只票的 -> {"skip": True}。
+
+    按票现算、不进缓存 (#49 评审): 同一份 13D 会出现在申报人和被持有方两家的
+    submissions 里 (KO 持 Monster), 缓存"对某只票的结论"会让另一只票拿到错的结果。"""
+    if doc.get("error"):
+        return doc
+    try:
+        summ = sched13d.summarize(doc, cik)
     except Exception as e:      # noqa: BLE001
         return {"error": type(e).__name__}
     if summ is None:
@@ -515,7 +529,8 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
                mute=(), offer_cache: dict | None = None, *,
                shares_cache: dict | None = None, shares_budget: list[int] | None = None,
                price: float | None = None,
-               d13_cache: dict | None = None) -> tuple[list[dict], dict]:
+               d13_cache: dict | None = None,
+               d13_budget: list[int] | None = None) -> tuple[list[dict], dict]:
     """一个发行人近 WINDOW_DAYS 天、要显示的 8-K 和增发申报 (新的在前).
 
     offer_cache=None = 不看增发 (424B / S-3); d13_cache=None = 不看 13D。
@@ -537,12 +552,17 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
     events, missing, fails = [], 0, [0]
     dil_todo: list[tuple[dict, dict]] = []      # 🟠 增发, 最后补占总股本
 
-    def fetch(url: str, parse):
+    if d13_budget is None:
+        d13_budget = [MAX_13D_FETCH_PER_RUN]
+
+    def fetch(url: str, parse, pool=None):
         """预算内拉一份正文并解析。预算用完 / 单份网络错 = None (调用方记 missing,
-        不进缓存, 下次重拉); 连续 MAX_CONSECUTIVE_FAILS 份失败 = SEC 挂了。"""
-        if not url or budget[0] <= 0:
+        不进缓存, 下次重拉); 连续 MAX_CONSECUTIVE_FAILS 份失败 = SEC 挂了。
+        pool = 用哪份预算 (默认 8-K 正文 / 增发封面共用的那份)。"""
+        pool = budget if pool is None else pool
+        if not url or pool[0] <= 0:
             return None
-        budget[0] -= 1
+        pool[0] -= 1
         try:
             out = parse(client.get(url))
         except (urllib.error.URLError, TimeoutError, OSError) as e:
@@ -566,18 +586,18 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
                 continue
             ent = d13_cache.get(acc)
             if ent is None or ent.get("v") != sched13d.PARSE_VERSION:
-                # 渲染页 -> 原始 XML; 解析出来不是这只票 (它自己申报持有别家) 也记缓存
-                summ = fetch(sched13d.xml_url(url), lambda raw: _summ13d(raw, cik))
+                # 渲染页 -> 原始 XML。缓存的是解析结果 (和哪只票无关), 摘要按票现算
+                doc = fetch(sched13d.xml_url(url), _parse13d, d13_budget)
                 ent = None
-                if summ is None:
+                if doc is None:
                     missing += 1
                 else:
-                    ent = {"v": sched13d.PARSE_VERSION, "filed": filed, "info": summ}
+                    ent = {"v": sched13d.PARSE_VERSION, "filed": filed, "doc": doc}
                     d13_cache[acc] = ent
-            if ent is not None and ent["info"].get("skip"):
-                continue
-            events.append(d13_event(form, acc, filed, col("acceptanceDateTime", i), url,
-                                    ent["info"] if ent else None))
+            summ = _summ13d(ent["doc"], cik) if ent else None
+            if summ is not None and summ.get("skip"):
+                continue            # 这只票自己是申报人 (持有别家)
+            events.append(d13_event(form, acc, filed, col("acceptanceDateTime", i), url, summ))
             continue
         if form in offerings.FORMS:
             if offer_cache is None:
@@ -682,6 +702,7 @@ def run(symbols: list[str], today: date, *, data_dir: Path,
 
     budget = [MAX_FETCH_PER_RUN]
     shares_budget = [MAX_SHARES_FETCH_PER_RUN]
+    d13_budget = [MAX_13D_FETCH_PER_RUN]
     down: str | None = None
     net_fails = 0
     for sym in symbols:
@@ -697,7 +718,8 @@ def run(symbols: list[str], today: date, *, data_dir: Path,
                                         mute=tuple(mutes.get(sym) or ()),
                                         offer_cache=ocache, shares_cache=scache,
                                         shares_budget=shares_budget,
-                                        price=prices.get(sym), d13_cache=d13)
+                                        price=prices.get(sym), d13_cache=d13,
+                                        d13_budget=d13_budget)
         except SecUnavailable as e:
             down = str(e)
             out["by_symbol"][sym] = {"error": down}
