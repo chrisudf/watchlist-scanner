@@ -428,8 +428,9 @@ def load_config(path: Path = CONFIG_FILE) -> tuple[dict, dict]:
                                               # zone_asof 还收裸 date)
             default = TICKER_DEFAULTS[k]
             if k == "news_kw":
-                if not (isinstance(v, (list, tuple)) and all(isinstance(x, str) and x
-                                                              for x in v)):
+                # 空列表也不行 (#47 评审: all() 对空列表为真); 不想配就别写这个键
+                if not (isinstance(v, (list, tuple)) and v
+                        and all(isinstance(x, str) and x for x in v)):
                     raise ValueError(f"[tickers.{sym}] news_kw 必须是非空字符串列表, "
                                      f'如 ["Nvidia"], 得到 {v!r}')
                 continue

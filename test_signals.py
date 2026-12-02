@@ -10690,9 +10690,10 @@ class TestWhyMove(unittest.TestCase):
     def test_news_kw_validated(self):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "w.toml"
-            f.write_text('[tickers.NVDA]\nnews_kw = "Nvidia"\n', encoding="utf-8")
-            with self.assertRaises(ValueError):
-                sc.load_config(f)
+            for bad in ('"Nvidia"', '[]', '[""]'):          # 字符串 / 空列表 / 空串
+                f.write_text(f'[tickers.NVDA]\nnews_kw = {bad}\n', encoding="utf-8")
+                with self.assertRaises(ValueError, msg=bad):
+                    sc.load_config(f)
             f.write_text('[tickers.NVDA]\nnews_kw = ["Nvidia"]\npeer = "SMH"\n',
                          encoding="utf-8")
             _s, t = sc.load_config(f)
