@@ -10761,13 +10761,42 @@ class TestSched13DEvents(unittest.TestCase):
         evs, st = k8.events_for(c, COHR_CIK, self.TODAY, {}, budget, d13_cache={}, d13_budget=d13b)
         self.assertEqual((budget, d13b, evs[0]["tier"]), ([0], [0], "important"))
         evs, st = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache={}, d13_budget=[0])
-        self.assertEqual((evs[0]["pending"], st["missing"]), (True, 1))
+        self.assertEqual((evs[0]["pending"], st["missing"], st["missing_13d"]), (True, 0, 1))
 
     def test_missing_xml_is_pending_headline(self):
         c = self._client(None)
         c.get = lambda url: (_ for _ in ()).throw(_urlerr.URLError("timeout"))
         evs, st = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache={})
-        self.assertEqual((evs[0]["tier"], evs[0]["pending"], st["missing"]), ("headline", True, 1))
+        # #49 评审: 13D 没拉到单独计数, 不算进 8-K 正文 / 封面
+        self.assertEqual((evs[0]["tier"], evs[0]["pending"], st["missing"], st["missing_13d"]),
+                         ("headline", True, 0, 1))
+        lines = sc.k8_status_lines([{"symbol": "COHR", "8k": {"events": evs, **st}}],
+                                   {"enabled": True})
+        self.assertEqual(lines, ["- ⚠️ 13D 原文没拉全: COHR — 先按 ⚪ 列, 下次扫描补齐"])
+
+    def test_13d_failures_do_not_trip_8k_breaker(self):
+        # #49 评审: 连续 3 份 13D 取数失败不能让这只票被判 "SEC 挂了"、丢掉 8-K
+        subs = _subs8k(COHR_CIK, [(f"0001-26-00000{i}", "2026-02-11", "SCHEDULE 13D/A", "",
+                                   "2026-02-11T16:30:00.000Z", f"xsl/primary_{i}.xml")
+                                  for i in range(4)]
+                       + [("0001-26-000009", "2026-02-10", "8-K", "5.02",
+                           "2026-02-10T16:30:00.000Z", "k.htm")])
+        docs = {"k.htm": _doc8k(("5.02", "Departure of Directors", "On February 9, 2026, a "
+                                 "director resigned from the Board."))}
+        c = _FakeSec(subs, docs, tickers={"0": {"ticker": "COHR", "cik_str": COHR_CIK}})
+        real_get = c.get
+
+        def get(url):
+            if "primary_" in url:
+                c.requests += 1
+                raise _urlerr.URLError("timeout")
+            return real_get(url)
+        c.get = get
+        evs, st = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache={})
+        self.assertEqual(st["missing_13d"], 4)
+        k8_ev = [e for e in evs if e.get("src") != "13d"]
+        self.assertEqual(len(k8_ev), 1)
+        self.assertFalse(k8_ev[0]["body_missing"])
 
     def test_bad_xml_does_not_break_symbol(self):
         c = self._client(b"<not xml")

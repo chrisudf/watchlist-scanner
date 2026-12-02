@@ -550,15 +550,18 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
     any_foreign = any(f in FOREIGN_FORMS and rec["filingDate"][i] >= fstart
                       for i, f in enumerate(rec["form"]))
     events, missing, fails = [], 0, [0]
+    missing_13d = 0             # 13D XML 没拉到的份数, 和 8-K / 封面分开报 (#49 评审)
     dil_todo: list[tuple[dict, dict]] = []      # 🟠 增发, 最后补占总股本
 
     if d13_budget is None:
         d13_budget = [MAX_13D_FETCH_PER_RUN]
 
-    def fetch(url: str, parse, pool=None):
+    def fetch(url: str, parse, pool=None, breaker=True):
         """预算内拉一份正文并解析。预算用完 / 单份网络错 = None (调用方记 missing,
         不进缓存, 下次重拉); 连续 MAX_CONSECUTIVE_FAILS 份失败 = SEC 挂了。
-        pool = 用哪份预算 (默认 8-K 正文 / 增发封面共用的那份)。"""
+        pool = 用哪份预算 (默认 8-K 正文 / 增发封面共用的那份)。breaker=False (13D):
+        失败不计入、也不重置熔断计数 —— 可选来源的失败不能让整只票的 8-K 被判"SEC 挂了"
+        (#49 评审)。"""
         pool = budget if pool is None else pool
         if not url or pool[0] <= 0:
             return None
@@ -566,11 +569,14 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
         try:
             out = parse(client.get(url))
         except (urllib.error.URLError, TimeoutError, OSError) as e:
+            if not breaker:
+                return None
             fails[0] += 1
             if fails[0] >= MAX_CONSECUTIVE_FAILS:
                 raise SecUnavailable(f"连续 {fails[0]} 份 SEC 正文取数失败") from e
             return None
-        fails[0] = 0
+        if breaker:
+            fails[0] = 0
         return out
 
     for i, form in enumerate(rec["form"]):
@@ -587,10 +593,10 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
             ent = d13_cache.get(acc)
             if ent is None or ent.get("v") != sched13d.PARSE_VERSION:
                 # 渲染页 -> 原始 XML。缓存的是解析结果 (和哪只票无关), 摘要按票现算
-                doc = fetch(sched13d.xml_url(url), _parse13d, d13_budget)
+                doc = fetch(sched13d.xml_url(url), _parse13d, d13_budget, breaker=False)
                 ent = None
                 if doc is None:
-                    missing += 1
+                    missing_13d += 1
                 else:
                     ent = {"v": sched13d.PARSE_VERSION, "filed": filed, "doc": doc}
                     d13_cache[acc] = ent
@@ -653,7 +659,8 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
             dil = offerings.dilution(info, ev["filed"], so, price)
             if dil:
                 ev["snippet"] = ", ".join(x for x in (ev["snippet"], dil) if x)
-    return events, {"missing": missing, "foreign": any_foreign and not any_8k}
+    return events, {"missing": missing, "missing_13d": missing_13d,
+                    "foreign": any_foreign and not any_8k}
 
 
 def new_events(events: list[dict], seen: dict) -> list[dict]:

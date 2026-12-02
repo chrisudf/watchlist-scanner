@@ -3465,7 +3465,7 @@ def k8_status_lines(results, meta) -> list[str]:
     if not meta.get("enabled"):
         return [f"- ⚠️ 8-K 数据未启用 ({meta.get('reason')})"]
     failed: dict[str, list[str]] = {}
-    partial, foreign = [], []
+    partial, foreign, partial13 = [], [], []
     for r in results:
         info = r.get("8k") or {}
         if info.get("error"):
@@ -3474,11 +3474,16 @@ def k8_status_lines(results, meta) -> list[str]:
             foreign.append(r["symbol"])
         elif info.get("missing"):
             partial.append(r["symbol"])
+        # 13D 单独报 (外国发行人也可能有 13D)
+        if not info.get("error") and info.get("missing_13d"):
+            partial13.append(r["symbol"])
     lines = [f"- ⚠️ 8-K 数据获取失败: {', '.join(syms)} — {why}; "
              "不等于没有申报, 下次扫描重试" for why, syms in failed.items()]
     if partial:
         lines.append(f"- ⚠️ 8-K 正文 / 招股书封面没拉全: {', '.join(partial)} — 照列, "
                      "下次扫描补齐 (5.02 没法判断是否 CEO/CFO 离任; 424B 分不出发股还是发债)")
+    if partial13:
+        lines.append(f"- ⚠️ 13D 原文没拉全: {', '.join(partial13)} — 先按 ⚪ 列, 下次扫描补齐")
     if foreign:
         lines.append(f"- {', '.join(foreign)}: 外国发行人交 6-K (没有条目编号), "
                      "8-K 部分不在覆盖范围 (424B 增发照看)")
