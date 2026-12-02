@@ -11082,15 +11082,15 @@ class VolumeProfileTests(unittest.TestCase):
         self.assertAlmostEqual(p["va_share"], 0.7)
         self.assertEqual(p["vah"] - p["val"], 2.0)
 
-    def test_zones_and_nearest_support(self):
-        # 厚在 10–11, 空洞在 11–19, 收盘 19.5 → 下方最近厚区 10–11, 上方没有
+    def test_zones_and_nearest_dense(self):
+        # 密集在 10–11, 稀疏在 11–19, 收盘 19.5 → 下方最近密集区 10–11, 上方没有
         rows = [(10, 11, 10.5, 1000)] * 20 + [(10, 20, 19.5, 100)] * 5
         p = vpm.profile(_vp_hist(rows), 63, rows=10)
         kinds = [z["kind"] for z in p["zones"]]
-        self.assertEqual(kinds[0], "thick")
-        self.assertIn("hollow", kinds)
-        self.assertEqual(p["support"], {"lo": 10.0, "hi": 11.0})
-        self.assertIsNone(p["resistance"])
+        self.assertEqual(kinds[0], "dense")
+        self.assertIn("sparse", kinds)
+        self.assertEqual(p["dense_below"], {"lo": 10.0, "hi": 11.0})
+        self.assertIsNone(p["dense_above"])
 
     def test_flat_bar_goes_to_its_row(self):
         rows = [(10, 20, 15, 100)] * 20 + [(12.5, 12.5, 12.5, 10_000)]

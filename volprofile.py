@@ -7,7 +7,15 @@
   - POC = 成交量最大档的中点; 价值区 = 从 POC 起每次并入相邻两侧里量更大的那档,
     直到覆盖 va_pct (默认 70%) 的总量。
   - 密度 = 该档量占比 / 该档价格宽度占比 (等分网格下 = 占比 × rows):
-    > 1.2 厚 (有承接/有抛压), < 0.6 空洞 (价格穿过去快)。相邻同类档合并成区。
+    > 1.2 密集, < 0.6 稀疏。相邻同类档合并成区。
+
+只是描述"过去这段时间成交集中在哪些价位", 不是支撑 / 阻力信号。2026-12-02 用
+watchlist 24 只票 2011–2026 日线回测 (同一算法, 只用 t 日及之前数据):
+  - 现价与下方 1σ 价位之间是密集还是稀疏, 21 日跌破率 11.7% / 11.4% / 11.8%
+    (稀疏 / 平均 / 密集), 各窗口、各 z、分趋势、分时期都只差 ±1–2pp, 逐票 11/22;
+  - 首次跌到 6M 价值区下沿后 10 日收回其上 51.3%, 同等跌幅对照 55.6%;
+  - 上方 1σ 价位之间是密集还是稀疏, 21 日触及率都在 38–40%。
+所以别拿它选行权价或当止损位。
 
 价格口径: scanner 的日线是 auto_adjust=True (除息也前复权), 高股息票一年会差
 好几个点。unadjust_dividends 用 Dividends 列把除息调整撤掉, 让档位对得上行情软件
@@ -24,7 +32,7 @@ import numpy as np
 import pandas as pd
 
 WINDOWS = (("3M", 63), ("6M", 126), ("12M", 252))
-THICK, HOLLOW = 1.2, 0.6
+THICK, HOLLOW = 1.2, 0.6   # 密集 / 稀疏阈值
 PARTIAL_SLACK = 5
 
 
@@ -114,16 +122,16 @@ def profile(hist: pd.DataFrame, n_bars: int, rows: int = 30,
         "close": close, "position": pos,
         "vs_poc_pct": (close / ((edges[poc_i] + edges[poc_i + 1]) / 2) - 1) * 100,
         "zones": _zones(edges, share, density),
-        "support": _nearest(edges, density, close, below=True),
-        "resistance": _nearest(edges, density, close, below=False),
+        "dense_below": _nearest(edges, density, close, below=True),
+        "dense_above": _nearest(edges, density, close, below=False),
         "shares": [round(float(x), 5) for x in share],
     }
 
 
 def _zones(edges, share, density) -> list[dict]:
-    """把相邻同类 (厚 / 空洞) 的档合并成区。"""
+    """把相邻同类 (密集 / 稀疏) 的档合并成区。"""
     out = []
-    kind_of = ["thick" if d > THICK else "hollow" if d < HOLLOW else None for d in density]
+    kind_of = ["dense" if d > THICK else "sparse" if d < HOLLOW else None for d in density]
     i = 0
     while i < len(kind_of):
         k = kind_of[i]
@@ -141,7 +149,7 @@ def _zones(edges, share, density) -> list[dict]:
 
 
 def _nearest(edges, density, close: float, below: bool) -> dict | None:
-    """现价下方 (或上方) 最近的厚区: 返回区的上下沿。现价所在档不算。"""
+    """现价下方 (或上方) 最近的成交密集区: 返回区的上下沿。现价所在档不算。"""
     rows = len(density)
     idx = range(rows - 1, -1, -1) if below else range(rows)
     found = None
@@ -208,7 +216,7 @@ def block(results: list[dict]) -> list[str]:
         return []
     lines = ["## 成交量分布 (3 / 6 / 12 个月)", "",
              "| 标的 | 收盘 | 3M POC · 价值区 | 6M POC · 价值区 | 12M POC · 价值区 "
-             "| 6M 下方厚区 | 6M 上方厚区 |",
+             "| 6M 下方密集区 | 6M 上方密集区 |",
              "|---|---|---|---|---|---|---|"]
     for r in rows:
         vp = r["tech"]["vp"]
@@ -216,12 +224,12 @@ def block(results: list[dict]) -> list[str]:
         lines.append(
             f"| {r['symbol']} | {r['tech']['close']:.2f} | {cell(vp.get('3M'))} "
             f"| {cell(six)} | {cell(vp.get('12M'))} "
-            f"| {_zone_text(six and six['support'])} | {_zone_text(six and six['resistance'])} |")
+            f"| {_zone_text(six and six['dense_below'])} | {_zone_text(six and six['dense_above'])} |")
     lines += [
         "",
         "> POC = 成交量最大的价位; 价值区 = 围绕 POC 的 70% 成交量区间; 上方 / 区内 / "
-        "下方 = 收盘相对价值区。厚区 = 量密度 > 1.2 (成交堆积, 常作支撑/阻力), "
-        "空洞 (< 0.6) 价格容易快速穿过。日线按区间均摊估算, 价格已撤除息调整; "
-        "* = 上市不满窗口长度。",
+        "下方 = 收盘相对价值区。密集区 = 量密度 > 1.2 的连续价格档。只描述过去成交"
+        "集中在哪, 回测 (watchlist 2011–26) 没有支撑 / 阻力效果, 别拿来选行权价。"
+        "日线按区间均摊估算, 价格已撤除息调整; * = 上市不满窗口长度。",
         ""]
     return lines
