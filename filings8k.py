@@ -46,6 +46,7 @@ from zoneinfo import ZoneInfo
 
 import insider
 import offerings
+import sched13d
 from insider import SecClient, SecUnavailable, _load_json, _save_json
 
 ET = ZoneInfo("America/New_York")
@@ -94,6 +95,7 @@ PARSE_VERSION = 3          # 改了 item_sections 的切法就加 1, 旧缓存�
 CACHE_NAME = "8k_cache.json"
 SEEN_NAME = "8k_seen.json"          # 8-K 和增发申报共用 (都按申报编号)
 OFFER_CACHE_NAME = "offering_cache.json"
+D13_CACHE_NAME = "13d_cache.json"     # 13D 摘要 (按申报编号; 不是这只票的也记, 免得重拉)
 
 # 增发占总股本的分母 (offerings.dilution)。只在出现 🟠 增发时才拉, 按 CIK 缓存一个月。
 # 2026-11-30 实测 watchlist 20 只个股: dei 封面股数 14 只有; GOOG/META/HOOD/MSTR/COIN/
@@ -110,6 +112,7 @@ SHARES_REFRESH_DAYS = 30
 SHARES_MAX_AGE_DAYS = 400
 SHARES_COVER_STALE_DAYS = 120   # 封面股数比这旧 -> 再看加权股数, 取新的
 MAX_SHARES_FETCH_PER_RUN = 10   # 股本请求单独计数, 不占 MAX_FETCH_PER_RUN
+MAX_13D_FETCH_PER_RUN = 10      # 13D XML 也单独计数: 不能挤掉 8-K 正文 / 增发封面 (#49 评审)
 
 # 7.01/8.01 里的融资公告 -> 升 🟠 (2026-11-28 增发提醒)。144A 可转债、"先发 8-K 后补
 # 招股书"的增发, 最早 (有时唯一) 的 SEC 信号就是这两条: HOOD 2026-06-23 盘前的 8.01
@@ -477,13 +480,62 @@ def offer_event(form: str, acc: str, filed: str, accepted_raw: str, url: str,
             "pending": info is None and form in offerings.PROSPECTUS_FORMS}
 
 
+def d13_event(form: str, acc: str, filed: str, accepted_raw: str, url: str,
+              summ: dict | None) -> dict:
+    """一份 Schedule 13D -> 与 8-K 同形状的事件 (src="13d")。summ=None = 原文没取到:
+    先按 ⚪ 列、标 pending (不记已报过, 下次拉到再定级)。"""
+    if summ is None or summ.get("error"):
+        tier, label = "headline", "13D 大股东申报"
+        detail = ("原文没取到, 下次扫描补齐" if summ is None
+                  else f"原文解析失败 ({summ['error']}), 看原文")
+    else:
+        tier, label, detail = summ["tier"], summ["label"], summ["detail"]
+    return {"acc": acc, "form": form.replace("SCHEDULE ", ""), "filed": filed,
+            "accepted": accepted_et(accepted_raw), "timing": timing_label(accepted_raw),
+            # 13D/A 是例行修正, 不加 "(修正)"
+            "items": [], "url": url, "amend": False,
+            "tier": tier, "labels": [("", label, tier)], "cxo": False,
+            "snippet": detail, "body_missing": False, "src": "13d",
+            # 没取到 / 解析失败都不记"已报过", 下次重拉后再按级别报
+            "pending": summ is None or bool(summ.get("error"))}
+
+
+def _parse13d(raw: bytes) -> dict:
+    """XML -> parse_xml 的结果 (和哪只票无关, 可以按申报编号缓存); XML 坏了 ->
+    {"error": ...} (不往上抛: 一份坏 XML 不能拖垮这只票的 8-K)。"""
+    try:
+        return sched13d.parse_xml(raw)
+    except Exception as e:      # noqa: BLE001
+        return {"error": type(e).__name__}
+
+
+def _summ13d(doc: dict, cik: int) -> dict:
+    """缓存的解析结果 + 这只票 -> 摘要; 不是这只票的 -> {"skip": True}。
+
+    按票现算、不进缓存 (#49 评审): 同一份 13D 会出现在申报人和被持有方两家的
+    submissions 里 (KO 持 Monster), 缓存"对某只票的结论"会让另一只票拿到错的结果。"""
+    if doc.get("error"):
+        return doc
+    try:
+        summ = sched13d.summarize(doc, cik)
+    except Exception as e:      # noqa: BLE001
+        return {"error": type(e).__name__}
+    if summ is None:
+        return {"skip": True}
+    summ.pop("actions", None)
+    return summ
+
+
 def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
                mute=(), offer_cache: dict | None = None, *,
                shares_cache: dict | None = None, shares_budget: list[int] | None = None,
-               price: float | None = None) -> tuple[list[dict], dict]:
+               price: float | None = None,
+               d13_cache: dict | None = None,
+               d13_budget: list[int] | None = None) -> tuple[list[dict], dict]:
     """一个发行人近 WINDOW_DAYS 天、要显示的 8-K 和增发申报 (新的在前).
 
-    offer_cache=None = 不看增发 (424B / S-3)。shares_cache 给了才算 🟠 增发占总股本
+    offer_cache=None = 不看增发 (424B / S-3); d13_cache=None = 不看 13D。
+    shares_cache 给了才算 🟠 增发占总股本
     (只在真有 🟠 增发时拉股本); price = 现价, 封面没价格时把金额折成股数。
     -> (events, status); status =
     {"missing": 8-K 正文 / 424B 封面没拉到的份数,
@@ -499,31 +551,65 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
     any_foreign = any(f in FOREIGN_FORMS and rec["filingDate"][i] >= fstart
                       for i, f in enumerate(rec["form"]))
     events, missing, fails = [], 0, [0]
+    missing_13d = 0             # 13D XML 没拉到的份数, 和 8-K / 封面分开报 (#49 评审)
     dil_todo: list[tuple[dict, dict]] = []      # 🟠 增发, 最后补占总股本
 
-    def fetch(url: str, parse):
+    if d13_budget is None:
+        d13_budget = [MAX_13D_FETCH_PER_RUN]
+
+    def fetch(url: str, parse, pool=None, breaker=True):
         """预算内拉一份正文并解析。预算用完 / 单份网络错 = None (调用方记 missing,
-        不进缓存, 下次重拉); 连续 MAX_CONSECUTIVE_FAILS 份失败 = SEC 挂了。"""
-        if not url or budget[0] <= 0:
+        不进缓存, 下次重拉); 连续 MAX_CONSECUTIVE_FAILS 份失败 = SEC 挂了。
+        pool = 用哪份预算 (默认 8-K 正文 / 增发封面共用的那份)。breaker=False (13D):
+        失败不计入、也不重置熔断计数 —— 可选来源的失败不能让整只票的 8-K 被判"SEC 挂了"
+        (#49 评审)。"""
+        pool = budget if pool is None else pool
+        if not url or pool[0] <= 0:
             return None
-        budget[0] -= 1
+        pool[0] -= 1
         try:
             out = parse(client.get(url))
         except (urllib.error.URLError, TimeoutError, OSError) as e:
+            if not breaker:
+                return None
             fails[0] += 1
             if fails[0] >= MAX_CONSECUTIVE_FAILS:
                 raise SecUnavailable(f"连续 {fails[0]} 份 SEC 正文取数失败") from e
             return None
-        fails[0] = 0
+        if breaker:
+            fails[0] = 0
         return out
 
     for i, form in enumerate(rec["form"]):
         filed = rec["filingDate"][i]
-        if filed < start or (form not in FORMS and form not in offerings.FORMS):
+        if filed < start or (form not in FORMS and form not in offerings.FORMS
+                             and form not in sched13d.FORMS):
             continue
         acc = rec["accessionNumber"][i]
         doc = col("primaryDocument", i)
         url = DOC_URL.format(cik=cik, acc=acc.replace("-", ""), doc=doc) if doc else ""
+        if form in sched13d.FORMS:
+            if d13_cache is None:
+                continue
+            ent = d13_cache.get(acc)
+            if ent is None or ent.get("v") != sched13d.PARSE_VERSION:
+                # 渲染页 -> 原始 XML。缓存的是解析结果 (和哪只票无关), 摘要按票现算
+                doc = fetch(sched13d.xml_url(url), _parse13d, d13_budget, breaker=False)
+                ent = None
+                if doc is None or doc.get("error"):
+                    # 解析失败也不进缓存 (Copilot 第四轮): SEC 偶尔回错误页, 缓存 60 天就再也
+                    # 不重试了; 这次按 ⚪ pending 列, 下次重拉
+                    missing_13d += 1
+                    if doc is not None:
+                        ent = {"doc": doc}          # 只给这次显示原因用
+                else:
+                    ent = {"v": sched13d.PARSE_VERSION, "filed": filed, "doc": doc}
+                    d13_cache[acc] = ent
+            summ = _summ13d(ent["doc"], cik) if ent else None
+            if summ is not None and summ.get("skip"):
+                continue            # 这只票自己是申报人 (持有别家)
+            events.append(d13_event(form, acc, filed, col("acceptanceDateTime", i), url, summ))
+            continue
         if form in offerings.FORMS:
             if offer_cache is None:
                 continue
@@ -578,7 +664,8 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
             dil = offerings.dilution(info, ev["filed"], so, price)
             if dil:
                 ev["snippet"] = ", ".join(x for x in (ev["snippet"], dil) if x)
-    return events, {"missing": missing, "foreign": any_foreign and not any_8k}
+    return events, {"missing": missing, "missing_13d": missing_13d,
+                    "foreign": any_foreign and not any_8k}
 
 
 def new_events(events: list[dict], seen: dict) -> list[dict]:
@@ -588,11 +675,12 @@ def new_events(events: list[dict], seen: dict) -> list[dict]:
 def run(symbols: list[str], today: date, *, data_dir: Path,
         mutes: dict[str, list[str]] | None = None,
         email: str | None = None, client=None, with_offerings: bool = True,
-        prices: dict[str, float] | None = None) -> dict:
+        prices: dict[str, float] | None = None, with_13d: bool = True) -> dict:
     """scanner 的入口 -> {"enabled", "reason", "requests", "by_symbol": {sym: info}}.
 
     info = {"cik", "events", "new", "missing", "foreign"} 或 {"error": "..."}。
-    events 里 8-K 和增发申报 (src="offering", with_offerings=False 时不看) 混排。
+    events 里 8-K、增发申报 (src="offering", with_offerings=False 时不看) 和 13D
+    (src="13d", with_13d=False 时不看) 混排。
     取数失败不等于没有 8-K —— 失败的标的带 error, 报告必须写出来。这里只读
     "已报过", 不写 —— 写由调用方在报告落盘 / 邮件发出之后调 mark_seen()。
 
@@ -610,6 +698,8 @@ def run(symbols: list[str], today: date, *, data_dir: Path,
     cache = _load_json(cache_path, {})
     ocache_path = data_dir / OFFER_CACHE_NAME
     ocache = _load_json(ocache_path, {}) if with_offerings else None
+    d13_path = data_dir / D13_CACHE_NAME
+    d13 = _load_json(d13_path, {}) if with_13d else None
     shares_path = data_dir / SHARES_NAME
     scache = _load_json(shares_path, {}) if with_offerings else None
     prices = prices or {}
@@ -624,6 +714,7 @@ def run(symbols: list[str], today: date, *, data_dir: Path,
 
     budget = [MAX_FETCH_PER_RUN]
     shares_budget = [MAX_SHARES_FETCH_PER_RUN]
+    d13_budget = [MAX_13D_FETCH_PER_RUN]
     down: str | None = None
     net_fails = 0
     for sym in symbols:
@@ -639,7 +730,8 @@ def run(symbols: list[str], today: date, *, data_dir: Path,
                                         mute=tuple(mutes.get(sym) or ()),
                                         offer_cache=ocache, shares_cache=scache,
                                         shares_budget=shares_budget,
-                                        price=prices.get(sym))
+                                        price=prices.get(sym), d13_cache=d13,
+                                        d13_budget=d13_budget)
         except SecUnavailable as e:
             down = str(e)
             out["by_symbol"][sym] = {"error": down}
@@ -660,6 +752,8 @@ def run(symbols: list[str], today: date, *, data_dir: Path,
     _save_json(cache_path, prune_cache(cache, today))
     if ocache is not None:
         _save_json(ocache_path, prune_cache(ocache, today))
+    if d13 is not None:
+        _save_json(d13_path, prune_cache(d13, today))
     if scache:
         cut = (today - timedelta(days=SHARES_REFRESH_DAYS * 3)).isoformat()
         _save_json(shares_path, {k: v for k, v in scache.items()

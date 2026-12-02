@@ -1,0 +1,183 @@
+<?xml version="1.0" encoding="UTF-8"?><edgarSubmission xmlns="http://www.sec.gov/edgar/schedule13D" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <headerData>
+    <submissionType>SCHEDULE 13D/A</submissionType>
+    <filerInfo>
+      <filer>
+        <filerCredentials>
+          <cik>0000021344</cik>
+          <ccc>XXXXXXXX</ccc>
+        </filerCredentials>
+      </filer>
+      <liveTestFlag>LIVE</liveTestFlag>
+
+
+
+    </filerInfo>
+  </headerData>
+  <formData>
+    <coverPageHeader>
+      <amendmentNo>51</amendmentNo>
+      <securitiesClassTitle>Common Stock, Par Value $1.00 Per Share</securitiesClassTitle>
+      <dateOfEvent>11/07/2025</dateOfEvent>
+      <previouslyFiledFlag>false</previouslyFiledFlag>
+      <issuerInfo>
+        <issuerCIK>0000317540</issuerCIK>
+        <issuerCUSIP>191098102</issuerCUSIP>
+        <issuerName>Coca-Cola Consolidated, Inc.</issuerName>
+        <address>
+          <street1 xmlns="http://www.sec.gov/edgar/common">4100 COCA COLA PLZ</street1>
+          <city xmlns="http://www.sec.gov/edgar/common">Charlotte</city>
+          <stateOrCountry xmlns="http://www.sec.gov/edgar/common">NC</stateOrCountry>
+          <zipCode xmlns="http://www.sec.gov/edgar/common">28211</zipCode>
+        </address>
+      </issuerInfo>
+      <authorizedPersons>
+        <notificationInfo>
+          <personName>Moncia Howard Douglas</personName>
+          <personPhoneNum>(404) 676-2121</personPhoneNum>
+          <personAddress>
+            <street1 xmlns="http://www.sec.gov/edgar/common">The Coca-Cola Company</street1>
+            <street2 xmlns="http://www.sec.gov/edgar/common">One Coca-Cola Plaza</street2>
+            <city xmlns="http://www.sec.gov/edgar/common">Atlanta</city>
+            <stateOrCountry xmlns="http://www.sec.gov/edgar/common">GA</stateOrCountry>
+            <zipCode xmlns="http://www.sec.gov/edgar/common">30313</zipCode>
+          </personAddress>
+        </notificationInfo>
+      </authorizedPersons>
+    </coverPageHeader>
+    <reportingPersons>
+      <reportingPersonInfo>
+        <reportingPersonCIK>0000021344</reportingPersonCIK>
+        <reportingPersonNoCIK>N</reportingPersonNoCIK>
+        <reportingPersonName>THE COCA-COLA COMPANY</reportingPersonName>
+        <memberOfGroup>b</memberOfGroup>
+        <fundType>OO</fundType>
+        <legalProceedings>N</legalProceedings>
+        <citizenshipOrOrganization>DE</citizenshipOrOrganization>
+        <soleVotingPower>0</soleVotingPower>
+        <sharedVotingPower>0</sharedVotingPower>
+        <soleDispositivePower>0</soleDispositivePower>
+        <sharedDispositivePower>0</sharedDispositivePower>
+        <aggregateAmountOwned>0</aggregateAmountOwned>
+        <isAggregateExcludeShares>N</isAggregateExcludeShares>
+        <percentOfClass>0</percentOfClass>
+        <typeOfReportingPerson>CO</typeOfReportingPerson>
+      </reportingPersonInfo>
+      <reportingPersonInfo>
+        <reportingPersonNoCIK>Y</reportingPersonNoCIK>
+        <reportingPersonName>THE COCA-COLA TRADING COMPANY LLC</reportingPersonName>
+        <memberOfGroup>b</memberOfGroup>
+        <fundType>OO</fundType>
+        <legalProceedings>N</legalProceedings>
+        <citizenshipOrOrganization>DE</citizenshipOrOrganization>
+        <soleVotingPower>0</soleVotingPower>
+        <sharedVotingPower>0</sharedVotingPower>
+        <soleDispositivePower>0</soleDispositivePower>
+        <sharedDispositivePower>0</sharedDispositivePower>
+        <aggregateAmountOwned>0</aggregateAmountOwned>
+        <isAggregateExcludeShares>N</isAggregateExcludeShares>
+        <percentOfClass>0</percentOfClass>
+        <typeOfReportingPerson>OO</typeOfReportingPerson>
+      </reportingPersonInfo>
+      <reportingPersonInfo>
+        <reportingPersonNoCIK>Y</reportingPersonNoCIK>
+        <reportingPersonName>CAROLINA COCA-COLA BOTTLING INVESTMENTS, INC.</reportingPersonName>
+        <memberOfGroup>b</memberOfGroup>
+        <fundType>OO</fundType>
+        <legalProceedings>N</legalProceedings>
+        <citizenshipOrOrganization>DE</citizenshipOrOrganization>
+        <soleVotingPower>0</soleVotingPower>
+        <sharedVotingPower>0</sharedVotingPower>
+        <soleDispositivePower>0</soleDispositivePower>
+        <sharedDispositivePower>0</sharedDispositivePower>
+        <aggregateAmountOwned>0</aggregateAmountOwned>
+        <isAggregateExcludeShares>N</isAggregateExcludeShares>
+        <percentOfClass>0</percentOfClass>
+        <typeOfReportingPerson>CO</typeOfReportingPerson>
+      </reportingPersonInfo>
+    </reportingPersons>
+    <items1To7>
+      <item1>
+        <securityTitle>Common Stock, Par Value $1.00 Per Share</securityTitle>
+        <issuerName>Coca-Cola Consolidated, Inc.</issuerName>
+        <issuerPrincipalAddress>
+          <street1 xmlns="http://www.sec.gov/edgar/common">4100 COCA COLA PLZ</street1>
+          <city xmlns="http://www.sec.gov/edgar/common">Charlotte</city>
+          <stateOrCountry xmlns="http://www.sec.gov/edgar/common">NC</stateOrCountry>
+          <zipCode xmlns="http://www.sec.gov/edgar/common">28211</zipCode>
+        </issuerPrincipalAddress>
+        <commentText>This Amendment No. 51 amends and supplements the original Schedule 13D filed on May 18, 1987 by The Coca-Cola Company ("TCCC"), as amended by Amendments 1 through 50 (the "Schedule 13D").  Terms used herein and not otherwise defined shall have the meanings given such terms in the Schedule 13D.</commentText>
+      </item1>
+      <item4>
+        <transactionPurpose>Item 4 is hereby amended and supplemented as follows:
+
+On November 7, 2025, Coca-Cola Consolidated, Inc., a Delaware corporation ("Coke Consolidated"), Carolina Coca-Cola Bottling Investments, Inc., a Delaware corporation and an indirect wholly owned subsidiary of TCCC ("Seller"), J. Frank Harrison, III (solely for purposes of Article VI and Article VII thereof) and TCCC (solely for purposes of certain provisions of Article III thereof (as specified therein), Article VI and Article VII thereof) entered into a purchase agreement (the "2025 Purchase Agreement"), pursuant to which (i) Coke Consolidated agreed to purchase from Seller all of the 18,835,460 shares (reflecting the 10-for-1 stock split effected by Coke Consolidated on May 27, 2025) of Common Stock, par value $1.00, of Coke Consolidated (the "Common Stock") held by Seller for a total cash payment of $2,392,103,420 (such transaction, the "Repurchase") and (ii) the parties to the 2025 Purchase Agreement agreed to terminate in its entirety that certain Amended and Restated Stock Rights and Restrictions Agreement, dated as of February 19, 2009, as amended by Amendment No. 1 on May 6, 2024 (the "Stock Rights and Restrictions Agreement"), pursuant to which Seller and TCCC were granted certain rights in their capacity as shareholders of Coke Consolidated, as previously disclosed in Amendment No. 49 to the Schedule 13D. The Closing (as defined in the 2025 Purchase Agreement) under the 2025 Purchase Agreement occurred on November 7, 2025. Effective as of the Closing, the current designee of TCCC and Seller on the Coke Consolidated board of directors (the "Board"), Elaine Bowers Coventry, has resigned from the Board.
+
+The foregoing descriptions of the 2025 Purchase Agreement and Stock Rights and Restrictions Agreement are only a summary and are qualified in their entirety by reference to the full text of such agreements, copies of which are filed as Exhibit 99.5 to this Amendment No. 51 to the Schedule 13D and as Exhibit 99.3 to Amendment No. 49 to the Schedule 13D, respectively, and incorporated herein by reference.</transactionPurpose>
+      </item4>
+      <item5>
+        <percentageOfClassSecurities>Item 5 is hereby amended and restated as follows:
+
+As a result of the Repurchase, as of November 7, 2025, the Reporting Persons do not beneficially own any share of Common Stock.</percentageOfClassSecurities>
+        <numberOfShares>Number of shares of Common Stock as to which TCCC has:
+
+	(i)	sole power to vote or direct the vote: 0
+	(ii)	shared power to vote or to direct the vote: 0
+	(iii)	the sole power to dispose of or to direct the disposition of: 0
+	(iv)	shared power to dispose of or to direct the disposition of: 0
+
+Number of shares of Common Stock as to which The Coca-Cola Trading Company LLC has:
+
+	(i)	sole power to vote or direct the vote: 0
+	(ii)	shared power to vote or to direct the vote: 0
+	(iii)	sole power to dispose of or to direct the disposition of: 0
+	(iv)	shared power to dispose of or to direct the disposition of: 0
+
+Number of shares as to which Carolina Coca-Cola Bottling Investments, Inc. has:
+
+	(i)	sole power to vote or direct the vote: 0
+	(ii)	shared power to vote or to direct the vote: 0
+	(iii)	sole power to dispose of or to direct the disposition of: 0
+	(iv)	shared power to dispose of or to direct the disposition of: 0</numberOfShares>
+        <transactionDesc>Other than as described in this Amendment No. 51 to the Schedule 13D, the Reporting Persons have not effected any transactions in shares of Common Stock during the past sixty days.</transactionDesc>
+        <date5PercentOwnership>As of November 7, 2025, the Reporting Persons ceased to be the beneficial owners of more than five percent of the outstanding shares of Common Stock.</date5PercentOwnership>
+      </item5>
+      <item6>
+        <contractDescription>Item 6 is hereby amended and supplemented as follows:
+
+The information set forth in Item 4 of this Amendment No. 51 to the Schedule 13D is incorporated by reference in its entirety into this Item 6.</contractDescription>
+      </item6>
+      <item7>
+        <filedExhibits>Exhibit 99.4 - Directors, Officers and Managers of the Reporting Persons
+Exhibit 99.5 - Purchase Agreement, dated as of November 7, 2025, by and among Coca-Cola Consolidated, Inc., Carolina Coca-Cola Bottling Investments, Inc., J. Frank Harrison, III and The Coca-Cola Company (incorporated by reference to Exhibit 10.1 of Coca-Cola Consolidated, Inc.'s Current Report on Form 8-K filed on November 7, 2025)</filedExhibits>
+      </item7>
+    </items1To7>
+    <signatureInfo>
+      <signaturePerson>
+        <signatureReportingPerson>THE COCA-COLA COMPANY</signatureReportingPerson>
+        <signatureDetails>
+          <signature>/s/ John Murphy</signature>
+          <title>John Murphy, President and Chief Financial Officer</title>
+          <date>11/10/2025</date>
+        </signatureDetails>
+      </signaturePerson>
+      <signaturePerson>
+        <signatureReportingPerson>THE COCA-COLA TRADING COMPANY LLC</signatureReportingPerson>
+        <signatureDetails>
+          <signature>/s/ Mark D. Harris</signature>
+          <title>Mark D. Harris, Vice President</title>
+          <date>11/10/2025</date>
+        </signatureDetails>
+      </signaturePerson>
+      <signaturePerson>
+        <signatureReportingPerson>CAROLINA COCA-COLA BOTTLING INVESTMENTS, INC.</signatureReportingPerson>
+        <signatureDetails>
+          <signature>/s/ Mark D. Harris</signature>
+          <title>Mark D. Harris, Vice President</title>
+          <date>11/10/2025</date>
+        </signatureDetails>
+      </signaturePerson>
+    </signatureInfo>
+  </formData>
+
+</edgarSubmission>
