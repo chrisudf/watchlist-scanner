@@ -496,7 +496,8 @@ def d13_event(form: str, acc: str, filed: str, accepted_raw: str, url: str,
             "items": [], "url": url, "amend": False,
             "tier": tier, "labels": [("", label, tier)], "cxo": False,
             "snippet": detail, "body_missing": False, "src": "13d",
-            "pending": summ is None}
+            # 没取到 / 解析失败都不记"已报过", 下次重拉后再按级别报
+            "pending": summ is None or bool(summ.get("error"))}
 
 
 def _parse13d(raw: bytes) -> dict:
@@ -595,8 +596,12 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
                 # 渲染页 -> 原始 XML。缓存的是解析结果 (和哪只票无关), 摘要按票现算
                 doc = fetch(sched13d.xml_url(url), _parse13d, d13_budget, breaker=False)
                 ent = None
-                if doc is None:
+                if doc is None or doc.get("error"):
+                    # 解析失败也不进缓存 (Copilot 第四轮): SEC 偶尔回错误页, 缓存 60 天就再也
+                    # 不重试了; 这次按 ⚪ pending 列, 下次重拉
                     missing_13d += 1
+                    if doc is not None:
+                        ent = {"doc": doc}          # 只给这次显示原因用
                 else:
                     ent = {"v": sched13d.PARSE_VERSION, "filed": filed, "doc": doc}
                     d13_cache[acc] = ent

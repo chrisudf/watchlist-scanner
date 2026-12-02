@@ -10800,8 +10800,14 @@ class TestSched13DEvents(unittest.TestCase):
 
     def test_bad_xml_does_not_break_symbol(self):
         c = self._client(b"<not xml")
-        evs, _ = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache={})
+        cache = {}
+        evs, st = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache=cache)
         self.assertIn("原文解析失败", evs[0]["snippet"])
+        # Copilot 第四轮: 解析失败 (SEC 回错误页) 不缓存、标 pending, 下次重拉
+        self.assertEqual((cache, evs[0]["pending"], st["missing_13d"]), ({}, True, 1))
+        c.docs["primary_doc.xml"] = (D13_DIR / "COHR_2026-02-11.xml").read_bytes()
+        evs, _ = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache=cache)
+        self.assertEqual((evs[0]["tier"], evs[0]["pending"]), ("important", False))
 
     def test_disabled_without_cache(self):
         c = self._client((D13_DIR / "COHR_2026-02-11.xml").read_bytes())
