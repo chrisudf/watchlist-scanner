@@ -10774,6 +10774,27 @@ class TestWhyMove(unittest.TestCase):
         self.assertIn("⚠️ 大盘/板块行情取不到", text)
         self.assertIn("- **NVDA** -6.0%", text)
 
+    def test_missing_peer_does_not_fall_back_to_spy(self):
+        # #47 评审: 配了 SMH 但没取到 -> 不拆 (不能拿 SPY 冒充板块), 仍按 |涨跌| 触发
+        stock, bench = _wm_series()
+        w = wm.explain("NVDA", stock, -9.2, "SMH", {"SPY": bench}, self.S)
+        self.assertIsNone(w["ref"])
+        self.assertIsNotNone(w["market"])                 # SPY 当天涨跌照写
+        line = wm._move_line("NVDA", w)
+        self.assertNotIn("β", line)
+        # 没配 peer 的照样对 SPY
+        self.assertEqual(wm.explain("GOOG", stock, -9.2, "", {"SPY": bench}, self.S)["ref_sym"], "SPY")
+
+    def test_news_link_sanitized(self):
+        # #47 评审: 标题里的 ](  不能改写链接目标; 非 http(s) 链接不出链接
+        evil = "Nvidia up](https://evil.example/x) [click"
+        md = wm._md_link(evil, "https://finance.yahoo.com/a.html")
+        self.assertEqual(md, "[Nvidia up］（https://evil.example/x） ［click]"
+                             "(https://finance.yahoo.com/a.html)")
+        self.assertEqual(len(re.findall(r"\]\(", md)), 1)
+        self.assertEqual(wm._md_link("Nvidia", "javascript:alert(1)"), "Nvidia")
+        self.assertEqual(wm._md_link("A", "https://x.com/a(b)"), "[A](https://x.com/a%28b%29)")
+
     def test_peer_must_be_string(self):
         self.assertEqual(sc.TICKER_DEFAULTS["peer"], "")
 

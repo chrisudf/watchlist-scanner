@@ -206,7 +206,9 @@ def explain(sym: str, close: pd.Series, change_pct: float, peer: str,
             bench: dict[str, pd.Series], s: dict) -> dict | None:
     """不发请求的部分: 是否触发 + 大盘/板块拆解。没触发 -> None。"""
     mkt = beta_resid(close, bench[MARKET]) if MARKET in bench else None
-    ref_sym = peer if peer and peer in bench else MARKET
+    # 配了 peer 就只对 peer 拆; peer 没取到 = 不拆 (#47 评审: 原来静默退回 SPY, 半导体
+    # 跟着 SMH 跌也会被写成"主要是自身")。只有没配 peer 的票才对 SPY
+    ref_sym = peer or MARKET
     ref = beta_resid(close, bench[ref_sym]) if ref_sym in bench else None
     if not triggered(change_pct, ref["z"] if ref else None, s):
         return None
@@ -275,6 +277,16 @@ def run(results: list[dict], cfgs: dict, hist: dict, today: date, s: dict, *,
     return {"n": n, "errors": errors}
 
 
+def _md_link(title: str, url: str) -> str:
+    """RSS 标题 / 链接是外部输入 (#47 评审): 标题里的 [ ] ( ) 换成全角, 拼不出新的
+    Markdown 链接; 链接只收 http(s), 其余只写标题; 链接里的括号和空格编码掉。"""
+    safe = (title.replace("[", "［").replace("]", "］")
+            .replace("(", "（").replace(")", "）"))
+    if not re.match(r"https?://[^\s]+$", url or ""):
+        return safe
+    return f"[{safe}]({url.replace('(', '%28').replace(')', '%29')})"
+
+
 def _move_line(sym: str, w: dict) -> str:
     head = f"- **{sym}** {w['change']:+.1f}%"
     ctx = []
@@ -307,7 +319,7 @@ def report_block(results: list[dict], meta: dict | None) -> list[str]:
         for x in w["ratings"]:
             lines.append(f"  - 评级: {x}")
         for item in w["news"]:
-            lines.append(f"  - 新闻 {item['when']:%m-%d %H:%M}Z: [{item['title']}]({item['url']})")
+            lines.append(f"  - 新闻 {item['when']:%m-%d %H:%M}Z: {_md_link(item['title'], item['url'])}")
         missing = [k for k, v in (("评级", w.get("ratings_err")), ("新闻", w.get("news_err")))
                    if v]
         if w.get("beta_only"):
