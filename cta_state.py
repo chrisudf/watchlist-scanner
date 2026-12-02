@@ -6,14 +6,26 @@ CTA 什么时候卖没法提前看到, 但还**剩多少**可以算: 模型是�
 每个信号的翻转价、仓位在自己历史里有多满, 全都算得出来。换来的是一条事先
 定好的规则, 而不是临场判断。每个指数归到三种状态之一:
 
-  loaded     (黄) 满仓待破: 仓位在近 10 年 ≥ 第 LOADED_PCTL 分位, 且离现价
-             下方最近的 1/3/6 个月翻转位不到 LOADED_FLIP_PCT%。破位时机械
-             卖盘最大; VIX 还低 (< CHEAP_HEDGE_VIX) 时对冲也最便宜。
-  selling    (红) 正在卖: VIX/VIX3M ≥ 1 (期限结构倒挂) 且 1/3/6 个月信号至少
-             一个已翻空 —— 趋势跟踪和波动率目标基金此刻在卖。
-  exhausted  (绿) 卖得差不多了: 仓位 ≤ 第 EXHAUSTED_PCTL 分位, EWMA 波动率
-             比近 VOL_PEAK_SESSIONS 个交易日的峰值回落 ≥ VOL_DECLINE, 且 VIX
-             未倒挂。下一笔机械流量更可能是买入。
+  loaded     (提示) 满仓: 敞口在近 10 年 ≥ 第 LOADED_PCTL 分位, 且离现价
+             下方最近的 1/3/6 个月翻转位不到 LOADED_FLIP_PCT%。真破位时机械
+             卖盘最大; VIX 还低 (< CHEAP_HEDGE_VIX) 时对冲也最便宜。但它**不是
+             报警**: 2016–2026 回测里满仓日之后 20 天跌 ≥5% 的概率反而低于
+             平时 (QQQ 5% 对 24%, SPY 8% 对 15%) —— 是平稳上涨的状态。
+  selling    (红) 市场恐慌中: VIX/VIX3M ≥ 1 (期限结构倒挂) 且 1/3/6 个月信号
+             至少一个已翻空。key 叫 selling, 但测的是**市场恐慌**, 不是模型自己
+             在卖: QQQ 2026-11-17–27 一直是这个状态, 模型仓位只从 −0.23 到 −0.24。
+  exhausted  (绿) CTA 短期不会再大卖: 仓位 ≤ EXHAUSTED_POS (已转空), EWMA
+             波动率比近 VOL_PEAK_SESSIONS 个交易日的峰值回落 ≥ VOL_DECLINE, 且
+             VIX 未倒挂。**只回答"CTA 还会不会大量卖", 不是买点。** 2016–2026:
+             之后 10 天 CTA 再卖 ≥0.5 的几乎没有 (QQQ 0/209、SPY 1/155 天), 再卖
+             ≥0.25 的 21% / 18%, 集中在 2022 熊市; 但之后 20 天价格跌 ≥5% 的概率
+             QQQ 44%、SPY 31%, 比平时 (24% / 15%) 还高。2026-11 是反例: QQQ 11/4
+             触发, 第二天跌 6.5%; 11/12–13 触发, 11/20 又跌 5.7% —— 这期间模型
+             仓位一直在 −0.17 到 −0.24, 下跌的驱动力不是 CTA。门槛不取 −0.5: 那样
+             一年只触发约 5 天 (2026 年 0 天), 价格表现 (28–29% 跌 ≥5%) 也不更好。
+             2026-12-02 之前是"分位 ≤ 20": 模型长期偏多, 仓位回到 0 就排进最低
+             20%, 离满空还有一整格 (SPY 2026-03-11 仓位 0.00, 3/25 降到 −0.57),
+             22% 的这种日子 10 天内转成 selling。见 lesson.md 同日条目。
 
 其余是 neutral。VIX 取不到时, 需要 VIX 的两个状态记 unknown —— 取不到不能
 当成"没倒挂"。
@@ -28,10 +40,14 @@ build_positions / position_percentile / flip_levels) 同一套算术、同一组
   composite  = 四个信号的均值 (不足 252 天时只平均已有的, 同 pandas 跳过 NaN)
   leverage   = min(TARGET_VOL / EWMA 年化波动率, MAX_LEV), lambda 0.94,
                第一个收益率的平方做初值
-  position   = clip(composite * leverage, -1, 1)
+  exposure   = composite * leverage (不截断, 最多 ±MAX_LEV)
+  position   = clip(exposure, -1, 1)
 
-用复权日收盘 (yfinance auto_adjust), QQQ 代 NQ、SPY 代 ES。分位是最近
-PCTL_WINDOW 个交易日里的 mid-rank。模型只用收盘对收盘: 未收盘 (或收盘不到
+用复权日收盘 (yfinance auto_adjust), QQQ 代 NQ、SPY 代 ES。分位是**敞口**在最近
+PCTL_WINDOW 个交易日里的 mid-rank —— 不用截断后的仓位排: 仓位有 ~28% (QQQ)
+/ ~50% (SPY) 的日子顶在 +1, 并列算一半后最高只到 86 / 75 分位, loaded 永远
+触发不了。分位只给 loaded 用; exhausted 看仓位绝对值 (≤ EXHAUSTED_POS), 不看分位,
+所以敞口在 −1 以下拉开的排名不影响它。模型只用收盘对收盘: 未收盘 (或收盘不到
 SETTLE_MIN 分钟) 的当天 bar 一律丢掉, 盘中价当收盘会把每个信号和翻转位都带偏。
 
 不估算资金量; 请求里只有指数代码, 不涉及任何账户。
@@ -54,7 +70,7 @@ INDEXES = {"QQQ": "纳指 100", "SPY": "标普 500"}
 
 LOADED_PCTL = 90.0
 LOADED_FLIP_PCT = 3.0         # 现价比最近的 1/3/6 个月翻转位高不到 3%
-EXHAUSTED_PCTL = 20.0
+EXHAUSTED_POS = -0.2          # 仓位 ≤ 此值 = 已转空; 理由见文件头
 VOL_PEAK_SESSIONS = 63        # "近期峰值" = 近 ~3 个月 EWMA 波动率的最高点
 VOL_DECLINE = 0.05            # 比峰值回落至少 5% (相对)
 VIX_INVERTED = 1.0            # VIX / VIX3M ≥ 此值 = 倒挂
@@ -116,22 +132,29 @@ def ewma_vols(closes: list[float]) -> list[float | None]:
     return out
 
 
-def positions(closes: list[float]) -> tuple[list[float | None], list[float | None]]:
+def exposures(closes: list[float]) -> tuple[list[float | None], list[float | None]]:
+    """(不截断的敞口, 波动率) 逐日。"""
     vols = ewma_vols(closes)
-    pos: list[float | None] = []
+    exp: list[float | None] = []
     for i, px in enumerate(closes):
         sigs = [_sign(px / closes[i - lb] - 1.0) for lb in LOOKBACKS.values() if i >= lb]
         vol = vols[i]
         if not sigs or not vol:
-            pos.append(None)
+            exp.append(None)
             continue
-        lev = min(TARGET_VOL / vol, MAX_LEV)
-        pos.append(max(-1.0, min(1.0, sum(sigs) / len(sigs) * lev)))
-    return pos, vols
+        exp.append(sum(sigs) / len(sigs) * min(TARGET_VOL / vol, MAX_LEV))
+    return exp, vols
 
 
-def percentile(pos: list[float | None]) -> float | None:
-    window = [p for p in pos if p is not None][-PCTL_WINDOW:]
+def positions(closes: list[float]) -> tuple[list[float | None], list[float | None]]:
+    """(仓位, 波动率) 逐日: 敞口截到 [-1, 1]。"""
+    exp, vols = exposures(closes)
+    return [None if e is None else max(-1.0, min(1.0, e)) for e in exp], vols
+
+
+def percentile(series: list[float | None]) -> float | None:
+    """最后一个值在最近 PCTL_WINDOW 里的 mid-rank (传敞口)。"""
+    window = [p for p in series if p is not None][-PCTL_WINDOW:]
     if len(window) < MIN_PCTL_SESSIONS:
         return None
     x = window[-1]
@@ -157,16 +180,17 @@ def index_model(rows: list[tuple[str, float]]) -> dict:
     closes = [px for _, px in rows]
     if len(closes) < max(LOOKBACKS.values()) + VOL_PEAK_SESSIONS:
         raise CtaError("历史太短")
-    pos, vols = positions(closes)
+    exp, vols = exposures(closes)
     recent = vols[-VOL_PEAK_SESSIONS:]
     peak_i = max(range(len(recent)), key=lambda i: recent[i] or 0.0)
     peak = recent[peak_i] or 0.0
     vol = vols[-1] or 0.0
-    p = percentile(pos)
+    p = percentile(exp)
     return {
         "as_of": rows[-1][0],
         "close": round(closes[-1], 2),
-        "position": round(pos[-1], 4),
+        "position": round(max(-1.0, min(1.0, exp[-1])), 4),
+        "exposure": round(exp[-1], 4),
         "percentile": None if p is None else round(p, 1),
         "vol": round(vol, 4),
         "vol_peak": round(peak, 4),
@@ -191,23 +215,26 @@ def classify(m: dict, vix: dict | None) -> dict:
 
     if ratio is not None and ratio >= VIX_INVERTED and shorts:
         return {"state": "selling",
-                "reason": f"VIX/VIX3M {ratio:.2f} 倒挂，"
+                "reason": f"VIX/VIX3M {ratio:.2f} 倒挂且"
                           f"{'、'.join(LOOKBACK_ZH[n] for n in shorts)}信号已翻空"}
     if pct is not None and pct >= LOADED_PCTL and nearest and nearest[1] < LOADED_FLIP_PCT:
         n, d = nearest
         cheap = (vix is not None and vix["vix"] < CHEAP_HEDGE_VIX)
         return {"state": "loaded",
-                "reason": f"仓位第 {pct:.0f} 分位，离{LOOKBACK_ZH[n]}翻转位 "
+                "reason": f"敞口第 {pct:.0f} 分位，离{LOOKBACK_ZH[n]}翻转位 "
                           f"{flips[n]['level']:.2f} 只有 {d:.1f}%"
-                          + (f"；VIX {vix['vix']:.1f}，对冲便宜" if cheap else "")}
-    if (pct is not None and pct <= EXHAUSTED_PCTL and m["vol_off_peak"] >= VOL_DECLINE
+                          + (f"；VIX {vix['vix']:.1f}，对冲便宜" if cheap else "")
+                          + "；历史上之后 20 天跌 ≥5% 的概率低于平时"}
+    low = m["position"] <= EXHAUSTED_POS
+    if (low and m["vol_off_peak"] >= VOL_DECLINE
             and ratio is not None and ratio < VIX_INVERTED):
         return {"state": "exhausted",
-                "reason": f"仓位第 {pct:.0f} 分位，波动率 {m['vol']:.0%} 比 "
+                "reason": f"仓位 {m['position']:+.2f}（已转空），"
+                          f"波动率 {m['vol']:.0%} 比 "
                           f"{m['vol_peak_date'][5:].replace('-', '/')} 的峰值 "
                           f"{m['vol_peak']:.0%} 回落 {m['vol_off_peak']:.0%}，"
                           f"VIX/VIX3M {ratio:.2f} 未倒挂"}
-    undecided = ratio is None and (shorts or (pct is not None and pct <= EXHAUSTED_PCTL))
+    undecided = ratio is None and (shorts or low)
     return {"state": "unknown" if undecided else "neutral",
             "reason": "VIX 没取到，倒挂和回落判断不了" if undecided else ""}
 
@@ -216,7 +243,7 @@ def neutral_reason(m: dict) -> str:
     """neutral 没有触发理由, 给一句读数: 分位 + 最近的下方翻转位。"""
     pct = m["percentile"]
     parts = [f"仓位 {m['position']:+.2f}"
-             + (f"（第 {pct:.0f} 分位）" if pct is not None else "（分位历史不足）")]
+             + (f"（敞口第 {pct:.0f} 分位）" if pct is not None else "（分位历史不足）")]
     below = [(n, f) for n, f in m["flips"].items()
              if n != "12m" and f["distance_pct"] > 0]
     if below:
@@ -259,16 +286,16 @@ def compute(vix: dict | None, now_et: datetime,
 # --- 报告段 ------------------------------------------------------------------
 
 STATE_LABEL = {
-    "selling": ("🔴", "正在卖 (selling)"),
-    "loaded": ("🟡", "满仓待破 (loaded)"),
-    "exhausted": ("🟢", "卖得差不多了 (exhausted)"),
+    "selling": ("🔴", "市场恐慌中 (selling)"),
+    "loaded": ("ℹ️", "满仓 (loaded，提示不是报警)"),
+    "exhausted": ("🟢", "CTA 短期不会再大卖 (exhausted)"),
     "neutral": ("⚪", "中性 (neutral)"),
     "unknown": ("❔", "判断不了 (unknown)"),
 }
 ACTION = {
     "selling": "不加仓，按止损执行",
-    "loaded": "破位时机械卖盘最大，对冲趁现在",
-    "exhausted": "下一笔机械流量更可能是买入",
+    "loaded": "真破位时机械卖盘最大，现在对冲成本低",
+    "exhausted": "CTA 短期不会再大量卖；这不是买点，卖盘可能来自别处（2026-11 两次触发后都又跌了 5% 以上）",
 }
 
 
@@ -294,5 +321,5 @@ def block(cta: dict | None, error: str | None = None) -> list[str]:
     else:
         vtxt = "VIX 收盘没取到"
     lines += [f"- 截至 {cta['as_of']} 收盘 · {vtxt} · 模型：1/3/6/12 个月趋势信号 × "
-              f"{TARGET_VOL:.0%} 波动目标，分位比的是近 10 年", ""]
+              f"{TARGET_VOL:.0%} 波动目标，分位比的是敞口在近 10 年的排名", ""]
     return lines
