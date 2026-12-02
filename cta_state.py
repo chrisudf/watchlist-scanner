@@ -46,7 +46,8 @@ build_positions / position_percentile / flip_levels) 同一套算术、同一组
 用复权日收盘 (yfinance auto_adjust), QQQ 代 NQ、SPY 代 ES。分位是**敞口**在最近
 PCTL_WINDOW 个交易日里的 mid-rank —— 不用截断后的仓位排: 仓位有 ~28% (QQQ)
 / ~50% (SPY) 的日子顶在 +1, 并列算一半后最高只到 86 / 75 分位, loaded 永远
-触发不了。截断线以下两者是同一个数, 所以 exhausted 那一端不受影响。模型只用收盘对收盘: 未收盘 (或收盘不到
+触发不了。分位只给 loaded 用; exhausted 看仓位绝对值 (≤ EXHAUSTED_POS), 不看分位,
+所以敞口在 −1 以下拉开的排名不影响它。模型只用收盘对收盘: 未收盘 (或收盘不到
 SETTLE_MIN 分钟) 的当天 bar 一律丢掉, 盘中价当收盘会把每个信号和翻转位都带偏。
 
 不估算资金量; 请求里只有指数代码, 不涉及任何账户。
