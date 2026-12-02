@@ -11047,5 +11047,91 @@ class TestWhyMove(unittest.TestCase):
         self.assertEqual(sc.TICKER_DEFAULTS["peer"], "")
 
 
+import volprofile as vpm
+
+
+def _vp_hist(rows):
+    """rows = [(low, high, close, volume[, dividend])] -> 日线 DataFrame。"""
+    idx = pd.bdate_range("2026-01-02", periods=len(rows))
+    df = pd.DataFrame({
+        "Open": [r[2] for r in rows], "High": [r[1] for r in rows],
+        "Low": [r[0] for r in rows], "Close": [r[2] for r in rows],
+        "Volume": [r[3] for r in rows],
+        "Dividends": [r[4] if len(r) > 4 else 0.0 for r in rows]}, index=idx)
+    return df
+
+
+class VolumeProfileTests(unittest.TestCase):
+    def test_spread_conserves_volume_and_finds_poc(self):
+        # 20 根窄幅在 10–11 (每根 1000 股), 5 根宽幅 10–20 (每根 100 股)
+        rows = [(10, 11, 10.5, 1000)] * 20 + [(10, 20, 15, 100)] * 5
+        p = vpm.profile(_vp_hist(rows), 63, rows=10)
+        self.assertAlmostEqual(sum(p["shares"]), 1.0, places=4)
+        self.assertEqual((p["low"], p["high"]), (10.0, 20.0))
+        self.assertAlmostEqual(p["poc"], 10.5)
+        self.assertTrue(p["partial"])          # 25 根 < 63
+        # 价值区从 POC 档起: 第一档已占 (20000+50)/20500 > 70%
+        self.assertEqual((p["val"], p["vah"]), (10.0, 11.0))
+        self.assertEqual(p["position"], "above")   # 收盘 15
+
+    def test_value_area_expands_to_larger_neighbour(self):
+        # 三档: 10–11 占 30, 11–12 占 40 (POC), 12–13 占 30 → 并入一侧后 70%
+        rows = ([(10, 11, 10.5, 300)] + [(11, 12, 11.5, 400)] + [(12, 13, 12.5, 300)]) * 7
+        p = vpm.profile(_vp_hist(rows), 63, rows=3)
+        self.assertAlmostEqual(p["poc"], 11.5)
+        self.assertAlmostEqual(p["va_share"], 0.7)
+        self.assertEqual(p["vah"] - p["val"], 2.0)
+
+    def test_zones_and_nearest_support(self):
+        # 厚在 10–11, 空洞在 11–19, 收盘 19.5 → 下方最近厚区 10–11, 上方没有
+        rows = [(10, 11, 10.5, 1000)] * 20 + [(10, 20, 19.5, 100)] * 5
+        p = vpm.profile(_vp_hist(rows), 63, rows=10)
+        kinds = [z["kind"] for z in p["zones"]]
+        self.assertEqual(kinds[0], "thick")
+        self.assertIn("hollow", kinds)
+        self.assertEqual(p["support"], {"lo": 10.0, "hi": 11.0})
+        self.assertIsNone(p["resistance"])
+
+    def test_flat_bar_goes_to_its_row(self):
+        rows = [(10, 20, 15, 100)] * 20 + [(12.5, 12.5, 12.5, 10_000)]
+        p = vpm.profile(_vp_hist(rows), 63, rows=10)
+        self.assertAlmostEqual(p["poc"], 12.5)
+
+    def test_unadjust_dividends_restores_raw_prices(self):
+        # 原始价恒为 100, 第 11 根除息 2 → Yahoo 前复权: 前 10 根 × 0.98
+        raw = [(100, 100, 100, 1)] * 20
+        adj = [(98, 98, 98, 1)] * 10 + [(100, 100, 100, 1, 2.0)] + [(100, 100, 100, 1)] * 9
+        out = vpm.unadjust_dividends(_vp_hist(adj))
+        np.testing.assert_allclose(out["Close"].to_numpy(), [r[2] for r in raw])
+        # 没分红就原样返回
+        same = _vp_hist(raw)
+        self.assertIs(vpm.unadjust_dividends(same), same)
+
+    def test_profiles_windows_and_failsafe(self):
+        rows = [(10 + i % 7, 12 + i % 7, 11 + i % 7, 1000 + i) for i in range(260)]
+        out = vpm.profiles(_vp_hist(rows))
+        self.assertEqual([out[k]["bars"] for k in ("3M", "6M", "12M")], [63, 126, 252])
+        self.assertFalse(out["12M"]["partial"])
+        self.assertIsNone(vpm.profiles(pd.DataFrame({"Close": [1.0]})))   # 缺列不抛
+
+    def test_block_renders_one_row_per_ticker(self):
+        rows = [(10, 11, 10.5, 1000)] * 20 + [(10, 20, 15, 100)] * 5
+        vp = vpm.profiles(_vp_hist(rows))
+        res = [{"symbol": "XYZ", "tech": {"close": 15.0, "vp": vp}},
+               {"symbol": "ABC", "tech": {"close": 1.0, "vp": None}}]
+        text = "\n".join(vpm.block(res))
+        self.assertIn("| XYZ | 15.00 |", text)
+        self.assertNotIn("ABC", text)
+        self.assertIn("上方*", text)
+        self.assertEqual(vpm.block([{"symbol": "ABC", "tech": None}]), [])
+
+    def test_technical_snapshot_carries_vp(self):
+        rows = [(10 + i % 7, 12 + i % 7, 11 + i % 7, 1000 + i) for i in range(80)]
+        h = _vp_hist(rows).drop(columns=["Dividends"])
+        t = sc.technical_snapshot(h, {"volume_surge": 1.5})
+        self.assertEqual(t["vp"]["3M"]["bars"], 63)
+        self.assertTrue(t["vp"]["6M"]["partial"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

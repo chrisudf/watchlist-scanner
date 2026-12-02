@@ -65,6 +65,7 @@ import optflow
 import revisions
 import shortside
 import whymove
+import volprofile
 
 # ETFs have no earnings calendar — silence yfinance's 404 chatter
 import logging
@@ -2840,6 +2841,8 @@ def technical_snapshot(hist: pd.DataFrame, s: dict) -> dict | None:
         "from_52w_high_pct": (last / hi52 - 1) * 100,
         "signals": sig,
         "rv30": yang_zhang(hist) if len(hist) >= 40 else None,
+        # 3/6/12 个月成交量分布 (POC/价值区/厚区); 算不出来是 None, 不影响别的
+        "vp": volprofile.profiles(hist),
     }
 
 
@@ -4561,6 +4564,7 @@ def render_close(results, regime, ivdf, now_et, insider_meta=None,
         ""]
     # 概览表里 Δ% 大的那几只, 紧接着给线索
     lines += why_lines or []
+    lines += volprofile.block(ordered)
     lines += optflow_lines or []
     lines += events_lines or []
     lines += insider_block(results, insider_meta)
