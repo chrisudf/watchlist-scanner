@@ -10821,5 +10821,231 @@ class TestSched13DEvents(unittest.TestCase):
         self.assertEqual(sc.k8_alert_hits(res), {("13D", "important"): ["COHR"]})
 
 
+# 为什么在动 (whymove.py)
+# --------------------------------------------------------------------------
+import whymove as wm  # noqa: E402
+
+WM_TODAY = date(2026, 11, 30)
+WM_RSS = b"""<?xml version="1.0"?><rss><channel><title>Yahoo! Finance: NVDA News</title>
+<item><title>Nvidia slides as rival chip wins hyperscaler deal</title>
+<link>https://finance.yahoo.com/news/a.html</link><pubDate>Mon, 30 Nov 2026 15:10:00 +0000</pubDate></item>
+<item><title>Older story</title><link>https://finance.yahoo.com/news/b.html</link>
+<pubDate>Fri, 27 Nov 2026 10:00:00 +0000</pubDate></item>
+<item><title>Analysts weigh in</title><link>https://finance.yahoo.com/news/c.html</link>
+<pubDate>Mon, 30 Nov 2026 18:00:00 +0000</pubDate></item>
+</channel></rss>"""
+
+
+def _wm_series(beta=1.5, today_bench=-0.02, today_idio=-0.05, n=200, seed=7,
+               end=WM_TODAY):
+    """基准 + 个股收盘: 过去 n-1 天个股 = β×基准 + 小噪声, 今天加一笔自身冲击。"""
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range(end=pd.Timestamp(end), periods=n)
+    rb = rng.normal(0, 0.01, n)
+    rs = beta * rb + rng.normal(0, 0.005, n)
+    rb[-1], rs[-1] = today_bench, beta * today_bench + today_idio
+    bench = pd.Series(100 * np.cumprod(1 + rb), index=idx)
+    stock = pd.Series(50 * np.cumprod(1 + rs), index=idx)
+    return stock, bench
+
+
+class TestWhyMove(unittest.TestCase):
+    S = {**sc.SETTINGS_DEFAULTS}
+
+    def test_beta_resid_splits_market_and_own(self):
+        stock, bench = _wm_series()
+        d = wm.beta_resid(stock, bench)
+        self.assertAlmostEqual(d["beta"], 1.5, delta=0.15)
+        self.assertAlmostEqual(d["rb"], -2.0, places=6)
+        self.assertAlmostEqual(d["resid"], -5.0, delta=0.4)
+        self.assertLess(d["z"], -5)                       # 残差σ ≈ 0.5%
+        # 最后一根日期对不上 (基准今天还没数) -> 不硬算
+        self.assertIsNone(wm.beta_resid(stock, bench.iloc[:-1]))
+        self.assertIsNone(wm.beta_resid(stock.iloc[-30:], bench.iloc[-30:]))
+
+    def test_trigger_rules(self):
+        s = self.S
+        self.assertTrue(wm.triggered(-3.0, None, s))             # 大于 why_pct 必出
+        self.assertTrue(wm.triggered(2.2, 2.6, s))               # 不大但很"自身"
+        self.assertFalse(wm.triggered(2.2, 1.0, s))              # 跟大盘走的 2%
+        self.assertFalse(wm.triggered(1.5, 4.0, s))              # 不到 move_alert_pct
+        self.assertEqual(wm.verdict(0.4, "SMH"), "主要跟着 SMH 走")
+        self.assertEqual(wm.verdict(-3.1, "SPY"), "主要是自身")
+
+    def test_rating_lines_keep_informative_rows(self):
+        df = pd.DataFrame(
+            {"Firm": ["StoneX", "Rosenblatt", "Baird", "Old Co"],
+             "ToGrade": ["Buy", "Buy", "Neutral", "Sell"],
+             "FromGrade": ["Hold", "Buy", "Neutral", "Hold"],
+             "Action": ["up", "main", "main", "down"],
+             "currentPriceTarget": [270.0, 300.0, 180.0, 90.0],
+             "priorPriceTarget": [0.0, 300.0, 200.0, 120.0]},
+            index=pd.DatetimeIndex(["2026-11-30 13:43", "2026-11-30 12:24",
+                                    "2026-11-27 16:33", "2026-11-20 10:00"]))
+        lines = wm.rating_lines(df, WM_TODAY)
+        self.assertEqual(lines, ["11-30 StoneX 上调 Hold→Buy, 目标 $270",
+                                 "11-27 Baird 维持 Neutral, 目标 $200→$180"])
+        self.assertEqual(wm.rating_lines(None, WM_TODAY), [])
+
+    def test_parse_rss_recent_first(self):
+        now = datetime(2026, 11, 30, 21, 0, tzinfo=sc.timezone.utc)
+        items = wm.parse_rss(WM_RSS, now)
+        self.assertEqual([i["title"] for i in items],
+                         ["Analysts weigh in", "Nvidia slides as rival chip wins hyperscaler deal"])
+
+    def _results(self, chg):
+        stock, _ = _wm_series(today_idio=chg / 100 - 1.5 * -0.02)
+        r = {"symbol": "NVDA", "tech": {"change_pct": chg},
+             "8k": {"events": [
+                 {"filed": "2026-11-30", "tier": "important", "form": "8-K",
+                  "labels": [("5.02", "高管/董事变动", "important")]},
+                 {"filed": "2026-11-20", "tier": "important", "form": "8-K",
+                  "labels": [("1.01", "重大协议", "important")]}]}}
+        return [r], {"NVDA": pd.DataFrame({"Close": stock})}
+
+    def test_run_attaches_clues_and_renders(self):
+        results, hist = self._results(-9.2)
+        _, bench = _wm_series()
+        calls = []
+        meta = wm.run(results, {"NVDA": {"kind": "stock", "peer": "SMH",
+                                         "news_kw": ("Nvidia",)}}, hist,
+                      WM_TODAY, self.S, bench={"SPY": bench, "SMH": bench},
+                      now=datetime(2026, 11, 30, 21, 0, tzinfo=sc.timezone.utc),
+                      ratings_fn=lambda s: calls.append(s) or None,
+                      news_fn=lambda s: WM_RSS)
+        self.assertEqual((meta["n"], calls), (1, ["NVDA"]))
+        w = results[0]["why"]
+        self.assertEqual(w["ref_sym"], "SMH")
+        self.assertEqual(w["filings"], ["🟠 8-K 5.02 高管/董事变动 (11-30)"])   # 11-20 太早
+        text = "\n".join(wm.report_block(results, meta))
+        self.assertIn("## 为什么在动", text)
+        self.assertIn("- **NVDA** -9.2% (SPY -2.0%; SMH -2.0%; 对 SMH β 1.5", text)
+        self.assertIn("主要是自身", text)
+        # 标题不提 Nvidia/NVDA 的 ("Analysts weigh in") 不列
+        self.assertIn("  - 新闻 11-30 15:10Z: [Nvidia slides", text)
+        self.assertNotIn("Analysts weigh in", text)
+
+    def test_quiet_day_makes_no_requests(self):
+        results, hist = self._results(0.8)
+        meta = wm.run(results, {"NVDA": {"kind": "stock"}}, hist, WM_TODAY, self.S,
+                      bench_fn=lambda syms: self.fail("不该拉基准"),
+                      ratings_fn=lambda s: self.fail("不该拉评级"),
+                      news_fn=lambda s: self.fail("不该拉新闻"))
+        self.assertEqual(meta, {"n": 0, "errors": {}})
+        self.assertEqual(wm.report_block(results, meta), [])
+
+    def test_fetch_failures_degrade_to_a_note(self):
+        results, hist = self._results(-6.0)
+
+        def boom(_s):
+            raise RuntimeError("down")
+        meta = wm.run(results, {"NVDA": {"kind": "stock"}}, hist, WM_TODAY, self.S,
+                      bench_fn=boom, ratings_fn=boom, news_fn=boom)
+        self.assertEqual(meta["n"], 1)                # 没有基准也照样按 |涨跌| 触发
+        text = "\n".join(wm.report_block(results, meta))
+        self.assertIn("- **NVDA** -6.0%", text)
+        self.assertIn("(评级、新闻取数失败)", text)
+        self.assertIn("⚠️ 大盘/板块行情取不到", text)
+
+    def test_open_report_places_block_after_alerts(self):
+        r = {"symbol": "NVDA", "error": None, "earnings": "", "prev_state": "UPTREND",
+             "notes": [], "tech": {"close": 150.0, "sma20": 140.0, "gap_pct": -6.0,
+                                   "change_pct": -6.0},
+             "cfg": {"value_zone": None, "options": True}}
+        why = ["## 为什么在动", "", "- **NVDA** -6.0%", ""]
+        text = sc.render_open([r], dict(TestRenderOpenZoneAlert.REGIME),
+                              datetime(2026, 11, 30, 9, 45, tzinfo=sc.ET),
+                              sc.SETTINGS_DEFAULTS, why_lines=why)
+        self.assertLess(text.index("开盘 gap -6.0%"), text.index("## 为什么在动"))
+
+    def test_relevance_filter(self):
+        self.assertTrue(wm.relevant("Alphabet (GOOGL) jumps", "GOOG", ("Alphabet",)))
+        self.assertTrue(wm.relevant("Why GOOG is up", "GOOG", ()))
+        self.assertFalse(wm.relevant("Amazon Trainium3 beats GB300", "GOOG", ("Alphabet", "Google")))
+        self.assertTrue(wm.relevant("Berkshire buys more", "BRK-B", ("Berkshire",)))
+        self.assertFalse(wm.relevant("Metal prices surge", "META", ("Meta",)))   # 词边界
+        now = datetime(2026, 11, 30, 16, 0, tzinfo=sc.timezone.utc)
+        # 发布晚于 now 的 (回放/时钟偏差) 不列
+        self.assertEqual([i["title"] for i in wm.parse_rss(WM_RSS, now)],
+                         ["Nvidia slides as rival chip wins hyperscaler deal"])
+
+    def test_beta_move_skips_ratings_and_news(self):
+        # 跟板块一起跌 4%: 残差小, 只给拆解行, 不发评级/新闻请求
+        stock, bench = _wm_series(today_bench=-0.027, today_idio=0.0)
+        r = {"symbol": "TSM", "tech": {"change_pct": -4.0}, "8k": None}
+        meta = wm.run([r], {"TSM": {"kind": "stock", "peer": "SMH"}},
+                      {"TSM": pd.DataFrame({"Close": stock})}, WM_TODAY, self.S,
+                      bench={"SPY": bench, "SMH": bench},
+                      ratings_fn=lambda s: self.fail("不该拉评级"),
+                      news_fn=lambda s: self.fail("不该拉新闻"))
+        self.assertEqual(meta["n"], 1)
+        text = "\n".join(wm.report_block([r], meta))
+        self.assertIn("主要跟着 SMH 走", text)
+        self.assertNotIn("没有线索", text)
+
+    def test_news_kw_validated(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "w.toml"
+            for bad in ('"Nvidia"', '[]', '[""]'):          # 字符串 / 空列表 / 空串
+                f.write_text(f'[tickers.NVDA]\nnews_kw = {bad}\n', encoding="utf-8")
+                with self.assertRaises(ValueError, msg=bad):
+                    sc.load_config(f)
+            f.write_text('[tickers.NVDA]\nnews_kw = ["Nvidia"]\npeer = "SMH"\n',
+                         encoding="utf-8")
+            _s, t = sc.load_config(f)
+            self.assertEqual((t["NVDA"]["news_kw"], t["NVDA"]["peer"]), (["Nvidia"], "SMH"))
+
+    def test_lookback_skips_nyse_holidays(self):
+        # #47 评审: 11/27 (感恩节次日) 往回 2 个交易日应到 11/25, 不是休市的 11/26
+        fri = date(2026, 11, 27)
+        self.assertEqual(wm.since(fri, holidays=sc.NYSE_HOLIDAYS), date(2026, 11, 25))
+        self.assertEqual(wm.since(fri), date(2026, 11, 26))          # 不给日历 = 只跳周末
+        r = {"8k": {"events": [{"filed": "2026-11-25", "tier": "important", "form": "8-K",
+                                "labels": [("1.01", "重大协议", "important")]}]}}
+        self.assertEqual(len(wm.filing_lines(r, fri, sc.NYSE_HOLIDAYS)), 1)
+        df = pd.DataFrame({"Firm": ["X"], "ToGrade": ["Buy"], "FromGrade": ["Hold"],
+                           "Action": ["up"], "currentPriceTarget": [10.0],
+                           "priorPriceTarget": [0.0]},
+                          index=pd.DatetimeIndex(["2026-11-25 10:00"]))
+        self.assertEqual(len(wm.rating_lines(df, fri, sc.NYSE_HOLIDAYS)), 1)
+        self.assertEqual(wm.rating_lines(df, fri), [])
+
+    def test_empty_benchmark_response_warns(self):
+        # #47 评审: 请求成功但 Yahoo 没给 SPY -> 照样出"取不到"提示, 按 |涨跌| 触发
+        results, hist = self._results(-6.0)
+        meta = wm.run(results, {"NVDA": {"kind": "stock", "peer": "SMH"}}, hist, WM_TODAY,
+                      self.S, bench_fn=lambda syms: {}, ratings_fn=lambda s: None,
+                      news_fn=lambda s: WM_RSS)
+        self.assertIn("SPY", meta["errors"]["bench"])
+        self.assertIn("SMH", meta["errors"]["bench"])
+        text = "\n".join(wm.report_block(results, meta))
+        self.assertIn("⚠️ 大盘/板块行情取不到", text)
+        self.assertIn("- **NVDA** -6.0%", text)
+
+    def test_missing_peer_does_not_fall_back_to_spy(self):
+        # #47 评审: 配了 SMH 但没取到 -> 不拆 (不能拿 SPY 冒充板块), 仍按 |涨跌| 触发
+        stock, bench = _wm_series()
+        w = wm.explain("NVDA", stock, -9.2, "SMH", {"SPY": bench}, self.S)
+        self.assertIsNone(w["ref"])
+        self.assertIsNotNone(w["market"])                 # SPY 当天涨跌照写
+        line = wm._move_line("NVDA", w)
+        self.assertNotIn("β", line)
+        # 没配 peer 的照样对 SPY
+        self.assertEqual(wm.explain("GOOG", stock, -9.2, "", {"SPY": bench}, self.S)["ref_sym"], "SPY")
+
+    def test_news_link_sanitized(self):
+        # #47 评审: 标题里的 ](  不能改写链接目标; 非 http(s) 链接不出链接
+        evil = "Nvidia up](https://evil.example/x) [click"
+        md = wm._md_link(evil, "https://finance.yahoo.com/a.html")
+        self.assertEqual(md, "[Nvidia up］（https://evil.example/x） ［click]"
+                             "(https://finance.yahoo.com/a.html)")
+        self.assertEqual(len(re.findall(r"\]\(", md)), 1)
+        self.assertEqual(wm._md_link("Nvidia", "javascript:alert(1)"), "Nvidia")
+        self.assertEqual(wm._md_link("A", "https://x.com/a(b)"), "[A](https://x.com/a%28b%29)")
+
+    def test_peer_must_be_string(self):
+        self.assertEqual(sc.TICKER_DEFAULTS["peer"], "")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

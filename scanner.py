@@ -64,6 +64,7 @@ import mnav
 import optflow
 import revisions
 import shortside
+import whymove
 
 # ETFs have no earnings calendar — silence yfinance's 404 chatter
 import logging
@@ -136,11 +137,19 @@ TICKER_DEFAULTS = {"kind": "stock", "options": True, "high_beta": False,
                    "short_note": "",
                    # 8-K 提醒里屏蔽的条目号 (filings8k.py), 如 MSTR 每周 BTC 买入
                    # 公告 ["7.01", "8.01"]。元组: 默认值共享, 不能是可变 list
-                   "mute_8k": ()}
+                   "mute_8k": (),
+                   # "为什么在动" 的板块基准 ETF (whymove.py), 如 NVDA = "SMH"; 空 = 只对 SPY
+                   "peer": "",
+                   # "为什么在动" 的新闻过滤: 标题含代码或这些词才列 (Yahoo 个股 RSS 混别家新闻)
+                   "news_kw": ()}
 
 SETTINGS_DEFAULTS = {
     "gap_alert_pct": 1.5,        # open pass: flag |gap| above this
     "move_alert_pct": 2.0,       # open pass: flag |move since prev close|
+    # 为什么在动 (whymove.py): |涨跌| >= why_pct 必出; >= move_alert_pct 且
+    # 相对基准的残差 >= why_resid_z 个σ 也出
+    "why_pct": 3.0,
+    "why_resid_z": 2.5,
     "volume_surge": 1.5,         # x 20d avg volume = "放量"
     "near_zone_pct": 5.0,        # within this % above zone top = NEAR_ZONE
     "earnings_alert_days": 2,    # open pass: flag earnings within N days
@@ -418,6 +427,13 @@ def load_config(path: Path = CONFIG_FILE) -> tuple[dict, dict]:
                 continue                      # 下面单独校验 (都可为 None,
                                               # zone_asof 还收裸 date)
             default = TICKER_DEFAULTS[k]
+            if k == "news_kw":
+                # 空列表也不行 (#47 评审: all() 对空列表为真); 不想配就别写这个键
+                if not (isinstance(v, (list, tuple)) and v
+                        and all(isinstance(x, str) and x for x in v)):
+                    raise ValueError(f"[tickers.{sym}] news_kw 必须是非空字符串列表, "
+                                     f'如 ["Nvidia"], 得到 {v!r}')
+                continue
             if k == "mute_8k":
                 # 拼错的条目号 ("7.1") 不报错就等于没屏蔽 —— 每周刷屏照旧
                 ok = (isinstance(v, (list, tuple))
@@ -429,7 +445,7 @@ def load_config(path: Path = CONFIG_FILE) -> tuple[dict, dict]:
                 continue
             if isinstance(default, bool):     # options / high_beta
                 ok = isinstance(v, bool)
-            elif isinstance(default, str):    # kind / notes
+            elif isinstance(default, str):    # kind / notes / peer
                 ok = isinstance(v, str)
             else:                             # two_x: 默认 None
                 ok = v is None or isinstance(v, str)
@@ -4494,7 +4510,7 @@ def events_block(results, tickers, today: date) -> list[str]:
 def render_close(results, regime, ivdf, now_et, insider_meta=None,
                  revisions_meta=None, mnav_meta=None, shortside_meta=None,
                  btcratio_meta=None, k8_meta=None, events_lines=None,
-                 optflow_lines=None) -> str:
+                 optflow_lines=None, why_lines=None) -> str:
     d = now_et.strftime("%Y-%m-%d")
     lines = [f"# 左右侧 watchlist 扫描 — {d} 尾盘 "
              f"({now_et:%H:%M} ET)", ""]
@@ -4543,6 +4559,8 @@ def render_close(results, regime, ivdf, now_et, insider_meta=None,
         "≥2个✓且有真实回调前提才算确认。价值区: 上方+X% = 现价高于接货带"
         "上沿X%(等回落), 区内 = 可接货, 破下沿 = 检查论点。",
         ""]
+    # 概览表里 Δ% 大的那几只, 紧接着给线索
+    lines += why_lines or []
     lines += optflow_lines or []
     lines += events_lines or []
     lines += insider_block(results, insider_meta)
@@ -4739,7 +4757,7 @@ def open_alerts(results, now_et, s: dict) -> list[tuple[str, str, str]]:
 
 def render_open(results, regime, now_et, s: dict, insider_meta=None,
                 revisions_meta=None, mnav_meta=None, shortside_meta=None,
-                btcratio_meta=None, k8_meta=None) -> str:
+                btcratio_meta=None, k8_meta=None, why_lines=None) -> str:
     d = now_et.strftime("%Y-%m-%d")
     lines = [f"# 开盘异动 — {d} ({now_et:%H:%M} ET)", ""]
     lines += cta_block(regime)
@@ -4752,6 +4770,9 @@ def render_open(results, regime, now_et, s: dict, insider_meta=None,
     lines += alerts or [("- 无异动 (gap/波动/价值区/财报/内部人买入 均未触发)"
                          if insider_meta is not None else
                          "- 无异动 (gap/波动/价值区/财报 均未触发)")]
+    # 为什么在动紧跟异动列表: gap/波动那几行的线索
+    if why_lines:
+        lines += [""] + why_lines[:-1]
     # 8-K 紧跟异动列表单独成节: 近 7 天每天都可能有 ⚪, 混进异动列表"无异动"就
     # 永远不出了; 盘前受理的 (约三成) 只有开盘报告能第一时间接上
     k8 = k8_block(results, k8_meta)
@@ -5321,6 +5342,8 @@ def main() -> int:
                     help="skip FINRA short interest + IBKR borrow-fee fetch")
     ap.add_argument("--no-btcratio", action="store_true",
                     help="skip stock/BTC ratio fetch ([btcratio.*] in watchlist.toml)")
+    ap.add_argument("--no-why", action="store_true",
+                    help="skip 为什么在动 (whymove.py: β 拆解 + 申报/评级/新闻线索)")
     ap.add_argument("--no-optflow", action="store_true",
                     help="skip per-ticker option-flow summary (all expiries' volume; optflow.py)")
     ap.add_argument("--no-events", action="store_true",
@@ -5429,6 +5452,18 @@ def main() -> int:
               + ("" if k8_meta.get("enabled")
                  else f" (未启用: {k8_meta.get('reason')})"))
 
+    # 为什么在动: 要在 8-K 之后 (复用近两天的申报), 只对触发的票发请求
+    why_lines = None
+    if not getattr(args, "no_why", False):   # 测试里手搓的 Namespace 没这个键
+        try:
+            why_meta = whymove.run(results, tickers, hist, now_et.date(), settings,
+                                   holidays=NYSE_HOLIDAYS)
+        except Exception as e:      # noqa: BLE001
+            why_meta = {"n": 0, "errors": {"bench": f"模块异常 {type(e).__name__}: {e}"}}
+        why_lines = whymove.report_block(results, why_meta)
+        print(f"  why: {why_meta['n']} 只触发"
+              + (f" (失败: {why_meta['errors']})" if why_meta["errors"] else ""))
+
     # 分析师预期修正: 两个模式都拉 (报告都有这一段), 只有个股 (ETF/指数没有)
     revisions_meta = None
     if not args.no_revisions:
@@ -5532,11 +5567,11 @@ def main() -> int:
                         else events_block(results, tickers, now_et.date()))
         report = render_close(results, regime, ivdf, now_et, insider_meta,
                               revisions_meta, mnav_meta, shortside_meta, btcratio_meta,
-                              k8_meta, events_lines, optflow_lines)
+                              k8_meta, events_lines, optflow_lines, why_lines)
     else:
         report = render_open(results, regime, now_et, settings, insider_meta,
                              revisions_meta, mnav_meta, shortside_meta, btcratio_meta,
-                             k8_meta)
+                             k8_meta, why_lines)
 
     REPORTS.mkdir(exist_ok=True)
     report_path.write_text(report + "\n", encoding="utf-8")
