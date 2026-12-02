@@ -24,6 +24,25 @@ import pandas as pd
 import insider as ins
 import revisions as rv
 import scanner as sc
+import cta_state
+
+
+# scanner.main() 每次都会走 attach_cta → cta_state.fetch_closes (yfinance 真去 Yahoo 拉
+# QQQ/SPY 全历史, 每次约 1s)。整个测试模块换成离线桩: 测试不联网, main() 拿到的是
+# 「CTA 取不到」那条路径。要测 CTA 计算的测试自己传 fetch=。
+def _cta_fetch_offline(symbols):
+    raise RuntimeError("测试里不联网 (cta_state.fetch_closes 已被 test_signals 换成桩)")
+
+
+_CTA_FETCH_REAL = cta_state.fetch_closes
+
+
+def setUpModule():
+    cta_state.fetch_closes = _cta_fetch_offline
+
+
+def tearDownModule():
+    cta_state.fetch_closes = _CTA_FETCH_REAL
 
 
 def series(vals):
@@ -5401,7 +5420,7 @@ class TestInsiderEvening(unittest.TestCase):
         self.assertEqual(self.sent, [("2026-10-05-insider.md",
                                       "[watchlist] 2026-10-05 晚间 SEC — 8-K🟠 HOOD")])
         text = (self.reports / "2026-10-05-insider.md").read_text(encoding="utf-8")
-        self.assertTrue(text.startswith("# 重大事件 8-K / 增发 — 2026-10-05 晚间"))
+        self.assertTrue(text.startswith("# 重大事件 8-K / 增发 / 13D — 2026-10-05 晚间"))
         self.assertIn("- 🟠 🆕 **HOOD** 8-K: 1.01 签订重大协议", text)
         # ⚪ 不进晚间邮件, 也不记已报过 —— 明早开盘报告带 🆕 出
         self.assertNotIn("**SOFI**", text)
@@ -8650,7 +8669,7 @@ class TestScanner8k(unittest.TestCase):
             "CCC": {"error": "取数失败: URLError: x"}})
         lines = sc.k8_block(res, {"enabled": True})
         body = "\n".join(lines)
-        self.assertEqual(lines[0], "## 重大事件 8-K / 增发 (近 7 天)")
+        self.assertEqual(lines[0], "## 重大事件 8-K / 增发 / 13D (近 7 天)")
         order = [l for l in lines if l.startswith("- 🔴") or l.startswith("- 🟠")
                  or l.startswith("- ⚪")]
         self.assertEqual([l.split("**")[1] for l in order], ["BBB", "AAA", "AAA"])
@@ -8779,7 +8798,7 @@ class TestFilings8kMain(unittest.TestCase):
             with self._scheduled(mode, hm):
                 self.assertEqual(self._main("--mode", mode), 0)
             md = next(self.reports.glob(f"*-{mode}.md")).read_text(encoding="utf-8")
-            self.assertIn("## 重大事件 8-K / 增发 (近 7 天)", md)
+            self.assertIn("## 重大事件 8-K / 增发 / 13D (近 7 天)", md)
             self.assertIn("**SOFI** 8-K: 1.01 签订重大协议", md)
         self.assertIn("k-9", self._seen())
 
@@ -10584,6 +10603,571 @@ class TestOptflowSameDayVolume(unittest.TestCase):
         h = _of_hist(12, method="v1")
         self.assertEqual(len(of_.history_rows(h, "XYZ", "2026-12-31")), 0)
         self.assertEqual(of_.METHOD, "v2")
+
+
+# --------------------------------------------------------------------------
+# Schedule 13D (sched13d.py) —— 样本是 SEC 上的真实申报 (testdata/13d/), 日期 / 股数 /
+# 价格逐条对过原文
+# --------------------------------------------------------------------------
+import sched13d as sd  # noqa: E402
+
+D13_DIR = Path(__file__).resolve().parent / "testdata" / "13d"
+COHR_CIK, RKLB_CIK, BRK_CIK, KO_CIK = 820318, 1819994, 1067983, 21344
+
+
+def _d13(name, cik=None):
+    info = sd.parse_xml((D13_DIR / name).read_bytes())
+    return info, sd.summarize(info, cik if cik is not None else info["issuer_cik"])
+
+
+class TestSched13D(unittest.TestCase):
+
+    def test_parse_cover_fields(self):
+        info, _ = _d13("COHR_2026-02-11.xml")
+        self.assertEqual((info["form"], info["amendment"], info["event_date"], info["issuer_cik"]),
+                         ("SCHEDULE 13D/A", 6, "2026-02-09", COHR_CIK))
+        self.assertEqual(info["persons"], [{"name": "BCPE Watson (DE) BML, LP",
+                                            "shares": 0.0, "pct": 0.0}])
+
+    def test_block_sale_exit(self):
+        # Bain 2/9 以 $235.58 大宗卖出 9,437,238 股, 合计 $2,223,224,528.04, 持股降到 0
+        _, s = _d13("COHR_2026-02-11.xml")
+        self.assertEqual((s["tier"], s["label"]), ("important", "大股东清仓 / 降到 5% 以下"))
+        self.assertIn("持 0 股 (0%), 事件日 2026-02-09", s["detail"])
+        self.assertIn("02-09 大宗卖出 9,437,238 股 @ $235.58 (≈$22.23 亿)", s["detail"])
+        self.assertIn("拟分给合伙人用于慈善捐赠 338,608 股", s["detail"])
+
+    def test_conversion_lists_every_source_class(self):
+        # 11/24: 20,977 股 B-1 + 33,135 股 B-2 优先股 -> 7,592,307 股普通股, 当天大宗卖出
+        # 7,500,000 @ $143.37, 剩下 92,307 股拟分给合伙人 (7,592,307 - 7,500,000)
+        _, s = _d13("COHR_2025-11-24.xml")
+        self.assertEqual(s["label"], "大股东减持")
+        self.assertIn("11-24 转换 20,977 股 Series B-1 可转换优先股 + 33,135 股 Series B-2 "
+                      "可转换优先股 → 7,592,307 股 普通股", s["detail"])
+        self.assertIn("11-24 大宗卖出 7,500,000 股 @ $143.37 (≈$10.75 亿)", s["detail"])
+        self.assertIn("92,307 股", s["detail"])
+        self.assertNotIn("in accordance", s["detail"])
+
+    def test_sell_to_cover_aggregate_with_checked_vwap(self):
+        # 合计 18,857 股 = 5 笔 (1,349 + 951 + 3,465 + 11,010 + 2,082), 加权均价 $69.59;
+        # 合计句和第一笔只隔冒号 —— 不能把第一笔的 $66.8288 当成均价
+        _, s = _d13("RKLB_2026-03-30.xml")
+        self.assertEqual(s["label"], "大股东签 10b5-1 卖出计划")
+        self.assertIn("03-27 签 10b5-1 卖出计划, 最多 5,000,000 股, 2026-07-08 到期", s["detail"])
+        self.assertIn("03-02 卖出 18,857 股 @ 均价 $69.59", s["detail"])
+        self.assertIn("RSU 归属代扣税 (sell-to-cover), 5 笔", s["detail"])
+        self.assertNotIn("66.83", s["detail"])
+        acts = sd.actions(sd.parse_xml((D13_DIR / "RKLB_2026-03-30.xml").read_bytes())["tx"])
+        sale = next(a for a in acts if a["kind"] == "sell")
+        self.assertAlmostEqual(sale["price"], (1349 * 66.8288 + 951 * 67.9207 + 3465 * 69.1034
+                                               + 11010 * 70.0313 + 2082 * 70.6170) / 18857)
+
+    def test_repurchase_agreement_is_holders_sale(self):
+        # #49 评审: KO 样本 —— Coke Consolidated 向 KO 子公司 (Seller) 回购全部 18,835,460 股,
+        # 总价 $2,392,103,420。按被持有方 (317540) 看, 申报人这边是协议卖出、清仓
+        info, s = _d13("KO_2025-11-10.xml", 317540)
+        self.assertEqual((s["tier"], s["label"]), ("important", "大股东清仓 / 降到 5% 以下"))
+        self.assertIn("11-07 协议卖出 18,835,460 股, 总价 $23.92 亿 (折合 $127.00/股)", s["detail"])
+        a = sd.actions("On May 1, 2026, the Reporting Person agreed to purchase from the Issuer "
+                       "1,000 shares for an aggregate purchase price of $50,000.")[0]
+        self.assertEqual((a["kind"], a["shares"], a["total"], a["price"]), ("buy", 1000, 50000.0, 50.0))
+
+    def test_total_without_per_share_price_is_shown(self):
+        # #49 评审: 只有合计金额也照写
+        a = sd.actions("On March 2, 2026, X sold 100 shares for an aggregate amount of $1,000.")[0]
+        self.assertEqual((a["price"], a["total"]), (None, 1000.0))
+        self.assertEqual(sd.action_text(a), "03-02 卖出 100 股, 合计 $1,000")
+
+    def test_direct_per_share_price(self):
+        # #49 评审: "at $10.00 per share" 和 "price of $10.00" 一样明确
+        a = sd.actions("On March 2, 2026, the Reporting Person sold 100 shares of Common Stock "
+                       "at $10.00 per share.")[0]
+        self.assertEqual((a["date"], a["shares"], a["price"], a["vwap"]), ("2026-03-02", 100, 10.0, False))
+        a = sd.actions("On March 2, 2026, X sold 1,000 shares at a weighted average of "
+                       "$12.50 per share.")[0]
+        self.assertEqual((a["price"], a["vwap"]), (12.5, True))
+        self.assertIn("@ $10.00", sd.action_text(sd.actions(
+            "On March 2, 2026, X sold 100 shares at $10.00 per share.")[0]))
+
+    def test_aggregate_without_matching_legs_has_no_price(self):
+        text = ("During the past sixty days, X sold an aggregate of 1,000 shares of Common Stock "
+                "as follows: On March 2, 2026, X sold 600 shares at a weighted average price of "
+                "$10.00. On March 3, 2026, X sold 300 shares at a weighted average price of $11.00.")
+        sale = next(a for a in sd.actions(text) if a["kind"] == "sell")
+        self.assertEqual((sale["shares"], sale["price"]), (1000, None))     # 600+300 ≠ 1000
+
+    def test_plan_dates_from_following_sentence(self):
+        _, s = _d13("RKLB_2025-06-17.xml")
+        self.assertIn("06-13 签 10b5-1 卖出计划, 最多 5,000,000 股, 09-15 起可卖, 2025-12-17 到期",
+                      s["detail"])
+
+    def test_gift_total_counts_each_recipient(self):
+        # 900 万股给 Susan Thompson Buffett 基金会 + 100 万股给另外三家各一份 = 1,200 万股,
+        # 正好是当天 8,000 股 A 转出的 B 股数
+        _, s = _d13("BRK-B_2026-07-15.xml")
+        self.assertEqual((s["tier"], s["label"]), ("headline", "大股东捐赠"))
+        # 13D 报的是 A 股 —— 写明, 不然 188,290 看着像 B 股
+        self.assertIn("Warren E. Buffett 持 188,290 股 Class A 普通股 (38.2%)", s["detail"])
+        self.assertIn("07-14 转换 8,000 股 Class A 普通股 → 12,000,000 股 Class B 普通股", s["detail"])
+        self.assertIn("07-14 捐赠 12,000,000 股 (无对价)", s["detail"])
+        self.assertEqual(sd._recipients("to each of the Sherwood Foundation, the Howard G. "
+                                        "Buffett Foundation and the NoVo Foundation."), 3)
+
+    def test_fund_distribution_range_and_boilerplate(self):
+        # Khosla: 1/10~2/4 共 7 次分给 LP, 合计 1,150 万股; Item 4 是套话, 不算表态
+        info, s = _d13("RKLB_2025-02-18.xml")
+        self.assertEqual((s["tier"], s["label"]), ("headline", "基金实物分配给出资人"))
+        self.assertIn("01-10~02-04 实物分配给出资人 11,500,000 股", s["detail"])
+        self.assertIsNone(sd.activist(info["purpose"]))
+
+    def test_company_as_filer_is_not_listed(self):
+        # KO 申报的是它持有的 Coca-Cola Consolidated —— 不是 KO 的大股东
+        info, s = _d13("KO_2025-11-10.xml", KO_CIK)
+        self.assertEqual(info["issuer"], "Coca-Cola Consolidated, Inc.")
+        self.assertIsNone(s)
+
+    def test_activist_needs_affirmative_sentence(self):
+        self.assertEqual(sd.activist("On May 1, 2026, the Reporting Persons delivered a letter "
+                                     "to the Board urging a review of strategic alternatives."),
+                         "letter to the Board")
+        self.assertIsNotNone(sd.activist("The Reporting Persons intend to nominate two "
+                                         "director candidates at the 2027 annual meeting."))
+        self.assertIsNone(sd.activist("The Reporting Persons do not currently have any plans or "
+                                      "proposals relating to a proxy contest or board representation."))
+
+    def test_xml_url(self):
+        self.assertEqual(sd.xml_url("https://www.sec.gov/Archives/edgar/data/1/0001/"
+                                    "xslSCHEDULE_13D_X02/primary_doc.xml"),
+                         "https://www.sec.gov/Archives/edgar/data/1/0001/primary_doc.xml")
+
+
+class TestSched13DEvents(unittest.TestCase):
+    TODAY = date(2026, 2, 12)
+
+    def _client(self, doc, cik=COHR_CIK, form="SCHEDULE 13D/A"):
+        subs = _subs8k(cik, [("0001-26-000001", "2026-02-11", form, "",
+                              "2026-02-11T16:30:00.000Z", "xslSCHEDULE_13D_X02/primary_doc.xml")])
+        docs = {"primary_doc.xml": doc} if doc is not None else {}
+        return _FakeSec(subs, docs, tickers={"0": {"ticker": "COHR", "cik_str": cik}})
+
+    def test_event_shape_and_cache(self):
+        c = self._client((D13_DIR / "COHR_2026-02-11.xml").read_bytes())
+        cache = {}
+        evs, st = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache=cache)
+        self.assertEqual(len(evs), 1)
+        e = evs[0]
+        self.assertEqual((e["src"], e["form"], e["tier"], e["amend"], e["pending"]),
+                         ("13d", "13D/A", "important", False, False))
+        self.assertTrue(c.urls[-1].endswith("/000126000001/primary_doc.xml"))   # 原始 XML
+        self.assertIn("xslSCHEDULE_13D_X02", e["url"])                           # 链接给渲染页
+        line = k8.event_line("COHR", e, new=True)
+        self.assertTrue(line.startswith("- 🟠 🆕 **COHR** 13D/A: 大股东清仓 / 降到 5% 以下"), line)
+        self.assertIn("@ $235.58", line)
+        n = c.requests
+        k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache=cache)
+        self.assertEqual(c.requests, n + 1)          # 只多 submissions, XML 走缓存
+        self.assertEqual(sc._sec_kind(e), "13D")
+
+    def test_filer_side_13d_skipped_and_cached(self):
+        c = self._client((D13_DIR / "KO_2025-11-10.xml").read_bytes(), cik=KO_CIK)
+        cache = {}
+        evs, _ = k8.events_for(c, KO_CIK, self.TODAY, {}, [40], d13_cache=cache)
+        self.assertEqual(evs, [])
+        self.assertEqual(next(iter(cache.values()))["doc"]["issuer_cik"], 317540)
+
+    def test_cache_is_subject_independent(self):
+        # #49 评审: 同一份申报先在申报人 (KO) 那里看到、再在被持有方那里看到 ——
+        # 缓存不能把"对 KO 跳过"的结论带给被持有方
+        raw = (D13_DIR / "KO_2025-11-10.xml").read_bytes()
+        cache = {}
+        k8.events_for(self._client(raw, cik=KO_CIK), KO_CIK, self.TODAY, {}, [40], d13_cache=cache)
+        c2 = self._client(raw, cik=317540)
+        evs, _ = k8.events_for(c2, 317540, self.TODAY, {}, [40], d13_cache=cache)
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(c2.requests, 1)                 # 只有 submissions, XML 走缓存
+        self.assertIn("THE COCA-COLA COMPANY", evs[0]["snippet"])
+
+    def test_13d_has_its_own_fetch_budget(self):
+        # #49 评审: 13D 不能用掉 8-K 正文 / 增发封面的预算
+        c = self._client((D13_DIR / "COHR_2026-02-11.xml").read_bytes())
+        budget, d13b = [0], [1]
+        evs, st = k8.events_for(c, COHR_CIK, self.TODAY, {}, budget, d13_cache={}, d13_budget=d13b)
+        self.assertEqual((budget, d13b, evs[0]["tier"]), ([0], [0], "important"))
+        evs, st = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache={}, d13_budget=[0])
+        self.assertEqual((evs[0]["pending"], st["missing"], st["missing_13d"]), (True, 0, 1))
+
+    def test_missing_xml_is_pending_headline(self):
+        c = self._client(None)
+        c.get = lambda url: (_ for _ in ()).throw(_urlerr.URLError("timeout"))
+        evs, st = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache={})
+        # #49 评审: 13D 没拉到单独计数, 不算进 8-K 正文 / 封面
+        self.assertEqual((evs[0]["tier"], evs[0]["pending"], st["missing"], st["missing_13d"]),
+                         ("headline", True, 0, 1))
+        lines = sc.k8_status_lines([{"symbol": "COHR", "8k": {"events": evs, **st}}],
+                                   {"enabled": True})
+        self.assertEqual(lines, ["- ⚠️ 13D 原文没拉全: COHR — 先按 ⚪ 列, 下次扫描补齐"])
+
+    def test_13d_failures_do_not_trip_8k_breaker(self):
+        # #49 评审: 连续 3 份 13D 取数失败不能让这只票被判 "SEC 挂了"、丢掉 8-K
+        subs = _subs8k(COHR_CIK, [(f"0001-26-00000{i}", "2026-02-11", "SCHEDULE 13D/A", "",
+                                   "2026-02-11T16:30:00.000Z", f"xsl/primary_{i}.xml")
+                                  for i in range(4)]
+                       + [("0001-26-000009", "2026-02-10", "8-K", "5.02",
+                           "2026-02-10T16:30:00.000Z", "k.htm")])
+        docs = {"k.htm": _doc8k(("5.02", "Departure of Directors", "On February 9, 2026, a "
+                                 "director resigned from the Board."))}
+        c = _FakeSec(subs, docs, tickers={"0": {"ticker": "COHR", "cik_str": COHR_CIK}})
+        real_get = c.get
+
+        def get(url):
+            if "primary_" in url:
+                c.requests += 1
+                raise _urlerr.URLError("timeout")
+            return real_get(url)
+        c.get = get
+        evs, st = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache={})
+        self.assertEqual(st["missing_13d"], 4)
+        k8_ev = [e for e in evs if e.get("src") != "13d"]
+        self.assertEqual(len(k8_ev), 1)
+        self.assertFalse(k8_ev[0]["body_missing"])
+
+    def test_bad_xml_does_not_break_symbol(self):
+        c = self._client(b"<not xml")
+        cache = {}
+        evs, st = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache=cache)
+        self.assertIn("原文解析失败", evs[0]["snippet"])
+        # Copilot 第四轮: 解析失败 (SEC 回错误页) 不缓存、标 pending, 下次重拉
+        self.assertEqual((cache, evs[0]["pending"], st["missing_13d"]), ({}, True, 1))
+        c.docs["primary_doc.xml"] = (D13_DIR / "COHR_2026-02-11.xml").read_bytes()
+        evs, _ = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40], d13_cache=cache)
+        self.assertEqual((evs[0]["tier"], evs[0]["pending"]), ("important", False))
+
+    def test_disabled_without_cache(self):
+        c = self._client((D13_DIR / "COHR_2026-02-11.xml").read_bytes())
+        evs, _ = k8.events_for(c, COHR_CIK, self.TODAY, {}, [40])
+        self.assertEqual(evs, [])
+
+    def test_alert_reason_and_hits(self):
+        e = k8.d13_event("SCHEDULE 13D/A", "a1", "2026-02-11", "", "u",
+                         {"tier": "important", "label": "大股东减持", "detail": "x"})
+        res = [{"symbol": "COHR", "8k": {"events": [e], "new": [e]}}]
+        self.assertEqual(sc.k8_alert_hits(res), {("13D", "important"): ["COHR"]})
+
+
+# 为什么在动 (whymove.py)
+# --------------------------------------------------------------------------
+import whymove as wm  # noqa: E402
+
+WM_TODAY = date(2026, 11, 30)
+WM_RSS = b"""<?xml version="1.0"?><rss><channel><title>Yahoo! Finance: NVDA News</title>
+<item><title>Nvidia slides as rival chip wins hyperscaler deal</title>
+<link>https://finance.yahoo.com/news/a.html</link><pubDate>Mon, 30 Nov 2026 15:10:00 +0000</pubDate></item>
+<item><title>Older story</title><link>https://finance.yahoo.com/news/b.html</link>
+<pubDate>Fri, 27 Nov 2026 10:00:00 +0000</pubDate></item>
+<item><title>Analysts weigh in</title><link>https://finance.yahoo.com/news/c.html</link>
+<pubDate>Mon, 30 Nov 2026 18:00:00 +0000</pubDate></item>
+</channel></rss>"""
+
+
+def _wm_series(beta=1.5, today_bench=-0.02, today_idio=-0.05, n=200, seed=7,
+               end=WM_TODAY):
+    """基准 + 个股收盘: 过去 n-1 天个股 = β×基准 + 小噪声, 今天加一笔自身冲击。"""
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range(end=pd.Timestamp(end), periods=n)
+    rb = rng.normal(0, 0.01, n)
+    rs = beta * rb + rng.normal(0, 0.005, n)
+    rb[-1], rs[-1] = today_bench, beta * today_bench + today_idio
+    bench = pd.Series(100 * np.cumprod(1 + rb), index=idx)
+    stock = pd.Series(50 * np.cumprod(1 + rs), index=idx)
+    return stock, bench
+
+
+class TestWhyMove(unittest.TestCase):
+    S = {**sc.SETTINGS_DEFAULTS}
+
+    def test_beta_resid_splits_market_and_own(self):
+        stock, bench = _wm_series()
+        d = wm.beta_resid(stock, bench)
+        self.assertAlmostEqual(d["beta"], 1.5, delta=0.15)
+        self.assertAlmostEqual(d["rb"], -2.0, places=6)
+        self.assertAlmostEqual(d["resid"], -5.0, delta=0.4)
+        self.assertLess(d["z"], -5)                       # 残差σ ≈ 0.5%
+        # 最后一根日期对不上 (基准今天还没数) -> 不硬算
+        self.assertIsNone(wm.beta_resid(stock, bench.iloc[:-1]))
+        self.assertIsNone(wm.beta_resid(stock.iloc[-30:], bench.iloc[-30:]))
+
+    def test_trigger_rules(self):
+        s = self.S
+        self.assertTrue(wm.triggered(-3.0, None, s))             # 大于 why_pct 必出
+        self.assertTrue(wm.triggered(2.2, 2.6, s))               # 不大但很"自身"
+        self.assertFalse(wm.triggered(2.2, 1.0, s))              # 跟大盘走的 2%
+        self.assertFalse(wm.triggered(1.5, 4.0, s))              # 不到 move_alert_pct
+        self.assertEqual(wm.verdict(0.4, "SMH"), "主要跟着 SMH 走")
+        self.assertEqual(wm.verdict(-3.1, "SPY"), "主要是自身")
+
+    def test_rating_lines_keep_informative_rows(self):
+        df = pd.DataFrame(
+            {"Firm": ["StoneX", "Rosenblatt", "Baird", "Old Co"],
+             "ToGrade": ["Buy", "Buy", "Neutral", "Sell"],
+             "FromGrade": ["Hold", "Buy", "Neutral", "Hold"],
+             "Action": ["up", "main", "main", "down"],
+             "currentPriceTarget": [270.0, 300.0, 180.0, 90.0],
+             "priorPriceTarget": [0.0, 300.0, 200.0, 120.0]},
+            index=pd.DatetimeIndex(["2026-11-30 13:43", "2026-11-30 12:24",
+                                    "2026-11-27 16:33", "2026-11-20 10:00"]))
+        lines = wm.rating_lines(df, WM_TODAY)
+        self.assertEqual(lines, ["11-30 StoneX 上调 Hold→Buy, 目标 $270",
+                                 "11-27 Baird 维持 Neutral, 目标 $200→$180"])
+        self.assertEqual(wm.rating_lines(None, WM_TODAY), [])
+
+    def test_parse_rss_recent_first(self):
+        now = datetime(2026, 11, 30, 21, 0, tzinfo=sc.timezone.utc)
+        items = wm.parse_rss(WM_RSS, now)
+        self.assertEqual([i["title"] for i in items],
+                         ["Analysts weigh in", "Nvidia slides as rival chip wins hyperscaler deal"])
+
+    def _results(self, chg):
+        stock, _ = _wm_series(today_idio=chg / 100 - 1.5 * -0.02)
+        r = {"symbol": "NVDA", "tech": {"change_pct": chg},
+             "8k": {"events": [
+                 {"filed": "2026-11-30", "tier": "important", "form": "8-K",
+                  "labels": [("5.02", "高管/董事变动", "important")]},
+                 {"filed": "2026-11-20", "tier": "important", "form": "8-K",
+                  "labels": [("1.01", "重大协议", "important")]}]}}
+        return [r], {"NVDA": pd.DataFrame({"Close": stock})}
+
+    def test_run_attaches_clues_and_renders(self):
+        results, hist = self._results(-9.2)
+        _, bench = _wm_series()
+        calls = []
+        meta = wm.run(results, {"NVDA": {"kind": "stock", "peer": "SMH",
+                                         "news_kw": ("Nvidia",)}}, hist,
+                      WM_TODAY, self.S, bench={"SPY": bench, "SMH": bench},
+                      now=datetime(2026, 11, 30, 21, 0, tzinfo=sc.timezone.utc),
+                      ratings_fn=lambda s: calls.append(s) or None,
+                      news_fn=lambda s: WM_RSS)
+        self.assertEqual((meta["n"], calls), (1, ["NVDA"]))
+        w = results[0]["why"]
+        self.assertEqual(w["ref_sym"], "SMH")
+        self.assertEqual(w["filings"], ["🟠 8-K 5.02 高管/董事变动 (11-30)"])   # 11-20 太早
+        text = "\n".join(wm.report_block(results, meta))
+        self.assertIn("## 为什么在动", text)
+        self.assertIn("- **NVDA** -9.2% (SPY -2.0%; SMH -2.0%; 对 SMH β 1.5", text)
+        self.assertIn("主要是自身", text)
+        # 标题不提 Nvidia/NVDA 的 ("Analysts weigh in") 不列
+        self.assertIn("  - 新闻 11-30 15:10Z: [Nvidia slides", text)
+        self.assertNotIn("Analysts weigh in", text)
+
+    def test_quiet_day_makes_no_requests(self):
+        results, hist = self._results(0.8)
+        meta = wm.run(results, {"NVDA": {"kind": "stock"}}, hist, WM_TODAY, self.S,
+                      bench_fn=lambda syms: self.fail("不该拉基准"),
+                      ratings_fn=lambda s: self.fail("不该拉评级"),
+                      news_fn=lambda s: self.fail("不该拉新闻"))
+        self.assertEqual(meta, {"n": 0, "errors": {}})
+        self.assertEqual(wm.report_block(results, meta), [])
+
+    def test_fetch_failures_degrade_to_a_note(self):
+        results, hist = self._results(-6.0)
+
+        def boom(_s):
+            raise RuntimeError("down")
+        meta = wm.run(results, {"NVDA": {"kind": "stock"}}, hist, WM_TODAY, self.S,
+                      bench_fn=boom, ratings_fn=boom, news_fn=boom)
+        self.assertEqual(meta["n"], 1)                # 没有基准也照样按 |涨跌| 触发
+        text = "\n".join(wm.report_block(results, meta))
+        self.assertIn("- **NVDA** -6.0%", text)
+        self.assertIn("(评级、新闻取数失败)", text)
+        self.assertIn("⚠️ 大盘/板块行情取不到", text)
+
+    def test_open_report_places_block_after_alerts(self):
+        r = {"symbol": "NVDA", "error": None, "earnings": "", "prev_state": "UPTREND",
+             "notes": [], "tech": {"close": 150.0, "sma20": 140.0, "gap_pct": -6.0,
+                                   "change_pct": -6.0},
+             "cfg": {"value_zone": None, "options": True}}
+        why = ["## 为什么在动", "", "- **NVDA** -6.0%", ""]
+        text = sc.render_open([r], dict(TestRenderOpenZoneAlert.REGIME),
+                              datetime(2026, 11, 30, 9, 45, tzinfo=sc.ET),
+                              sc.SETTINGS_DEFAULTS, why_lines=why)
+        self.assertLess(text.index("开盘 gap -6.0%"), text.index("## 为什么在动"))
+
+    def test_relevance_filter(self):
+        self.assertTrue(wm.relevant("Alphabet (GOOGL) jumps", "GOOG", ("Alphabet",)))
+        self.assertTrue(wm.relevant("Why GOOG is up", "GOOG", ()))
+        self.assertFalse(wm.relevant("Amazon Trainium3 beats GB300", "GOOG", ("Alphabet", "Google")))
+        self.assertTrue(wm.relevant("Berkshire buys more", "BRK-B", ("Berkshire",)))
+        self.assertFalse(wm.relevant("Metal prices surge", "META", ("Meta",)))   # 词边界
+        now = datetime(2026, 11, 30, 16, 0, tzinfo=sc.timezone.utc)
+        # 发布晚于 now 的 (回放/时钟偏差) 不列
+        self.assertEqual([i["title"] for i in wm.parse_rss(WM_RSS, now)],
+                         ["Nvidia slides as rival chip wins hyperscaler deal"])
+
+    def test_beta_move_skips_ratings_and_news(self):
+        # 跟板块一起跌 4%: 残差小, 只给拆解行, 不发评级/新闻请求
+        stock, bench = _wm_series(today_bench=-0.027, today_idio=0.0)
+        r = {"symbol": "TSM", "tech": {"change_pct": -4.0}, "8k": None}
+        meta = wm.run([r], {"TSM": {"kind": "stock", "peer": "SMH"}},
+                      {"TSM": pd.DataFrame({"Close": stock})}, WM_TODAY, self.S,
+                      bench={"SPY": bench, "SMH": bench},
+                      ratings_fn=lambda s: self.fail("不该拉评级"),
+                      news_fn=lambda s: self.fail("不该拉新闻"))
+        self.assertEqual(meta["n"], 1)
+        text = "\n".join(wm.report_block([r], meta))
+        self.assertIn("主要跟着 SMH 走", text)
+        self.assertNotIn("没有线索", text)
+
+    def test_news_kw_validated(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "w.toml"
+            for bad in ('"Nvidia"', '[]', '[""]'):          # 字符串 / 空列表 / 空串
+                f.write_text(f'[tickers.NVDA]\nnews_kw = {bad}\n', encoding="utf-8")
+                with self.assertRaises(ValueError, msg=bad):
+                    sc.load_config(f)
+            f.write_text('[tickers.NVDA]\nnews_kw = ["Nvidia"]\npeer = "SMH"\n',
+                         encoding="utf-8")
+            _s, t = sc.load_config(f)
+            self.assertEqual((t["NVDA"]["news_kw"], t["NVDA"]["peer"]), (["Nvidia"], "SMH"))
+
+    def test_lookback_skips_nyse_holidays(self):
+        # #47 评审: 11/27 (感恩节次日) 往回 2 个交易日应到 11/25, 不是休市的 11/26
+        fri = date(2026, 11, 27)
+        self.assertEqual(wm.since(fri, holidays=sc.NYSE_HOLIDAYS), date(2026, 11, 25))
+        self.assertEqual(wm.since(fri), date(2026, 11, 26))          # 不给日历 = 只跳周末
+        r = {"8k": {"events": [{"filed": "2026-11-25", "tier": "important", "form": "8-K",
+                                "labels": [("1.01", "重大协议", "important")]}]}}
+        self.assertEqual(len(wm.filing_lines(r, fri, sc.NYSE_HOLIDAYS)), 1)
+        df = pd.DataFrame({"Firm": ["X"], "ToGrade": ["Buy"], "FromGrade": ["Hold"],
+                           "Action": ["up"], "currentPriceTarget": [10.0],
+                           "priorPriceTarget": [0.0]},
+                          index=pd.DatetimeIndex(["2026-11-25 10:00"]))
+        self.assertEqual(len(wm.rating_lines(df, fri, sc.NYSE_HOLIDAYS)), 1)
+        self.assertEqual(wm.rating_lines(df, fri), [])
+
+    def test_empty_benchmark_response_warns(self):
+        # #47 评审: 请求成功但 Yahoo 没给 SPY -> 照样出"取不到"提示, 按 |涨跌| 触发
+        results, hist = self._results(-6.0)
+        meta = wm.run(results, {"NVDA": {"kind": "stock", "peer": "SMH"}}, hist, WM_TODAY,
+                      self.S, bench_fn=lambda syms: {}, ratings_fn=lambda s: None,
+                      news_fn=lambda s: WM_RSS)
+        self.assertIn("SPY", meta["errors"]["bench"])
+        self.assertIn("SMH", meta["errors"]["bench"])
+        text = "\n".join(wm.report_block(results, meta))
+        self.assertIn("⚠️ 大盘/板块行情取不到", text)
+        self.assertIn("- **NVDA** -6.0%", text)
+
+    def test_missing_peer_does_not_fall_back_to_spy(self):
+        # #47 评审: 配了 SMH 但没取到 -> 不拆 (不能拿 SPY 冒充板块), 仍按 |涨跌| 触发
+        stock, bench = _wm_series()
+        w = wm.explain("NVDA", stock, -9.2, "SMH", {"SPY": bench}, self.S)
+        self.assertIsNone(w["ref"])
+        self.assertIsNotNone(w["market"])                 # SPY 当天涨跌照写
+        line = wm._move_line("NVDA", w)
+        self.assertNotIn("β", line)
+        # 没配 peer 的照样对 SPY
+        self.assertEqual(wm.explain("GOOG", stock, -9.2, "", {"SPY": bench}, self.S)["ref_sym"], "SPY")
+
+    def test_news_link_sanitized(self):
+        # #47 评审: 标题里的 ](  不能改写链接目标; 非 http(s) 链接不出链接
+        evil = "Nvidia up](https://evil.example/x) [click"
+        md = wm._md_link(evil, "https://finance.yahoo.com/a.html")
+        self.assertEqual(md, "[Nvidia up］（https://evil.example/x） ［click]"
+                             "(https://finance.yahoo.com/a.html)")
+        self.assertEqual(len(re.findall(r"\]\(", md)), 1)
+        self.assertEqual(wm._md_link("Nvidia", "javascript:alert(1)"), "Nvidia")
+        self.assertEqual(wm._md_link("A", "https://x.com/a(b)"), "[A](https://x.com/a%28b%29)")
+
+    def test_peer_must_be_string(self):
+        self.assertEqual(sc.TICKER_DEFAULTS["peer"], "")
+
+
+import volprofile as vpm
+
+
+def _vp_hist(rows):
+    """rows = [(low, high, close, volume[, dividend])] -> 日线 DataFrame。"""
+    idx = pd.bdate_range("2026-01-02", periods=len(rows))
+    df = pd.DataFrame({
+        "Open": [r[2] for r in rows], "High": [r[1] for r in rows],
+        "Low": [r[0] for r in rows], "Close": [r[2] for r in rows],
+        "Volume": [r[3] for r in rows],
+        "Dividends": [r[4] if len(r) > 4 else 0.0 for r in rows]}, index=idx)
+    return df
+
+
+class VolumeProfileTests(unittest.TestCase):
+    def test_spread_conserves_volume_and_finds_poc(self):
+        # 20 根窄幅在 10–11 (每根 1000 股), 5 根宽幅 10–20 (每根 100 股)
+        rows = [(10, 11, 10.5, 1000)] * 20 + [(10, 20, 15, 100)] * 5
+        p = vpm.profile(_vp_hist(rows), 63, rows=10)
+        self.assertAlmostEqual(sum(p["shares"]), 1.0, places=4)
+        self.assertEqual((p["low"], p["high"]), (10.0, 20.0))
+        self.assertAlmostEqual(p["poc"], 10.5)
+        self.assertTrue(p["partial"])          # 25 根 < 63
+        # 价值区从 POC 档起: 第一档已占 (20000+50)/20500 > 70%
+        self.assertEqual((p["val"], p["vah"]), (10.0, 11.0))
+        self.assertEqual(p["position"], "above")   # 收盘 15
+
+    def test_value_area_expands_to_larger_neighbour(self):
+        # 三档: 10–11 占 30, 11–12 占 40 (POC), 12–13 占 30 → 并入一侧后 70%
+        rows = ([(10, 11, 10.5, 300)] + [(11, 12, 11.5, 400)] + [(12, 13, 12.5, 300)]) * 7
+        p = vpm.profile(_vp_hist(rows), 63, rows=3)
+        self.assertAlmostEqual(p["poc"], 11.5)
+        self.assertAlmostEqual(p["va_share"], 0.7)
+        self.assertEqual(p["vah"] - p["val"], 2.0)
+
+    def test_zones_and_nearest_dense(self):
+        # 密集在 10–11, 稀疏在 11–19, 收盘 19.5 → 下方最近密集区 10–11, 上方没有
+        rows = [(10, 11, 10.5, 1000)] * 20 + [(10, 20, 19.5, 100)] * 5
+        p = vpm.profile(_vp_hist(rows), 63, rows=10)
+        kinds = [z["kind"] for z in p["zones"]]
+        self.assertEqual(kinds[0], "dense")
+        self.assertIn("sparse", kinds)
+        self.assertEqual(p["dense_below"], {"lo": 10.0, "hi": 11.0})
+        self.assertIsNone(p["dense_above"])
+
+    def test_flat_bar_goes_to_its_row(self):
+        rows = [(10, 20, 15, 100)] * 20 + [(12.5, 12.5, 12.5, 10_000)]
+        p = vpm.profile(_vp_hist(rows), 63, rows=10)
+        self.assertAlmostEqual(p["poc"], 12.5)
+
+    def test_unadjust_dividends_restores_raw_prices(self):
+        # 原始价恒为 100, 第 11 根除息 2 → Yahoo 前复权: 前 10 根 × 0.98
+        raw = [(100, 100, 100, 1)] * 20
+        adj = [(98, 98, 98, 1)] * 10 + [(100, 100, 100, 1, 2.0)] + [(100, 100, 100, 1)] * 9
+        out = vpm.unadjust_dividends(_vp_hist(adj))
+        np.testing.assert_allclose(out["Close"].to_numpy(), [r[2] for r in raw])
+        # 没分红就原样返回
+        same = _vp_hist(raw)
+        self.assertIs(vpm.unadjust_dividends(same), same)
+
+    def test_profiles_windows_and_failsafe(self):
+        rows = [(10 + i % 7, 12 + i % 7, 11 + i % 7, 1000 + i) for i in range(260)]
+        out = vpm.profiles(_vp_hist(rows))
+        self.assertEqual([out[k]["bars"] for k in ("3M", "6M", "12M")], [63, 126, 252])
+        self.assertFalse(out["12M"]["partial"])
+        # period="1y" 只给 250 根时 12M 也不算不满
+        out250 = vpm.profiles(_vp_hist(rows[:250]))
+        self.assertFalse(out250["12M"]["partial"])
+        self.assertTrue(vpm.profiles(_vp_hist(rows[:240]))["12M"]["partial"])
+        self.assertIsNone(vpm.profiles(pd.DataFrame({"Close": [1.0]})))   # 缺列不抛
+
+    def test_block_renders_one_row_per_ticker(self):
+        rows = [(10, 11, 10.5, 1000)] * 20 + [(10, 20, 15, 100)] * 5
+        vp = vpm.profiles(_vp_hist(rows))
+        res = [{"symbol": "XYZ", "tech": {"close": 15.0, "vp": vp}},
+               {"symbol": "ABC", "tech": {"close": 1.0, "vp": None}}]
+        text = "\n".join(vpm.block(res))
+        self.assertIn("| XYZ | 15.00 |", text)
+        self.assertNotIn("ABC", text)
+        self.assertIn("上方*", text)
+        self.assertEqual(vpm.block([{"symbol": "ABC", "tech": None}]), [])
+
+    def test_technical_snapshot_carries_vp(self):
+        rows = [(10 + i % 7, 12 + i % 7, 11 + i % 7, 1000 + i) for i in range(80)]
+        h = _vp_hist(rows).drop(columns=["Dividends"])
+        t = sc.technical_snapshot(h, {"volume_surge": 1.5})
+        self.assertEqual(t["vp"]["3M"]["bars"], 63)
+        self.assertTrue(t["vp"]["6M"]["partial"])
 
 
 if __name__ == "__main__":
