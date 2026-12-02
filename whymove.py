@@ -330,7 +330,9 @@ def report_block(results: list[dict], meta: dict | None) -> list[str]:
         elif missing:
             lines.append(f"  - ({'、'.join(missing)}取数失败)")
     if meta.get("errors", {}).get("bench"):
-        lines.append(f"- ⚠️ 大盘/板块行情取不到 ({meta['errors']['bench']}), 不做 β 拆解")
+        # 只缺一部分时说清楚是哪几个、影响哪些票 (Copilot 第四轮: 原文案像是全部没拆)
+        lines.append(f"- ⚠️ 大盘/板块行情取不到 ({meta['errors']['bench']}) — 以它为基准的票"
+                     "不做 β 拆解, 其余照常")
     lines += ["", "> 触发: 涨跌 ≥ why_pct, 或 ≥ move_alert_pct 且相对基准 ≥ why_resid_z σ。"
               "β 用过去 120 个交易日 (不含今天) 对 peer (没配用 SPY) 回归; σ = 残差日标准差。"
               "评级/申报回看 2 个交易日, 新闻 24 小时 (Yahoo RSS, 标题含代码或 news_kw 才列); "
