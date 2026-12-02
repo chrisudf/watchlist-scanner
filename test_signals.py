@@ -10374,6 +10374,22 @@ class TestSched13D(unittest.TestCase):
         self.assertAlmostEqual(sale["price"], (1349 * 66.8288 + 951 * 67.9207 + 3465 * 69.1034
                                                + 11010 * 70.0313 + 2082 * 70.6170) / 18857)
 
+    def test_repurchase_agreement_is_holders_sale(self):
+        # #49 评审: KO 样本 —— Coke Consolidated 向 KO 子公司 (Seller) 回购全部 18,835,460 股,
+        # 总价 $2,392,103,420。按被持有方 (317540) 看, 申报人这边是协议卖出、清仓
+        info, s = _d13("KO_2025-11-10.xml", 317540)
+        self.assertEqual((s["tier"], s["label"]), ("important", "大股东清仓 / 降到 5% 以下"))
+        self.assertIn("11-07 协议卖出 18,835,460 股, 总价 $23.92 亿 (折合 $127.00/股)", s["detail"])
+        a = sd.actions("On May 1, 2026, the Reporting Person agreed to purchase from the Issuer "
+                       "1,000 shares for an aggregate purchase price of $50,000.")[0]
+        self.assertEqual((a["kind"], a["shares"], a["total"], a["price"]), ("buy", 1000, 50000.0, 50.0))
+
+    def test_total_without_per_share_price_is_shown(self):
+        # #49 评审: 只有合计金额也照写
+        a = sd.actions("On March 2, 2026, X sold 100 shares for an aggregate amount of $1,000.")[0]
+        self.assertEqual((a["price"], a["total"]), (None, 1000.0))
+        self.assertEqual(sd.action_text(a), "03-02 卖出 100 股, 合计 $1,000")
+
     def test_direct_per_share_price(self):
         # #49 评审: "at $10.00 per share" 和 "price of $10.00" 一样明确
         a = sd.actions("On March 2, 2026, the Reporting Person sold 100 shares of Common Stock "

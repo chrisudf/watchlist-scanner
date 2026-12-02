@@ -6,7 +6,10 @@ EDGAR 的 primaryDocument 是套了样式的 `xslSCHEDULE_13D_X02/primary_doc.xm
 
 公司的 submissions 里既有别人申报"持有这家公司"的 13D, 也有这家公司**自己**申报
 "持有别家"的 13D (KO 持 Monster / Coke Consolidated, MO 持百威英博, BRK 持一堆) ——
-只认 issuerCIK == 这只票的那份, 其余不列。
+只认 issuerCIK == 这只票的那份, 其余不列。EDGAR 把一份 13D 同时挂在申报人和被持有方
+(subject company) 两家的 submissions 里, 2026-12-02 实测: Beck 申报的 0001753926-26-000566
+在 RKLB (1819994) 的列表里, KO 申报的 0001193125-25-274197 在 Coke Consolidated (317540)
+的列表里 —— 所以按被持有方的 submissions 就能找到第三方申报, 不需要另一套检索。
 
 日期 / 股数 / 价格只从原文里**明确的句子**里取 ("On February 9, 2026, ... sold
 9,437,238 shares ... at a price of $235.58 per share"), 取不到就不写数, 只写"看原文";
@@ -207,6 +210,19 @@ def actions(text: str) -> list[dict]:
             out[-1]["until"] = out[-1]["until"] or (_iso(exp.group(1)) if exp else None)
             out[-1]["from"] = out[-1]["from"] or (_iso(first_.group(1)) if first_ else None)
             continue
+        # 协议买卖 (#49 评审, KO 样本): "Coke Consolidated agreed to purchase from Seller
+        # all of the 18,835,460 shares ... for a total cash payment of $2,392,103,420" ——
+        # 对方从申报人手里买 = 申报人这边是卖; 申报人自己 "agreed to purchase from" 才是买
+        m = re.search(rf"\b([A-Z][\w\-&.,\" ]{{0,60}}?)\s+agreed to (?:re)?purchase from .*?"
+                      rf"({NUM}) shares.*?\b(?:total|aggregate)\s+(?:cash\s+)?"
+                      rf"(?:payment|purchase price|consideration|price)\s+of\s+{MONEY}", s)
+        if m:
+            n_, total = int(m.group(2).replace(",", "")), float(m.group(3).replace(",", ""))
+            buyer_is_reporter = bool(re.search(r"Reporting Person", m.group(1)))
+            out.append({"kind": "buy" if buyer_is_reporter else "sell", "date": _date_in(s),
+                        "shares": n_, "price": total / n_, "vwap": False, "total": total,
+                        "implied": True, "agreement": True, "block": False, "tax": False})
+            continue
         # 卖 / 买
         for verb, kind in (("sold", "sell"), ("purchased", "buy"), ("acquired", "buy"),
                            ("bought", "buy")):
@@ -326,14 +342,23 @@ def _usd(x: float) -> str:
 def action_text(a: dict) -> str:
     k = a["kind"]
     if k in ("sell", "buy"):
-        verb = ("大宗卖出" if a.get("block") else "卖出") if k == "sell" else "买入"
+        if a.get("agreement"):
+            verb = "协议卖出" if k == "sell" else "协议买入"
+        else:
+            verb = ("大宗卖出" if a.get("block") else "卖出") if k == "sell" else "买入"
         when = (f"{_d(a['start'])}~{_d(a['end'])}" if a.get("start") and a.get("start") != a.get("end")
                 else _d(a.get("date") or a.get("start")))
         t = f"{when} {verb} {_sh(a['shares'])}"
-        if a.get("price"):
+        if a.get("implied"):
+            # 原文只给总价: 写总价, 每股价是折算的, 标明
+            t += f", 总价 {_usd(a['total'])} (折合 ${a['price']:,.2f}/股)"
+        elif a.get("price"):
             t += f" @ {'均价 ' if a.get('vwap') else ''}${a['price']:,.2f}"
             total = a.get("total") or a["shares"] * a["price"]
             t += f" (≈{_usd(total)})"
+        elif a.get("total"):
+            # #49 评审: 原文有合计金额、没有每股价 —— 金额照写
+            t += f", 合计 {_usd(a['total'])}"
         if a.get("tax"):
             t += " — RSU 归属代扣税 (sell-to-cover)"
         if a.get("legs_n"):
