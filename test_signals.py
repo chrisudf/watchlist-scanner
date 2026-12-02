@@ -10425,6 +10425,14 @@ class TestCtaModel(unittest.TestCase):
         self.assertIsNone(pos[0])
         self.assertEqual(pos[-1], 1.0)          # 低波动全多 -> 杠杆封顶后被 clip
 
+    def test_exposure_is_unclipped_and_ranked(self):
+        closes = [100 * 1.001 ** i for i in range(300)]
+        exp, _ = cta.exposures(closes)
+        self.assertAlmostEqual(exp[-1], cta.MAX_LEV)     # 4/4 多 x 杠杆上限 2
+        # 一半窗口顶在 +1 (同 SPY): 截断后的 mid-rank 到不了 90, 敞口的能
+        self.assertLess(cta.percentile([0.0] * 1260 + [1.0] * 1260), cta.LOADED_PCTL)
+        self.assertGreater(cta.percentile([0.0] * 1260 + [1.0 + i / 1260 for i in range(1260)]), 99)
+
     def test_short_history_raises(self):
         with self.assertRaises(cta.CtaError):
             cta.index_model([(f"d{i}", 100.0 + i) for i in range(300)])
