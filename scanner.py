@@ -4336,8 +4336,9 @@ def attach_cta(regime: dict, now_et: datetime, fetch=None) -> None:
     """QQQ/SPY 的 CTA 状态 (cta_state.py) 挂到 regime["cta"]; 取不到记在
     regime["cta_error"], 不让整次扫描失败。VIX 用结算收盘, 不用盘中点。"""
     try:
-        kw = {"fetch": fetch} if fetch else {}
-        regime["cta"] = cta_state.compute(regime.get("vix_close"), now_et, **kw)
+        # 运行时再取 cta_state.fetch_closes (不靠 compute 的默认参数), 测试才能整模块换成离线桩
+        regime["cta"] = cta_state.compute(regime.get("vix_close"), now_et,
+                                          fetch=fetch or cta_state.fetch_closes)
     except Exception as e:
         regime["cta"] = None
         regime["cta_error"] = f"{type(e).__name__}: {e}"

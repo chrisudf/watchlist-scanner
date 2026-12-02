@@ -24,6 +24,25 @@ import pandas as pd
 import insider as ins
 import revisions as rv
 import scanner as sc
+import cta_state
+
+
+# scanner.main() 每次都会走 attach_cta → cta_state.fetch_closes (yfinance 真去 Yahoo 拉
+# QQQ/SPY 全历史, 每次约 1s)。整个测试模块换成离线桩: 测试不联网, main() 拿到的是
+# 「CTA 取不到」那条路径。要测 CTA 计算的测试自己传 fetch=。
+def _cta_fetch_offline(symbols):
+    raise RuntimeError("测试里不联网 (cta_state.fetch_closes 已被 test_signals 换成桩)")
+
+
+_CTA_FETCH_REAL = cta_state.fetch_closes
+
+
+def setUpModule():
+    cta_state.fetch_closes = _cta_fetch_offline
+
+
+def tearDownModule():
+    cta_state.fetch_closes = _CTA_FETCH_REAL
 
 
 def series(vals):
