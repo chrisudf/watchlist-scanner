@@ -10322,11 +10322,11 @@ class TestOptflowReview(unittest.TestCase):
 import cta_state as cta
 
 
-def _cta_m(pct=50.0, flips=None, off_peak=0.10, vol=0.18, peak=0.20):
+def _cta_m(pct=50.0, flips=None, off_peak=0.10, vol=0.18, peak=0.20, pos=0.5):
     """手搭一个 index_model 输出。flips: {名字: distance_pct}, 正 = 翻转位在现价下方。"""
     d = {"1m": 5.0, "3m": 6.0, "6m": 8.0, "12m": 10.0}
     d.update(flips or {})
-    return {"as_of": "2026-11-30", "close": 100.0, "position": 0.5,
+    return {"as_of": "2026-11-30", "close": 100.0, "position": pos,
             "percentile": pct, "vol": vol, "vol_peak": peak,
             "vol_peak_date": "2026-10-15", "vol_off_peak": off_peak,
             "flips": {n: {"level": round(100 / (1 + v / 100), 2),
@@ -10373,25 +10373,31 @@ class TestCtaClassify(unittest.TestCase):
         self.assertIn("对冲便宜", cta.classify(m, _vix(0.85, v=14.0))["reason"])
         self.assertNotIn("对冲便宜", cta.classify(m, _vix(0.85, v=15.0))["reason"])
 
-    def test_exhausted_percentile_boundary(self):
-        self.assertEqual(cta.classify(_cta_m(pct=20.0), _vix(0.97))["state"],
-                         "exhausted")
-        self.assertEqual(cta.classify(_cta_m(pct=20.1), _vix(0.97))["state"],
+    def test_exhausted_position_boundary(self):
+        r = cta.classify(_cta_m(pct=20.0, pos=-0.5), _vix(0.97))
+        self.assertEqual(r["state"], "exhausted")
+        self.assertIn("离满空只剩 0.50", r["reason"])
+        self.assertEqual(cta.classify(_cta_m(pct=5.0, pos=-0.4999), _vix(0.97))["state"],
+                         "neutral")
+
+    def test_flat_position_at_low_percentile_is_not_exhausted(self):
+        # SPY 2026-03-11: 仓位 0.00 排在低分位 (模型长期偏多), 3/25 又卖到 -0.57
+        self.assertEqual(cta.classify(_cta_m(pct=5.0, pos=0.0), _vix(0.97))["state"],
                          "neutral")
 
     def test_exhausted_needs_vol_off_peak_and_no_inversion(self):
-        self.assertEqual(cta.classify(_cta_m(pct=10.0, off_peak=0.05),
+        self.assertEqual(cta.classify(_cta_m(pct=10.0, off_peak=0.05, pos=-0.6),
                                       _vix(0.97))["state"], "exhausted")
-        self.assertEqual(cta.classify(_cta_m(pct=10.0, off_peak=0.049),
+        self.assertEqual(cta.classify(_cta_m(pct=10.0, off_peak=0.049, pos=-0.6),
                                       _vix(0.97))["state"], "neutral")
         # 倒挂恰好 1.0 (且没有翻空信号, 不是 selling) -> 也不是 exhausted
-        self.assertEqual(cta.classify(_cta_m(pct=10.0), _vix(1.0))["state"],
+        self.assertEqual(cta.classify(_cta_m(pct=10.0, pos=-0.6), _vix(1.0))["state"],
                          "neutral")
 
     def test_missing_vix_is_unknown_not_quiet(self):
         self.assertEqual(cta.classify(_cta_m(flips={"3m": -1.0}), None)["state"],
                          "unknown")
-        self.assertEqual(cta.classify(_cta_m(pct=10.0), None)["state"], "unknown")
+        self.assertEqual(cta.classify(_cta_m(pct=10.0, pos=-0.6), None)["state"], "unknown")
         # 不需要 VIX 的判断照常: 中位分位、无翻空 -> neutral; loaded 照判
         self.assertEqual(cta.classify(_cta_m(), None)["state"], "neutral")
         self.assertEqual(cta.classify(_cta_m(pct=95.0, flips={"1m": 1.0}),

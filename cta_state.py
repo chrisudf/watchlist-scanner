@@ -11,11 +11,16 @@ CTA 什么时候卖没法提前看到, 但还**剩多少**可以算: 模型是�
              卖盘最大; VIX 还低 (< CHEAP_HEDGE_VIX) 时对冲也最便宜。但它**不是
              报警**: 2016–2026 回测里满仓日之后 20 天跌 ≥5% 的概率反而低于
              平时 (QQQ 5% 对 24%, SPY 8% 对 15%) —— 是平稳上涨的状态。
-  selling    (红) 正在卖: VIX/VIX3M ≥ 1 (期限结构倒挂) 且 1/3/6 个月信号至少
-             一个已翻空 —— 趋势跟踪和波动率目标基金此刻在卖。
-  exhausted  (绿) 卖得差不多了: 仓位 ≤ 第 EXHAUSTED_PCTL 分位, EWMA 波动率
-             比近 VOL_PEAK_SESSIONS 个交易日的峰值回落 ≥ VOL_DECLINE, 且 VIX
-             未倒挂。下一笔机械流量更可能是买入。
+  selling    (红) 市场恐慌中: VIX/VIX3M ≥ 1 (期限结构倒挂) 且 1/3/6 个月信号
+             至少一个已翻空。key 叫 selling, 但测的是**市场恐慌**, 不是模型自己
+             在卖: QQQ 2026-11-17–27 一直是这个状态, 模型仓位只从 −0.23 到 −0.24。
+  exhausted  (绿) CTA 没多少可卖了: 仓位 ≤ EXHAUSTED_POS (离满空只剩半格以内),
+             EWMA 波动率比近 VOL_PEAK_SESSIONS 个交易日的峰值回落 ≥ VOL_DECLINE,
+             且 VIX 未倒挂。2016–2026 之后 10 天仓位再降 ≥0.25 的概率 0%; 但说的
+             是 CTA 的流向, 不是价格: 之后 20 天跌 ≥5% 仍有 28–29%。
+             2026-12-02 之前是"分位 ≤ 20": 模型长期偏多, 仓位回到 0 就排进最低
+             20%, 离满空还有一整格 (SPY 2026-03-11 仓位 0.00, 3/25 降到 −0.57),
+             22% 的这种日子 10 天内转成 selling。见 lesson.md 同日条目。
 
 其余是 neutral。VIX 取不到时, 需要 VIX 的两个状态记 unknown —— 取不到不能
 当成"没倒挂"。
@@ -59,7 +64,7 @@ INDEXES = {"QQQ": "纳指 100", "SPY": "标普 500"}
 
 LOADED_PCTL = 90.0
 LOADED_FLIP_PCT = 3.0         # 现价比最近的 1/3/6 个月翻转位高不到 3%
-EXHAUSTED_PCTL = 20.0
+EXHAUSTED_POS = -0.5          # 仓位 ≤ 此值 = 离满空只剩半格以内
 VOL_PEAK_SESSIONS = 63        # "近期峰值" = 近 ~3 个月 EWMA 波动率的最高点
 VOL_DECLINE = 0.05            # 比峰值回落至少 5% (相对)
 VIX_INVERTED = 1.0            # VIX / VIX3M ≥ 此值 = 倒挂
@@ -204,7 +209,7 @@ def classify(m: dict, vix: dict | None) -> dict:
 
     if ratio is not None and ratio >= VIX_INVERTED and shorts:
         return {"state": "selling",
-                "reason": f"VIX/VIX3M {ratio:.2f} 倒挂，"
+                "reason": f"VIX/VIX3M {ratio:.2f} 倒挂且"
                           f"{'、'.join(LOOKBACK_ZH[n] for n in shorts)}信号已翻空"}
     if pct is not None and pct >= LOADED_PCTL and nearest and nearest[1] < LOADED_FLIP_PCT:
         n, d = nearest
@@ -214,14 +219,16 @@ def classify(m: dict, vix: dict | None) -> dict:
                           f"{flips[n]['level']:.2f} 只有 {d:.1f}%"
                           + (f"；VIX {vix['vix']:.1f}，对冲便宜" if cheap else "")
                           + "；历史上之后 20 天跌 ≥5% 的概率低于平时"}
-    if (pct is not None and pct <= EXHAUSTED_PCTL and m["vol_off_peak"] >= VOL_DECLINE
+    low = m["position"] <= EXHAUSTED_POS
+    if (low and m["vol_off_peak"] >= VOL_DECLINE
             and ratio is not None and ratio < VIX_INVERTED):
         return {"state": "exhausted",
-                "reason": f"敞口第 {pct:.0f} 分位，波动率 {m['vol']:.0%} 比 "
+                "reason": f"仓位 {m['position']:+.2f}，离满空只剩 {m['position'] + 1:.2f}，"
+                          f"波动率 {m['vol']:.0%} 比 "
                           f"{m['vol_peak_date'][5:].replace('-', '/')} 的峰值 "
                           f"{m['vol_peak']:.0%} 回落 {m['vol_off_peak']:.0%}，"
                           f"VIX/VIX3M {ratio:.2f} 未倒挂"}
-    undecided = ratio is None and (shorts or (pct is not None and pct <= EXHAUSTED_PCTL))
+    undecided = ratio is None and (shorts or low)
     return {"state": "unknown" if undecided else "neutral",
             "reason": "VIX 没取到，倒挂和回落判断不了" if undecided else ""}
 
@@ -273,16 +280,16 @@ def compute(vix: dict | None, now_et: datetime,
 # --- 报告段 ------------------------------------------------------------------
 
 STATE_LABEL = {
-    "selling": ("🔴", "正在卖 (selling)"),
+    "selling": ("🔴", "市场恐慌中 (selling)"),
     "loaded": ("ℹ️", "满仓 (loaded，提示不是报警)"),
-    "exhausted": ("🟢", "卖得差不多了 (exhausted)"),
+    "exhausted": ("🟢", "CTA 没多少可卖了 (exhausted)"),
     "neutral": ("⚪", "中性 (neutral)"),
     "unknown": ("❔", "判断不了 (unknown)"),
 }
 ACTION = {
     "selling": "不加仓，按止损执行",
     "loaded": "真破位时机械卖盘最大，现在对冲成本低",
-    "exhausted": "下一笔机械流量更可能是买入",
+    "exhausted": "CTA 短期不会再大量卖；不代表价格跌完",
 }
 
 
