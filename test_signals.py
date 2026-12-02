@@ -10110,11 +10110,13 @@ class TestOptflowRender(unittest.TestCase):
     def test_dividend_play_note_even_without_baseline(self):
         sm = _of_summary(premium=1e6)
         sm["deep_itm_call_premium"] = 9e5
-        rs = [{"symbol": "XYZ", "optflow": self._of(sm, hist_n=0, exdiv_days=0)}]
+        rs = [{"symbol": "XYZ", "optflow": self._of(sm, hist_n=0, exdiv_days=1)}]
         text = "\n".join(of_.block(rs, self.S))
-        self.assertIn("今天除息", text)
+        self.assertIn("除息还有 1 天", text)
         self.assertIn("股息套利", text)
         rs[0]["optflow"]["exdiv_days"] = 9                      # 太远: 不点名
+        self.assertNotIn("股息套利", "\n".join(of_.block(rs, self.S)))
+        rs[0]["optflow"]["exdiv_days"] = 0                      # 除息当天已拿不到这期股息
         self.assertNotIn("股息套利", "\n".join(of_.block(rs, self.S)))
 
     def test_oi_unavailable_renders_dashes(self):
@@ -10522,6 +10524,52 @@ class TestCtaFetchAndBlock(unittest.TestCase):
         self.assertEqual(r["vix_close"]["ratio"], round(16.0 / 16.5, 3))
         self.assertEqual(r["vix_close"]["as_of"], str(idx[-1].date()))
 
+class TestOptflowSameDayVolume(unittest.TestCase):
+    """Yahoo 对当天没成交的合约照样带着上次成交那天的 volume (2026-12-02 实测 KO)。"""
+
+    @staticmethod
+    def _df(rows):
+        """rows: (strike, lastPrice, volume, oi, iv, lastTradeDate UTC 字符串)"""
+        df = pd.DataFrame(rows, columns=["strike", "lastPrice", "volume",
+                                         "openInterest", "impliedVolatility",
+                                         "lastTradeDate"])
+        df["lastTradeDate"] = pd.to_datetime(df["lastTradeDate"], utc=True)
+        return df
+
+    def test_prior_day_volume_excluded(self):
+        calls = self._df([(100, 2.0, 1000, 500, 0.3, "2026-12-01 20:30"),   # 当天 15:30 ET
+                          (65, 31.45, 13017, 0, 0.3, "2026-11-30 20:39"),  # 昨天的套利盘
+                          (1.5, 224.0, 10, 0, 0.3, "2026-08-17 14:07")])   # 几个月前
+        sm = of_.summarize_chain([("2026-12-18", calls, None)], 100.0, OF_NOW)
+        self.assertEqual(sm["trade_day"], "2026-12-01")
+        self.assertEqual(sm["contracts"], 1000)
+        self.assertEqual(sm["stale_contracts"], 13027)
+        self.assertEqual(sm["deep_itm_call_premium"], 0)
+        self.assertEqual(sm["oi"], 500)                     # OI 仍按全部合约汇总
+        self.assertEqual(sm["top"]["strike"], 100)
+
+    def test_trade_day_is_latest_in_chain_for_off_hours_runs(self):
+        # 美东次日凌晨手工跑: 今天还没开盘, 最近成交日是前一天
+        late = OF_NOW.replace(day=2, hour=2)
+        calls = self._df([(100, 2.0, 800, 500, 0.3, "2026-12-01 20:59"),
+                          (90, 9.0, 50, 500, 0.3, "2026-11-30 18:00")])
+        sm = of_.summarize_chain([("2026-12-18", calls, None)], 100.0, late)
+        self.assertEqual(sm["trade_day"], "2026-12-01")
+        self.assertEqual(sm["contracts"], 800)
+
+    def test_et_date_boundary(self):
+        # 21:30 UTC = 16:30 ET 同一天; 04:30 UTC 次日 = 23:30 ET 前一天
+        self.assertEqual(of_._trade_day(pd.Timestamp("2026-12-01 21:30", tz="UTC"),
+                                        OF_NOW.tzinfo), "2026-12-01")
+        self.assertEqual(of_._trade_day(pd.Timestamp("2026-12-02 04:30", tz="UTC"),
+                                        OF_NOW.tzinfo), "2026-12-01")
+        self.assertIsNone(of_._trade_day(None, OF_NOW.tzinfo))
+        self.assertIsNone(of_._trade_day(pd.NaT, OF_NOW.tzinfo))
+
+    def test_v1_rows_not_in_baseline(self):
+        h = _of_hist(12, method="v1")
+        self.assertEqual(len(of_.history_rows(h, "XYZ", "2026-12-31")), 0)
+        self.assertEqual(of_.METHOD, "v2")
 
 
 # --------------------------------------------------------------------------
