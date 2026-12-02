@@ -31,8 +31,15 @@
   有成交的合约里 OI=0 的张数超过一半就判 OI 不可用: 成交/OI 和 OI 变化都不印,
   历史里这一行的 oi 记空, 不拿来算下一次的变化。
 - 除息前的深度实值 call 大成交多半是股息套利 (KO 2026-11-30: 62.5-85C 一天
-  几万张, 金额占全天大头, delta ≈ 1, 不是方向判断) —— 除息在
-  `optflow_exdiv_days` 天内且深度实值 call 占金额过半时单独点名。
+  几万张, 金额占全天大头, delta ≈ 1, 不是方向判断) —— 除息前 1 到
+  `optflow_exdiv_days` 天、且深度实值 call 占金额过半时单独点名。除息当天不算:
+  套利要在除息前一天收盘前买入/行权, 除息日的成交已经拿不到这期股息。
+- **volume 不一定是当天的** (2026-12-02 实测): 当天没成交的合约, Yahoo 照样带着
+  它最后成交那天的 volume 和 lastPrice —— 12/1 尾盘 KO 链上 15.6 万张"成交"里
+  6.9 万张其实是 11/30 的 (除息前的股息套利盘), 还有几个月前的零星成交。所以
+  只统计 lastTradeDate (美东) 等于链上最近成交日的合约; 盘中跑时最近成交日就是
+  今天, 盘后/盘前手工跑时是上一个交易日。被剔掉的张数记在 stale_contracts。
+  v1 → v2 就是这一改, v1 的历史行不进基线。
 - OI 是上一交易日收盘后的数。成交是否变成持仓, 要看**下一次**扫描的 OI 变化 ——
   `oi_chg_pct` 就是这个: 今天的 OI 对上一行历史的 OI, 反映的是上一交易日的成交。
 - 基线只能自己攒 (Yahoo 没有历史期权成交量): 满 `optflow_min_days` 个尾盘样本
@@ -50,7 +57,7 @@ from datetime import datetime, time as dtime
 import pandas as pd
 
 # 历史 CSV 的口径版本 — 汇总算法改了就加一, 基线只拿同版本的行
-METHOD = "v1"
+METHOD = "v2"      # v2 (2026-12-02): 只计最近成交日的 volume, 见模块说明
 
 HISTORY_COLS = ["date", "symbol", "method", "contracts", "premium", "delta_sh",
                 "call_contracts", "put_contracts", "call_premium", "put_premium",
@@ -92,6 +99,21 @@ def _num(v) -> float:
     return 0.0 if math.isnan(f) else f
 
 
+def _trade_day(v, tz) -> str | None:
+    """lastTradeDate → 美东日期字符串; 缺失/无法解析 → None。"""
+    if v is None:
+        return None
+    try:
+        ts = pd.Timestamp(v)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(ts):
+        return None
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    return ts.tz_convert(tz).date().isoformat()
+
+
 def summarize_chain(frames, spot: float, now_et: datetime,
                     cheap_px: float = 0.10, fallback_iv: float | None = None) -> dict:
     """frames: [(exp, calls_df, puts_df), ...] → 当天成交汇总。
@@ -99,15 +121,28 @@ def summarize_chain(frames, spot: float, now_et: datetime,
     只统计 volume > 0 的合约。premium 用 lastPrice (volume>0 时它就是当天的
     最后一笔); delta 用 Yahoo 的 impliedVolatility 列, 落在 (0.01, 5) 之外的
     视为占位值, 退回 fallback_iv (本标的 ATM IV30); 仍没有的合约张数不进 Δ 敞口,
-    但记进覆盖率的分母。OI 不可用 (见模块说明) 时 out["oi"] = None。"""
+    但记进覆盖率的分母。OI 不可用 (见模块说明) 时 out["oi"] = None。
+
+    volume 只认 lastTradeDate 落在链上最近成交日 (美东) 的合约 —— Yahoo 对当天
+    没成交的合约照样给它上一次成交那天的 volume (见模块说明)。没有
+    lastTradeDate 的行 (测试数据) 视为当天成交。"""
     out = {"contracts": 0.0, "premium": 0.0, "delta_sh": 0.0, "oi": 0.0,
            "call_contracts": 0.0, "put_contracts": 0.0,
            "call_premium": 0.0, "put_premium": 0.0,
            "call_delta_sh": 0.0, "put_delta_sh": 0.0,
            "cheap_contracts": 0.0, "delta_covered": 0.0,
            "deep_itm_call_premium": 0.0, "zero_oi_contracts": 0.0,
+           "stale_contracts": 0.0, "trade_day": None,
            "expiries": 0, "spot": spot, "top": None}
     best = None
+    tz = now_et.tzinfo
+    # 先找链上最近的成交日: 盘中 = 今天; 盘后/盘前手工跑 = 上一个交易日
+    days = [d for _e, c, p in frames for df in (c, p)
+            if df is not None and len(df) and "lastTradeDate" in df
+            for d in (_trade_day(v, tz) for v, vol in
+                      zip(df["lastTradeDate"], df["volume"]) if _num(vol) > 0)
+            if d is not None]
+    out["trade_day"] = day = max(days) if days else None
     for exp, calls, puts in frames:
         out["expiries"] += 1
         T = years_to_expiry(exp, now_et)
@@ -119,6 +154,10 @@ def summarize_chain(frames, spot: float, now_et: datetime,
                 out["oi"] += _num(row.get("openInterest"))
                 vol = _num(row.get("volume"))
                 if vol <= 0:
+                    continue
+                td = _trade_day(row.get("lastTradeDate"), tz)
+                if day is not None and td is not None and td != day:
+                    out["stale_contracts"] += vol
                     continue
                 px = _num(row.get("lastPrice"))
                 strike = _num(row.get("strike"))
@@ -320,7 +359,7 @@ def top_line(sym: str, of: dict) -> str | None:
 def dividend_play(of: dict, exdiv_days: int | None, s: dict) -> bool:
     """除息临近 + 深度实值 call 占当天权利金过半 = 股息套利形态。"""
     sm = of["summary"]
-    return (exdiv_days is not None and 0 <= exdiv_days <= s["optflow_exdiv_days"]
+    return (exdiv_days is not None and 1 <= exdiv_days <= s["optflow_exdiv_days"]
             and sm["premium"] > 0
             and sm["deep_itm_call_premium"] / sm["premium"] > 0.5)
 
@@ -345,7 +384,7 @@ def block(results, s: dict, manual_note: str | None = None) -> list[str]:
             if div:
                 sm = of["summary"]
                 notes.append(
-                    f"  - {'今天除息' if of['exdiv_days'] == 0 else '除息还有 %d 天' % of['exdiv_days']}"
+                    f"  - 除息还有 {of['exdiv_days']} 天"
                     ", 深度实值 call 占权利金 "
                     f"{sm['deep_itm_call_premium'] / sm['premium'] * 100:.0f}% — "
                     "多半是股息套利 (delta≈1、金额虚胖), 不是方向信号")
