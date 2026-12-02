@@ -3465,7 +3465,7 @@ def k8_status_lines(results, meta) -> list[str]:
     if not meta.get("enabled"):
         return [f"- ⚠️ 8-K 数据未启用 ({meta.get('reason')})"]
     failed: dict[str, list[str]] = {}
-    partial, foreign = [], []
+    partial, foreign, partial13 = [], [], []
     for r in results:
         info = r.get("8k") or {}
         if info.get("error"):
@@ -3474,11 +3474,16 @@ def k8_status_lines(results, meta) -> list[str]:
             foreign.append(r["symbol"])
         elif info.get("missing"):
             partial.append(r["symbol"])
+        # 13D 单独报 (外国发行人也可能有 13D)
+        if not info.get("error") and info.get("missing_13d"):
+            partial13.append(r["symbol"])
     lines = [f"- ⚠️ 8-K 数据获取失败: {', '.join(syms)} — {why}; "
              "不等于没有申报, 下次扫描重试" for why, syms in failed.items()]
     if partial:
         lines.append(f"- ⚠️ 8-K 正文 / 招股书封面没拉全: {', '.join(partial)} — 照列, "
                      "下次扫描补齐 (5.02 没法判断是否 CEO/CFO 离任; 424B 分不出发股还是发债)")
+    if partial13:
+        lines.append(f"- ⚠️ 13D 原文没拉全: {', '.join(partial13)} — 先按 ⚪ 列, 下次扫描补齐")
     if foreign:
         lines.append(f"- {', '.join(foreign)}: 外国发行人交 6-K (没有条目编号), "
                      "8-K 部分不在覆盖范围 (424B 增发照看)")
@@ -3501,12 +3506,14 @@ def k8_event_lines(results, only_new: bool = False,
     return [filings8k.event_line(sym, e, is_new) for _t, _f, sym, e, is_new in rows]
 
 
-K8_TITLE = "重大事件 8-K / 增发"
+K8_TITLE = "重大事件 8-K / 增发 / 13D"
 K8_FOOTER = ("> 🔴 紧急 (破产/减值/退市/换审计/财报不可依赖/控制权变更/CEO·CFO 离任) · "
              "🟠 重要 (重大协议/并购/新增债务/未登记增发/重组/高管董事变动; 增发、ATM 新额度、"
              "可转换优先股/可转债, 含 7.01/8.01 里的融资公告) · "
              "⚪ 其他事项与 Reg FD 只列正文第一句; 发债、ATM 修订/续展、转售登记、储架注册"
              "只列不发信。业绩 8-K (2.02)、投票结果 (5.07) 不列。"
+             "13D = 持股 5% 以上的非被动大股东: 减持/清仓/10b5-1 卖出计划/增持/新进/Item 4 表态 🟠, "
+             "捐赠/股份转换/基金实物分配 ⚪; 公司自己申报持有别家的不列。"
              "🆕 = 上次扫描以来的新申报。只做参考, 不影响任何信号和票据。")
 
 
@@ -3834,7 +3841,8 @@ def report_alert_reasons(results, regime: dict, k8_meta=None,
         out.append("VIX 倒挂解除")
     if k8_meta is not None:
         hits = k8_alert_hits(results)
-        for key, label in ((("8-K", "urgent"), "8-K🔴"), (("增发", "important"), "增发🟠")):
+        for key, label in ((("8-K", "urgent"), "8-K🔴"), (("增发", "important"), "增发🟠"),
+                           (("13D", "important"), "13D🟠")):
             if key in hits:
                 out.append(f"{label} {', '.join(hits[key])}")
     return out
@@ -3843,6 +3851,8 @@ def report_alert_reasons(results, regime: dict, k8_meta=None,
 def _sec_kind(e: dict) -> str:
     """晚间邮件主题里的分类: 424B / S-3 和升级成融资公告的 8-K 记"增发", 其余记
     "8-K" (同一份 8-K 里还有 🔴 条目的照记 8-K🔴)。"""
+    if e.get("src") == "13d":
+        return "13D"
     if e.get("src") == "offering" or (e.get("fin") and e["tier"] != "urgent"):
         return "增发"
     return "8-K"
@@ -3857,7 +3867,8 @@ def k8_alert_hits(results) -> dict[tuple[str, str], list[str]]:
                 syms = hits.setdefault((_sec_kind(e), e["tier"]), [])
                 if r["symbol"] not in syms:
                     syms.append(r["symbol"])
-    order = [("8-K", "urgent"), ("8-K", "important"), ("增发", "important")]
+    order = [("8-K", "urgent"), ("8-K", "important"), ("增发", "important"),
+             ("13D", "important")]
     return {k: hits[k] for k in order if k in hits}
 
 
@@ -3928,7 +3939,8 @@ def run_insider_check(args, now_et: datetime) -> int:
         subject = f"[watchlist] {d} 内部人买入 — {', '.join(hits)}"
     subject += " manual" if manual else ""
     # 只有 8-K🟠 (如董事变动) 的晚上照发, 但不带 ALERT —— 手机不响
-    if hits or ("8-K", "urgent") in k8_hits or ("增发", "important") in k8_hits:
+    if hits or ("8-K", "urgent") in k8_hits or ("增发", "important") in k8_hits \
+            or ("13D", "important") in k8_hits:
         subject = alert_subject(subject)
     try:
         send_email_report(report_path, subject)
