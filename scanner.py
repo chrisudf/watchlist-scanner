@@ -5443,7 +5443,8 @@ def main() -> int:
     why_lines = None
     if not getattr(args, "no_why", False):   # 测试里手搓的 Namespace 没这个键
         try:
-            why_meta = whymove.run(results, tickers, hist, now_et.date(), settings)
+            why_meta = whymove.run(results, tickers, hist, now_et.date(), settings,
+                                   holidays=NYSE_HOLIDAYS)
         except Exception as e:      # noqa: BLE001
             why_meta = {"n": 0, "errors": {"bench": f"模块异常 {type(e).__name__}: {e}"}}
         why_lines = whymove.report_block(results, why_meta)

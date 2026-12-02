@@ -10522,8 +10522,6 @@ class TestCtaFetchAndBlock(unittest.TestCase):
         self.assertEqual(r["vix_close"]["ratio"], round(16.0 / 16.5, 3))
         self.assertEqual(r["vix_close"]["as_of"], str(idx[-1].date()))
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
 
 
 # --------------------------------------------------------------------------
@@ -10700,5 +10698,36 @@ class TestWhyMove(unittest.TestCase):
             _s, t = sc.load_config(f)
             self.assertEqual((t["NVDA"]["news_kw"], t["NVDA"]["peer"]), (["Nvidia"], "SMH"))
 
+    def test_lookback_skips_nyse_holidays(self):
+        # #47 评审: 11/27 (感恩节次日) 往回 2 个交易日应到 11/25, 不是休市的 11/26
+        fri = date(2026, 11, 27)
+        self.assertEqual(wm.since(fri, holidays=sc.NYSE_HOLIDAYS), date(2026, 11, 25))
+        self.assertEqual(wm.since(fri), date(2026, 11, 26))          # 不给日历 = 只跳周末
+        r = {"8k": {"events": [{"filed": "2026-11-25", "tier": "important", "form": "8-K",
+                                "labels": [("1.01", "重大协议", "important")]}]}}
+        self.assertEqual(len(wm.filing_lines(r, fri, sc.NYSE_HOLIDAYS)), 1)
+        df = pd.DataFrame({"Firm": ["X"], "ToGrade": ["Buy"], "FromGrade": ["Hold"],
+                           "Action": ["up"], "currentPriceTarget": [10.0],
+                           "priorPriceTarget": [0.0]},
+                          index=pd.DatetimeIndex(["2026-11-25 10:00"]))
+        self.assertEqual(len(wm.rating_lines(df, fri, sc.NYSE_HOLIDAYS)), 1)
+        self.assertEqual(wm.rating_lines(df, fri), [])
+
+    def test_empty_benchmark_response_warns(self):
+        # #47 评审: 请求成功但 Yahoo 没给 SPY -> 照样出"取不到"提示, 按 |涨跌| 触发
+        results, hist = self._results(-6.0)
+        meta = wm.run(results, {"NVDA": {"kind": "stock", "peer": "SMH"}}, hist, WM_TODAY,
+                      self.S, bench_fn=lambda syms: {}, ratings_fn=lambda s: None,
+                      news_fn=lambda s: WM_RSS)
+        self.assertIn("SPY", meta["errors"]["bench"])
+        self.assertIn("SMH", meta["errors"]["bench"])
+        text = "\n".join(wm.report_block(results, meta))
+        self.assertIn("⚠️ 大盘/板块行情取不到", text)
+        self.assertIn("- **NVDA** -6.0%", text)
+
     def test_peer_must_be_string(self):
         self.assertEqual(sc.TICKER_DEFAULTS["peer"], "")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -85,18 +85,20 @@ def verdict(z: float, bench: str) -> str:
     return "主要是自身"
 
 
-def since(today: date, days: int = RATING_DAYS) -> date:
-    """含今天在内往回 days 个交易日的第一天 (周末跳过, 节假日不管)。"""
-    return np.busday_offset(np.datetime64(today), -(days - 1),
-                            roll="backward").astype(date)
+def since(today: date, days: int = RATING_DAYS, holidays=()) -> date:
+    """含今天在内往回 days 个 NYSE 交易日的第一天。holidays = scanner.NYSE_HOLIDAYS
+    (#47 评审: 只跳周末的话, 感恩节次日 11/27 往回一天落在 11/26 休市日, 真正的
+    前一交易日 11/25 的申报和评级就漏了)。"""
+    return np.busday_offset(np.datetime64(today), -(days - 1), roll="backward",
+                            holidays=[np.datetime64(h) for h in holidays]).astype(date)
 
 
-def rating_lines(df: pd.DataFrame | None, today: date) -> list[str]:
+def rating_lines(df: pd.DataFrame | None, today: date, holidays=()) -> list[str]:
     """yfinance upgrades_downgrades -> 近 RATING_DAYS 个交易日有信息量的几条。
     维持/重申且目标价没变的不列 (每天都有一堆, 不解释任何涨跌)。"""
     if df is None or getattr(df, "empty", True):
         return []
-    start = pd.Timestamp(since(today))
+    start = pd.Timestamp(since(today, holidays=holidays))
     out = []
     for ts, row in df.sort_index(ascending=False).iterrows():
         if ts < start:
@@ -153,9 +155,9 @@ def parse_rss(xml: bytes | str, now: datetime, hours: int = NEWS_HOURS,
     return items[:n]
 
 
-def filing_lines(r: dict, today: date) -> list[str]:
+def filing_lines(r: dict, today: date, holidays=()) -> list[str]:
     """r["8k"]["events"] 里近 RATING_DAYS 个交易日的申报 (含 ⚪)。"""
-    start = since(today).isoformat()
+    start = since(today, holidays=holidays).isoformat()
     out = []
     for e in (r.get("8k") or {}).get("events", []) or []:
         if e.get("filed", "") < start:
@@ -216,8 +218,10 @@ def explain(sym: str, close: pd.Series, change_pct: float, peer: str,
 
 def run(results: list[dict], cfgs: dict, hist: dict, today: date, s: dict, *,
         bench: dict[str, pd.Series] | None = None, now: datetime | None = None,
-        ratings_fn=fetch_ratings, news_fn=fetch_news, bench_fn=fetch_bench) -> dict:
-    """给触发的个股挂 r["why"]; 返回 {"n", "errors"}。整段失败由调用方兜底。"""
+        ratings_fn=fetch_ratings, news_fn=fetch_news, bench_fn=fetch_bench,
+        holidays=()) -> dict:
+    """给触发的个股挂 r["why"]; 返回 {"n", "errors"}。整段失败由调用方兜底。
+    holidays = NYSE 休市日 (回看"近 2 个交易日"用)。"""
     stocks = [r for r in results
               if cfgs[r["symbol"]].get("kind", "stock") == "stock" and r.get("tech")]
     errors: dict[str, str] = {}
@@ -227,10 +231,17 @@ def run(results: list[dict], cfgs: dict, hist: dict, today: date, s: dict, *,
         return {"n": 0, "errors": errors}
     if bench is None:
         peers = sorted({cfgs[r["symbol"]].get("peer") for r in stocks} - {None, ""})
+        want = [MARKET] + peers
         try:
-            bench = bench_fn([MARKET] + peers)
+            bench = bench_fn(want)
         except Exception as e:      # noqa: BLE001
             bench, errors["bench"] = {}, f"{type(e).__name__}: {e}"
+        else:
+            # 请求成功但缺了 (Yahoo 回空表 / 少列): fetch_bench 会静默丢掉, 这里要报出来
+            # (#47 评审) —— 否则报告既没有 β 拆解也没有"取不到"的提示
+            lost = [x for x in want if x not in bench]
+            if lost:
+                errors["bench"] = f"Yahoo 没返回 {', '.join(lost)}"
     now = now or datetime.now(timezone.utc)
     n = 0
     for r in stocks:
@@ -244,7 +255,7 @@ def run(results: list[dict], cfgs: dict, hist: dict, today: date, s: dict, *,
         if info is None:
             continue
         n += 1
-        info["filings"] = filing_lines(r, today)
+        info["filings"] = filing_lines(r, today, holidays)
         ref = info["ref"]
         if ref is not None and abs(ref["z"]) < 1:
             # 基本是 β: 拆解那一行就是答案, 不去翻评级和新闻 (省两个请求, 也不堆噪声)
@@ -252,7 +263,7 @@ def run(results: list[dict], cfgs: dict, hist: dict, today: date, s: dict, *,
             r["why"] = info
             continue
         try:
-            info["ratings"] = rating_lines(ratings_fn(sym), today)
+            info["ratings"] = rating_lines(ratings_fn(sym), today, holidays)
         except Exception as e:      # noqa: BLE001
             info["ratings"], info["ratings_err"] = [], f"{type(e).__name__}"
         try:
