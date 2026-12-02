@@ -10374,10 +10374,10 @@ class TestCtaClassify(unittest.TestCase):
         self.assertNotIn("对冲便宜", cta.classify(m, _vix(0.85, v=15.0))["reason"])
 
     def test_exhausted_position_boundary(self):
-        r = cta.classify(_cta_m(pct=20.0, pos=-0.5), _vix(0.97))
+        r = cta.classify(_cta_m(pct=20.0, pos=-0.2), _vix(0.97))
         self.assertEqual(r["state"], "exhausted")
-        self.assertIn("离满空只剩 0.50", r["reason"])
-        self.assertEqual(cta.classify(_cta_m(pct=5.0, pos=-0.4999), _vix(0.97))["state"],
+        self.assertIn("仓位 -0.20（已转空）", r["reason"])
+        self.assertEqual(cta.classify(_cta_m(pct=5.0, pos=-0.1999), _vix(0.97))["state"],
                          "neutral")
 
     def test_flat_position_at_low_percentile_is_not_exhausted(self):

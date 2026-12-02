@@ -14,10 +14,15 @@ CTA 什么时候卖没法提前看到, 但还**剩多少**可以算: 模型是�
   selling    (红) 市场恐慌中: VIX/VIX3M ≥ 1 (期限结构倒挂) 且 1/3/6 个月信号
              至少一个已翻空。key 叫 selling, 但测的是**市场恐慌**, 不是模型自己
              在卖: QQQ 2026-11-17–27 一直是这个状态, 模型仓位只从 −0.23 到 −0.24。
-  exhausted  (绿) CTA 没多少可卖了: 仓位 ≤ EXHAUSTED_POS (离满空只剩半格以内),
-             EWMA 波动率比近 VOL_PEAK_SESSIONS 个交易日的峰值回落 ≥ VOL_DECLINE,
-             且 VIX 未倒挂。2016–2026 之后 10 天仓位再降 ≥0.25 的概率 0%; 但说的
-             是 CTA 的流向, 不是价格: 之后 20 天跌 ≥5% 仍有 28–29%。
+  exhausted  (绿) CTA 短期不会再大卖: 仓位 ≤ EXHAUSTED_POS (已转空), EWMA
+             波动率比近 VOL_PEAK_SESSIONS 个交易日的峰值回落 ≥ VOL_DECLINE, 且
+             VIX 未倒挂。**只回答"CTA 还会不会大量卖", 不是买点。** 2016–2026:
+             之后 10 天 CTA 再卖 ≥0.5 的几乎没有 (QQQ 0/209、SPY 1/155 天), 再卖
+             ≥0.25 的 21% / 18%, 集中在 2022 熊市; 但之后 20 天价格跌 ≥5% 的概率
+             QQQ 44%、SPY 31%, 比平时 (24% / 15%) 还高。2026-11 是反例: QQQ 11/4
+             触发, 第二天跌 6.5%; 11/12–13 触发, 11/20 又跌 5.7% —— 这期间模型
+             仓位一直在 −0.17 到 −0.24, 下跌的驱动力不是 CTA。门槛不取 −0.5: 那样
+             一年只触发约 5 天 (2026 年 0 天), 价格表现 (28–29% 跌 ≥5%) 也不更好。
              2026-12-02 之前是"分位 ≤ 20": 模型长期偏多, 仓位回到 0 就排进最低
              20%, 离满空还有一整格 (SPY 2026-03-11 仓位 0.00, 3/25 降到 −0.57),
              22% 的这种日子 10 天内转成 selling。见 lesson.md 同日条目。
@@ -64,7 +69,7 @@ INDEXES = {"QQQ": "纳指 100", "SPY": "标普 500"}
 
 LOADED_PCTL = 90.0
 LOADED_FLIP_PCT = 3.0         # 现价比最近的 1/3/6 个月翻转位高不到 3%
-EXHAUSTED_POS = -0.5          # 仓位 ≤ 此值 = 离满空只剩半格以内
+EXHAUSTED_POS = -0.2          # 仓位 ≤ 此值 = 已转空; 理由见文件头
 VOL_PEAK_SESSIONS = 63        # "近期峰值" = 近 ~3 个月 EWMA 波动率的最高点
 VOL_DECLINE = 0.05            # 比峰值回落至少 5% (相对)
 VIX_INVERTED = 1.0            # VIX / VIX3M ≥ 此值 = 倒挂
@@ -223,7 +228,7 @@ def classify(m: dict, vix: dict | None) -> dict:
     if (low and m["vol_off_peak"] >= VOL_DECLINE
             and ratio is not None and ratio < VIX_INVERTED):
         return {"state": "exhausted",
-                "reason": f"仓位 {m['position']:+.2f}，离满空只剩 {m['position'] + 1:.2f}，"
+                "reason": f"仓位 {m['position']:+.2f}（已转空），"
                           f"波动率 {m['vol']:.0%} 比 "
                           f"{m['vol_peak_date'][5:].replace('-', '/')} 的峰值 "
                           f"{m['vol_peak']:.0%} 回落 {m['vol_off_peak']:.0%}，"
@@ -282,14 +287,14 @@ def compute(vix: dict | None, now_et: datetime,
 STATE_LABEL = {
     "selling": ("🔴", "市场恐慌中 (selling)"),
     "loaded": ("ℹ️", "满仓 (loaded，提示不是报警)"),
-    "exhausted": ("🟢", "CTA 没多少可卖了 (exhausted)"),
+    "exhausted": ("🟢", "CTA 短期不会再大卖 (exhausted)"),
     "neutral": ("⚪", "中性 (neutral)"),
     "unknown": ("❔", "判断不了 (unknown)"),
 }
 ACTION = {
     "selling": "不加仓，按止损执行",
     "loaded": "真破位时机械卖盘最大，现在对冲成本低",
-    "exhausted": "CTA 短期不会再大量卖；不代表价格跌完",
+    "exhausted": "CTA 短期不会再大量卖；这不是买点，卖盘可能来自别处（2026-11 两次触发后都又跌了 5% 以上）",
 }
 
 
