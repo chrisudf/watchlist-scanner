@@ -11112,6 +11112,10 @@ class VolumeProfileTests(unittest.TestCase):
         out = vpm.profiles(_vp_hist(rows))
         self.assertEqual([out[k]["bars"] for k in ("3M", "6M", "12M")], [63, 126, 252])
         self.assertFalse(out["12M"]["partial"])
+        # period="1y" 只给 250 根时 12M 也不算不满
+        out250 = vpm.profiles(_vp_hist(rows[:250]))
+        self.assertFalse(out250["12M"]["partial"])
+        self.assertTrue(vpm.profiles(_vp_hist(rows[:240]))["12M"]["partial"])
         self.assertIsNone(vpm.profiles(pd.DataFrame({"Close": [1.0]})))   # 缺列不抛
 
     def test_block_renders_one_row_per_ticker(self):

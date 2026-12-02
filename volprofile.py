@@ -25,6 +25,7 @@ import pandas as pd
 
 WINDOWS = (("3M", 63), ("6M", 126), ("12M", 252))
 THICK, HOLLOW = 1.2, 0.6
+PARTIAL_SLACK = 5
 
 
 def unadjust_dividends(hist: pd.DataFrame) -> pd.DataFrame:
@@ -103,7 +104,8 @@ def profile(hist: pd.DataFrame, n_bars: int, rows: int = 30,
     else:
         pos = "inside"
     return {
-        "bars": len(h), "partial": len(h) < n_bars,
+        # 留 5 根余量: scanner 拉的 period="1y" 通常只有 250–251 根, 不该把 12M 标成不满
+        "bars": len(h), "partial": len(h) < n_bars - PARTIAL_SLACK,
         "start": str(h.index[0].date()), "end": str(h.index[-1].date()),
         "low": bot, "high": top, "rows": rows,
         "poc": float((edges[poc_i] + edges[poc_i + 1]) / 2),
