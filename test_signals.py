@@ -10179,6 +10179,349 @@ class TestOptflowScannerWiring(unittest.TestCase):
                         sc.SETTINGS_DEFAULTS["optflow_hot"])
 
 
+class TestOptflowReview(unittest.TestCase):
+    """月度复盘的期权异动段: 重放判断、放量后 OI/波动、OPEX、渲染、review.py 接线。"""
+    S = _of_settings()
+
+    def _hist(self, n=30, spike_at=(), sym="XYZ", start="2026-09-01"):
+        """n 个工作日样本; spike_at 里的下标张数/金额/Δ 都翻 3 倍, 下一行 OI +50%。"""
+        days = list(pd.bdate_range(start, periods=n).strftime("%Y-%m-%d"))
+        rows, oi = [], 10_000.0
+        for i, d in enumerate(days):
+            k = 3.0 if i in spike_at else 1.0
+            if i - 1 in spike_at:
+                oi *= 1.5
+            rows.append({"date": d, "symbol": sym, "method": of_.METHOD,
+                         "contracts": 1000 * k, "premium": 1e5 * k,
+                         "delta_sh": 5e4 * k, "oi": oi, "delta_covered": 1000 * k})
+        return pd.DataFrame(rows), days
+
+    def test_replay_is_causal_and_tags_spikes(self):
+        df, days = self._hist(20, spike_at=(15,))
+        rep = of_.replay(df, self.S)
+        self.assertEqual(len(rep), 20)
+        self.assertTrue(rep.iloc[:10]["rc"].isna().all())      # 前 10 行基线没满
+        self.assertAlmostEqual(rep.iloc[12]["rc"], 1.0)
+        self.assertEqual(rep.iloc[15]["tag"], "🔥全面放量")
+        self.assertAlmostEqual(rep.iloc[15]["oi_next"], 50.0)   # 第二天 OI 跟上
+        self.assertTrue(pd.isna(rep.iloc[16]["tag"]))
+        self.assertTrue(pd.isna(rep.iloc[-1]["oi_next"]))       # 最后一行没有"下一次"
+
+    def test_replay_uses_current_thresholds(self):
+        df, _ = self._hist(20, spike_at=(15,))
+        rep = of_.replay(df, _of_settings(optflow_hot=4.0))
+        self.assertTrue(rep["tag"].isna().all())
+
+    def test_replay_old_rows_without_delta_covered(self):
+        df, _ = self._hist(15, spike_at=(12,))
+        df = df.drop(columns=["delta_covered"])
+        rep = of_.replay(df, self.S)
+        self.assertEqual(rep.iloc[12]["tag"], "🔥全面放量")
+        self.assertTrue(of_.replay(None, self.S).empty)
+
+    def test_low_delta_coverage_replayed(self):
+        df, _ = self._hist(15, spike_at=(12,))
+        df.loc[12, "delta_covered"] = 100                       # 覆盖率 3%
+        rep = of_.replay(df, self.S)
+        self.assertTrue(pd.isna(rep.iloc[12]["rd"]))
+
+    def test_forward_moves_normalized(self):
+        rep = pd.DataFrame({"date": ["2026-11-02"], "symbol": ["XYZ"]})
+        idx = [date(2026, 10, 26) + timedelta(days=i) for i in range(14)]
+        px = [100.0] * len(idx)
+        for i in range(len(idx)):                      # 平常每天 ±1%
+            px[i] = 100.0 * (1.01 if i % 2 else 1.0)
+        k = idx.index(date(2026, 11, 2))
+        px[k + 1] = px[k] * 1.05                      # 第二天 5%
+        out = of_.forward_moves(rep, {"XYZ": pd.Series(px, index=idx)})
+        self.assertAlmostEqual(out.at[0, "fwd1"], 0.05, places=6)
+        self.assertGreater(out.at[0, "fwd1_norm"], 3)
+        self.assertIsNotNone(out.at[0, "fwd5"])
+        late = pd.DataFrame({"date": [idx[-1].isoformat()], "symbol": ["XYZ"]})
+        out = of_.forward_moves(late, {"XYZ": pd.Series(px, index=idx)})
+        self.assertIsNone(out.at[0, "fwd1"])          # 后面没有交易日
+
+    def test_opex(self):
+        self.assertEqual(of_.third_friday(2026, 12), date(2026, 12, 18))
+        self.assertTrue(of_.is_opex("2026-12-18"))
+        self.assertFalse(of_.is_opex("2026-12-11"))
+        # 第三个周五休市 → 周四
+        self.assertTrue(of_.is_opex("2027-03-18", holidays=frozenset({date(2027, 3, 19)})))
+
+    def test_stats_and_md(self):
+        df, days = self._hist(40, spike_at=(15, 25))
+        idx = [date.fromisoformat(d) for d in days] + [date(2026, 12, 30)]
+        px = [100.0 + (i % 2) for i in range(len(idx))]
+        st = of_.review_stats(df, {"XYZ": pd.Series(px, index=idx)}, self.S)
+        self.assertEqual((st["rows"], st["ready"], st["days"]), (40, 30, 40))
+        self.assertEqual(dict(st["tags"]), {"🔥全面放量": 2})
+        self.assertAlmostEqual(st["per_day"], 2 / 30)
+        groups = {g["name"]: g for g in st["groups"]}
+        self.assertEqual(groups["任一标签"]["n"], 2)
+        self.assertAlmostEqual(groups["任一标签"]["oi_next"], 50.0)
+        self.assertAlmostEqual(groups["无标签 (对照)"]["oi_next"], 0.0)
+        self.assertIsNotNone(st["opex"])
+        md = "\n".join(of_.review_md(st, self.S))
+        self.assertIn("## 期权异动复盘", md)
+        self.assertIn("| 🔥全面放量 | 2 |", md)
+        self.assertIn("基线已满", md)
+        self.assertIn("OPEX", md)
+
+    def test_md_empty_and_bootstrap(self):
+        md = "\n".join(of_.review_md(of_.review_stats(None, {}, self.S), self.S))
+        self.assertIn("还没有样本", md)
+        df, _ = self._hist(5)
+        md = "\n".join(of_.review_md(of_.review_stats(df, {}, self.S), self.S))
+        self.assertIn("基线还没攒满", md)
+
+    def test_review_section_and_md_wiring(self):
+        import review
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "optflow_history.csv"
+            with mock_attr(sc, "OPTFLOW_HISTORY", path), \
+                    mock_attr(sc, "load_config",
+                              lambda: (dict(sc.SETTINGS_DEFAULTS), {})), \
+                    mock_attr(review, "_closes", lambda *a, **k: {}):
+                self.assertIn("还没有样本", "\n".join(review.optflow_section()))
+                self._hist(12)[0].to_csv(path, index=False)
+                lines = review.optflow_section(today=date(2026, 12, 1))
+        self.assertIn("基线已满", "\n".join(lines))
+        md = review.summarize_md([], extra=["## 期权异动复盘", "x"])
+        self.assertIn("## 期权异动复盘", md)
+        self.assertLess(md.index("## 期权异动复盘"), md.index("不构成投资建议"))
+
+    def test_review_section_survives_price_failure(self):
+        import contextlib
+        import review
+
+        def boom(*a, **k):
+            raise RuntimeError("Too Many Requests")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "optflow_history.csv"
+            self._hist(15, spike_at=(12,))[0].to_csv(path, index=False)
+            with mock_attr(sc, "OPTFLOW_HISTORY", path), \
+                    mock_attr(sc, "load_config",
+                              lambda: (dict(sc.SETTINGS_DEFAULTS), {})), \
+                    mock_attr(review, "_closes", boom), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                md = "\n".join(review.optflow_section(today=date(2026, 12, 1)))
+        self.assertIn("🔥全面放量", md)
+        self.assertIn("— (0)", md)                     # 波动列留空
+
+    def test_history_keeps_delta_covered(self):
+        df = of_.append_history(None, [{"symbol": "XYZ",
+                                        "optflow": {"summary": _of_summary(cov=0.5)}}],
+                                "2026-12-01")
+        self.assertEqual(df.iloc[0]["delta_covered"], 500)
+
+
+# --- CTA 状态 (cta_state.py) ---------------------------------------------------
+
+import cta_state as cta
+
+
+def _cta_m(pct=50.0, flips=None, off_peak=0.10, vol=0.18, peak=0.20):
+    """手搭一个 index_model 输出。flips: {名字: distance_pct}, 正 = 翻转位在现价下方。"""
+    d = {"1m": 5.0, "3m": 6.0, "6m": 8.0, "12m": 10.0}
+    d.update(flips or {})
+    return {"as_of": "2026-11-30", "close": 100.0, "position": 0.5,
+            "percentile": pct, "vol": vol, "vol_peak": peak,
+            "vol_peak_date": "2026-10-15", "vol_off_peak": off_peak,
+            "flips": {n: {"level": round(100 / (1 + v / 100), 2),
+                          "distance_pct": v, "signal": cta._sign(v)}
+                      for n, v in d.items()}}
+
+
+def _vix(ratio, v=16.0):
+    return {"as_of": "2026-11-30", "vix": v, "vix3m": round(v / ratio, 2),
+            "ratio": ratio}
+
+
+class TestCtaClassify(unittest.TestCase):
+    def test_inversion_exactly_one_is_inverted(self):
+        m = _cta_m(flips={"1m": -1.0})
+        self.assertEqual(cta.classify(m, _vix(1.0))["state"], "selling")
+        self.assertIn("1 个月信号已翻空", cta.classify(m, _vix(1.0))["reason"])
+        self.assertNotEqual(cta.classify(m, _vix(0.999))["state"], "selling")
+
+    def test_inverted_without_a_short_signal_is_not_selling(self):
+        # 倒挂但 1/3/6 个月都还是多 (只有 12 个月翻空) -> 不是 selling
+        m = _cta_m(flips={"12m": -2.0})
+        self.assertEqual(cta.classify(m, _vix(1.05))["state"], "neutral")
+
+    def test_loaded_percentile_boundary(self):
+        m = _cta_m(pct=90.0, flips={"1m": 2.9})
+        r = cta.classify(m, _vix(0.9))
+        self.assertEqual(r["state"], "loaded")
+        self.assertIn("1 个月翻转位", r["reason"])
+        self.assertEqual(cta.classify(_cta_m(pct=89.9, flips={"1m": 2.9}),
+                                      _vix(0.9))["state"], "neutral")
+
+    def test_loaded_flip_distance_boundary(self):
+        # 不到 3% 才算; 恰好 3.0 不算
+        self.assertEqual(cta.classify(_cta_m(pct=95.0, flips={"3m": 3.0}),
+                                      _vix(0.9))["state"], "neutral")
+
+    def test_twelve_month_flip_does_not_count_for_loaded(self):
+        m = _cta_m(pct=97.0, flips={"12m": 0.5})
+        self.assertEqual(cta.classify(m, _vix(0.9))["state"], "neutral")
+
+    def test_loaded_cheap_hedge_note(self):
+        m = _cta_m(pct=95.0, flips={"6m": 1.0})
+        self.assertIn("对冲便宜", cta.classify(m, _vix(0.85, v=14.0))["reason"])
+        self.assertNotIn("对冲便宜", cta.classify(m, _vix(0.85, v=15.0))["reason"])
+
+    def test_exhausted_percentile_boundary(self):
+        self.assertEqual(cta.classify(_cta_m(pct=20.0), _vix(0.97))["state"],
+                         "exhausted")
+        self.assertEqual(cta.classify(_cta_m(pct=20.1), _vix(0.97))["state"],
+                         "neutral")
+
+    def test_exhausted_needs_vol_off_peak_and_no_inversion(self):
+        self.assertEqual(cta.classify(_cta_m(pct=10.0, off_peak=0.05),
+                                      _vix(0.97))["state"], "exhausted")
+        self.assertEqual(cta.classify(_cta_m(pct=10.0, off_peak=0.049),
+                                      _vix(0.97))["state"], "neutral")
+        # 倒挂恰好 1.0 (且没有翻空信号, 不是 selling) -> 也不是 exhausted
+        self.assertEqual(cta.classify(_cta_m(pct=10.0), _vix(1.0))["state"],
+                         "neutral")
+
+    def test_missing_vix_is_unknown_not_quiet(self):
+        self.assertEqual(cta.classify(_cta_m(flips={"3m": -1.0}), None)["state"],
+                         "unknown")
+        self.assertEqual(cta.classify(_cta_m(pct=10.0), None)["state"], "unknown")
+        # 不需要 VIX 的判断照常: 中位分位、无翻空 -> neutral; loaded 照判
+        self.assertEqual(cta.classify(_cta_m(), None)["state"], "neutral")
+        self.assertEqual(cta.classify(_cta_m(pct=95.0, flips={"1m": 1.0}),
+                                      None)["state"], "loaded")
+
+
+class TestCtaModel(unittest.TestCase):
+    def test_ewma_seeded_with_first_squared_return(self):
+        v = cta.ewma_vols([100.0, 101.0, 100.0])
+        self.assertIsNone(v[0])
+        r1, r2 = 0.01, 100.0 / 101.0 - 1
+        self.assertAlmostEqual(v[1], math.sqrt(r1 ** 2 * 252))
+        self.assertAlmostEqual(v[2], math.sqrt((0.94 * r1 ** 2 + 0.06 * r2 ** 2) * 252))
+
+    def test_percentile_is_mid_rank(self):
+        pos = [None] + [0.1] * 200 + [0.5] * 100 + [0.3]
+        # 301 个有效值: 200 个低于 0.3, 1 个等于 (自己)
+        self.assertAlmostEqual(cta.percentile(pos), (200 + 0.5) / 301 * 100)
+        self.assertIsNone(cta.percentile([0.1] * 251))
+
+    def test_percentile_uses_last_2520(self):
+        pos = [-1.0] * 1000 + [0.5] * 2519 + [0.0]
+        self.assertAlmostEqual(cta.percentile(pos), 0.5 / 2520 * 100)
+
+    def test_flip_levels_and_position_clip(self):
+        closes = [100.0 + 0.1 * i for i in range(300)]
+        f = cta.flip_levels(closes)
+        self.assertEqual(f["1m"]["level"], round(closes[-22], 2))
+        self.assertGreater(f["1m"]["distance_pct"], 0)
+        pos, _ = cta.positions(closes)
+        self.assertIsNone(pos[0])
+        self.assertEqual(pos[-1], 1.0)          # 低波动全多 -> 杠杆封顶后被 clip
+
+    def test_short_history_raises(self):
+        with self.assertRaises(cta.CtaError):
+            cta.index_model([(f"d{i}", 100.0 + i) for i in range(300)])
+
+
+class TestCtaFetchAndBlock(unittest.TestCase):
+    ROWS = [("2026-11-27", 100.0), ("2026-11-30", 101.0), ("2026-12-01", 99.0)]
+
+    def test_unsettled_bar_dropped(self):
+        open_ = datetime(2026, 12, 1, 15, 50, tzinfo=sc.ET)
+        self.assertEqual(cta.drop_unsettled(self.ROWS, open_)[-1][0], "2026-11-30")
+        just = datetime(2026, 12, 1, 16, 10, tzinfo=sc.ET)
+        self.assertEqual(cta.drop_unsettled(self.ROWS, just)[-1][0], "2026-11-30")
+        settled = datetime(2026, 12, 1, 16, 20, tzinfo=sc.ET)
+        self.assertEqual(cta.drop_unsettled(self.ROWS, settled)[-1][0], "2026-12-01")
+        nxt = datetime(2026, 12, 2, 9, 40, tzinfo=sc.ET)
+        self.assertEqual(cta.drop_unsettled(self.ROWS, nxt)[-1][0], "2026-12-01")
+
+    @staticmethod
+    def _rows(n=600, seed=3):
+        rng = np.random.default_rng(seed)
+        px = 100 * np.cumprod(1 + rng.normal(0.0003, 0.012, n))
+        days = pd.bdate_range(end="2026-11-30", periods=n)
+        return [(d.date().isoformat(), float(p)) for d, p in zip(days, px)]
+
+    def test_compute_reports_missing_index_and_neutral_reason(self):
+        now = datetime(2026, 12, 1, 9, 40, tzinfo=sc.ET)
+        out = cta.compute(_vix(0.97), now,
+                          fetch=lambda syms: {"XYZ": [], "QQQ": self._rows()})
+        self.assertIn("QQQ", out["indexes"])
+        self.assertTrue(any(e.startswith("SPY") for e in out["errors"]))
+        self.assertTrue(out["indexes"]["QQQ"]["reason"])   # neutral 也有一句
+        text = "\n".join(cta.block(out))
+        self.assertIn("## 市场状态（CTA）", text)
+        self.assertIn("取数失败 SPY", text)
+        self.assertIn("截至 2026-11-30 收盘", text)
+
+    def test_compute_all_missing_raises(self):
+        now = datetime(2026, 12, 1, 9, 40, tzinfo=sc.ET)
+        with self.assertRaises(cta.CtaError):
+            cta.compute(None, now, fetch=lambda syms: {})
+
+    def test_block_unknown_and_failure(self):
+        now = datetime(2026, 12, 1, 9, 40, tzinfo=sc.ET)
+        rows = self._rows()
+        out = cta.compute(None, now, fetch=lambda syms: {"QQQ": rows, "SPY": rows})
+        text = "\n".join(cta.block(out))
+        self.assertIn("VIX 收盘没取到", text)
+        self.assertIn("⚠️ CTA 状态取不到 (boom)", "\n".join(cta.block(None, "boom")))
+
+    def test_scanner_wiring_never_raises_and_renders_first(self):
+        now = datetime(2026, 12, 1, 9, 40, tzinfo=sc.ET)
+        regime = dict(TestRenderOpenZoneAlert.REGIME)
+
+        def boom(_):
+            raise RuntimeError("yahoo down")
+        sc.attach_cta(regime, now, fetch=boom)
+        self.assertIsNone(regime["cta"])
+        self.assertIn("yahoo down", regime["cta_error"])
+        text = sc.render_open([], regime, now, sc.SETTINGS_DEFAULTS)
+        self.assertIn("CTA 状态取不到", text)
+        rows = self._rows()
+        regime = dict(TestRenderOpenZoneAlert.REGIME)
+        sc.attach_cta(regime, now, fetch=lambda syms: {"QQQ": rows, "SPY": rows})
+        text = sc.render_open([], regime, now, sc.SETTINGS_DEFAULTS)
+        self.assertLess(text.index("市场状态（CTA）"), text.index("市场状态 (VIX/VIX3M)"))
+        ivdf = pd.DataFrame(columns=["date", "symbol", "iv30", "rv30"])
+        close = sc.render_close([], regime, ivdf, now.replace(hour=15, minute=45))
+        self.assertIn("**QQQ** 纳指 100", close)
+        self.assertLess(close.index("市场状态（CTA）"), close.index("市场状态 (VIX/VIX3M)"))
+        # 没跑 attach_cta 的 regime (旧 latest json / 测试夹具) 不出这段
+        self.assertNotIn("CTA", sc.render_open([], dict(TestRenderOpenZoneAlert.REGIME),
+                                               now, sc.SETTINGS_DEFAULTS))
+
+    def test_regime_records_settled_vix_close_not_intraday(self):
+        from unittest.mock import patch
+        idx = pd.bdate_range(end=pd.Timestamp(datetime.now(sc.ET).date())
+                             - pd.offsets.BDay(1), periods=60)
+        series = {"VIX": pd.Series([16.0] * 60, index=idx),
+                  "VIX3M": pd.Series([16.5] * 60, index=idx)}
+        now = datetime.now(sc.ET).replace(tzinfo=None)
+
+        def cboe(n):
+            if n in series:
+                return series[n]
+            raise RuntimeError("no vxn")
+        with patch.object(sc, "_cboe_series", side_effect=cboe), \
+             patch.object(sc, "_intraday_level",
+                          side_effect=lambda n: ({"VIX": 25.0, "VIX3M": 20.0}[n],
+                                                 now, "Yahoo")), \
+             patch.object(sc, "fetch_vx_curve", return_value={}), \
+             patch.object(sc, "fetch_vvix", return_value={}), \
+             patch.object(sc, "fetch_move", return_value={}):
+            r = sc.fetch_regime(sc.SETTINGS_DEFAULTS)
+        self.assertTrue(r["intraday"])
+        self.assertAlmostEqual(r["ratio"], 1.25)             # 盘中点照旧驱动 regime
+        self.assertEqual(r["vix_close"]["ratio"], round(16.0 / 16.5, 3))
+        self.assertEqual(r["vix_close"]["as_of"], str(idx[-1].date()))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
