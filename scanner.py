@@ -3848,7 +3848,7 @@ def alert_subject(subject: str) -> str:
 def report_alert_reasons(results, regime: dict, k8_meta=None,
                          stops: bool = True) -> list[str]:
     """开盘/尾盘报告要不要带 ALERT: 右侧止损 (只看尾盘 —— 止损以收盘为准)、VIX/VIX3M
-    当天穿过 1.0 (倒挂开始/解除)、尾盘按现价收盘 CTA 信号翻空或大幅减仓、新的 🔴 8-K 或增发 🟠 (盘前受理的只有开盘报告能
+    当天穿过 1.0 (倒挂开始/解除)、尾盘按现价收盘 CTA 大幅减仓 (PROJ_ALERT_SYMBOLS 里的指数, 现为空)、新的 🔴 8-K 或增发 🟠 (盘前受理的只有开盘报告能
     第一时间接上)。普通日子 = []。"""
     out = []
     stops = [r["symbol"] for r in results if stops and _has_stop(r)]
@@ -5631,10 +5631,6 @@ def main() -> int:
     except Exception as e:
         print(f"  subject summary failed ({e!r}) — 主题退回原格式",
               file=sys.stderr)
-    # 尾盘的 CTA 推算没做成也进主题 (不带 ALERT, 不改 quiet): "没有 CTA 警报"和
-    # "这次根本没检查"要分得清。放在摘要里, 不放末尾 —— 末尾的 quiet 是给过滤器认的
-    if mode == "close" and cta_state.projection_missing(regime.get("cta")):
-        subject_summary = (f"{subject_summary} · " if subject_summary else "") + "CTA推算缺"
     # 带 ALERT 的那封 (止损 / VIX 穿 1.0 / 🔴8-K / 增发🟠) 不能同时标 quiet:
     # 8-K 和增发不在"今日动作"里, 摘要会判成没新东西, 结果主题既 ALERT 又 quiet,
     # 邮箱的 quiet 过滤器会把它挪出收件箱, SCAN_EMAIL_SKIP_QUIET 更会直接不发

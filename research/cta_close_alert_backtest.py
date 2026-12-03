@@ -1,20 +1,23 @@
-"""尾盘 CTA ALERT 回测: cta_state.PROJ_ALERT_DELTA / PROJ_NEAR_PCT 两个阈值的依据。
+"""尾盘 CTA ALERT 回测: cta_state.PROJ_ALERT_SYMBOLS 为什么是空的 (尾盘推算只进报告)。
+
+2026-12-03 结论 (Yahoo 复权全历史): QQQ 单日 Δ仓位 ≤ −0.50 之后 20 天跌 ≥5% 的比例,
+2017-12 起 47% (n=17), 2000–2017-11 样本外 30% (n=54, 平时 29%), 全历史 34% (n=71),
+不如只看"当天跌 ≥1.5%"的 43%; SPY 15% 对平时 17%。先前按 Nasdaq 近 9 年得出的 53% (n=15)
+是那段时间特有的。复现: 不带参数跑全历史, 再用 --start / --end 切样本内外。
 
 尾盘报告按 15:45 的现价推算收盘后的仓位; 这里用**收盘价**代替 15:45 的价 (没有逐日
-盘中数据), 所以"推算"= 当天结算后的模型, ALERT 条件和 cta_state.project 一样:
-1/3/6 个月信号今天翻空, 或 Δ仓位 ≤ −门槛。统计:
+盘中数据), 所以"推算"= 当天结算后的模型。统计:
   1. 每年响几次 (按门槛分; 连续几天算一段, 段与段隔 ≥5 个交易日)
-     对照"只看当天跌 ≥1.5%": CTA 条件要比它明显好才有额外信息 (QQQ 有, SPY 没有)
+     对照"只看当天跌 ≥1.5%": CTA 条件要比它明显好才有额外信息
   2. 响了之后: 接下来 5 天模型仓位还降多少; 20 天内价格最多跌多少, 跌 ≥5% 的比例
      (和所有交易日的基准比)
   3. 贴线 (收盘离 1/3/6 个月翻转位 < PROJ_NEAR_PCT%) 一年有几天
   4. 累计减仓 (5 / 10 天累计 Δ、离 20 天内最高仓位), 每段只算条件第一次成立那天,
-     对照"只看价格: 10 天跌 ≥5% / 离 20 天高点跌 ≥5%"。2026-12-03 结论: QQQ 全比单日差
-     (10 天累计 Δ ≤ −1.00 之后跌 ≥5% 只有 8%, 平时 27% —— 慢慢减完 = 卖压已释放),
-     SPY 的 38% 和只看价格的 38% 一样 —— 都不进 ALERT
+     对照"只看价格: 10 天跌 ≥5% / 离 20 天高点跌 ≥5%"。全历史都在平时附近, 不进 ALERT
 
 运行:
   .venv/bin/python research/cta_close_alert_backtest.py            (Yahoo 复权全历史, 联网)
+  .venv/bin/python research/cta_close_alert_backtest.py --end 2017-11-30   (样本外那段)
   .venv/bin/python research/cta_close_alert_backtest.py --nasdaq   (Yahoo 不通时: Nasdaq 近 10 年,
                                                                     未按分红复权 —— 数字只作近似)
 
@@ -159,6 +162,8 @@ def cumulative(df: pd.DataFrame, years: float, low20: pd.Series, valid: pd.Serie
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--nasdaq", action="store_true", help="Yahoo 不通时用 Nasdaq 近 10 年 (未复权)")
+    ap.add_argument("--start", help="只统计这天及以后 (YYYY-MM-DD); 模型仍用之前的历史热身")
+    ap.add_argument("--end", help="只统计这天及以前 (YYYY-MM-DD)")
     args = ap.parse_args()
     if args.nasdaq:
         data = {s: nasdaq_closes(s) for s in cta.INDEXES}
@@ -167,7 +172,9 @@ def main() -> None:
         data = cta.fetch_closes(list(cta.INDEXES))
         print("数据: Yahoo 复权日收盘 (auto_adjust), 和尾盘报告同一来源")
     for sym in cta.INDEXES:
-        report(sym, daily(data[sym]))
+        df = daily(data[sym])
+        df = df[(df.index >= (args.start or "1900")) & (df.index <= (args.end or "2999"))]
+        report(sym, df)
 
 
 if __name__ == "__main__":
