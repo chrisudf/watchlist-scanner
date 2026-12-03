@@ -80,8 +80,16 @@ VOL_DECLINE = 0.05            # 比峰值回落至少 5% (相对)
 VIX_INVERTED = 1.0            # VIX / VIX3M ≥ 此值 = 倒挂
 CHEAP_HEDGE_VIX = 15.0
 
-# 尾盘 (15:45) 按现价收盘推算: 1/3/6 个月信号今天收盘会翻空, 或仓位降这么多, 邮件带 ALERT
-PROJ_ALERT_DELTA = 0.25
+# 尾盘 (15:45) 按现价收盘推算: 仓位一天降这么多, 邮件带 ALERT。只是翻空不带: 回测
+# (research/cta_close_alert_backtest.py, Nasdaq 近 9 年未复权) 里收盘翻空每个指数一年约
+# 11 段, 之后 20 天跌 ≥5% 的比例和平时差不多 (QQQ 31% 对 27%, SPY 20% 对 18%), 5 天内
+# 仓位还常回升 —— 推到手机是噪音。Δ ≤ −0.50: QQQ 一年 ~1.7 天, 跌 ≥5% 53% (n=15),
+# 只看"当天跌 ≥1.5%"是 34%。SPY 只进报告不 ALERT: Δ ≤ −0.50 一年 ~3.8 天, 24%; 怎么收紧
+# (当天跌 ≥1.5% 36%、Δ ≤ −0.70 33%) 都和只看当天跌 ≥1.5% 的 32% 差不多 —— SPY 杠杆常在
+# 1 倍左右, 一个信号翻转仓位就动 0.5, 这个门槛等于"单个信号翻空"。样本小, 换 Yahoo
+# 复权数据重跑后再定。
+PROJ_ALERT_DELTA = 0.50
+PROJ_ALERT_SYMBOLS = ("QQQ",)
 PROJ_NEAR_PCT = 0.3           # 现价离翻转位不到这么多 = 贴线, 最后 15 分钟可能来回穿
 
 # 16:00 ET 收盘后再等这么久才把当天 bar 当收盘 (半日市也按 16:00 算, 保守)
@@ -121,6 +129,125 @@ def fetch_closes(symbols: list[str]) -> dict[str, list[tuple[str, float]]]:
         out[sym] = [(ts.date().isoformat(), float(px))
                     for ts, px in close.items() if px > 0]
     return out
+
+
+# --- 备用: 本地缓存 + Nasdaq 现价 ------------------------------------------
+# Yahoo 不通 (429 / 空表) 时这段不能整段消失: 用上次取到的复权历史 (data/cta_closes.json),
+# 再用 Nasdaq /info 补最近一个收盘和盘中现价。不用 Nasdaq 的日线历史: 只有 10 年、
+# 未按分红复权, 和 Yahoo 的复权价拼起来, 回看期的比值会差一个分红。
+
+_NASDAQ_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+
+
+def write_cache(path, data: dict, now_et: datetime) -> None:
+    """取数成功后存一份结算收盘 (当天未收盘的那根不存)。写不了只打一行 stderr。"""
+    import json
+    import sys
+    try:
+        closes = {s: drop_unsettled(rows, now_et) for s, rows in data.items() if rows}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"saved_at": now_et.isoformat(), "closes": closes}),
+                        encoding="utf-8")
+    except OSError as exc:
+        print(f"  cta: 缓存没写成 ({exc})", file=sys.stderr)
+
+
+def read_cache(path) -> dict | None:
+    import json
+    try:
+        c = json.loads(path.read_text(encoding="utf-8"))
+        return c if isinstance(c.get("closes"), dict) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _nasdaq_ts(text: str) -> datetime | None:
+    """"Dec 2, 2026 6:57 PM ET" / "Closed at Dec 2, 2026 4:00 PM ET" -> 美东 naive datetime。"""
+    t = (text or "").replace("Closed at", "").replace("ET", "").strip()
+    try:
+        return datetime.strptime(t, "%b %d, %Y %I:%M %p")
+    except ValueError:
+        return None
+
+
+def nasdaq_quote(sym: str) -> dict:
+    """{"close": (日期, 价) | None, "live": (日期, 价) | None}。
+    close = secondaryData 的 "Closed at … 4:00 PM" (正式收盘); live = primaryData 在
+    09:30–16:00 之间的实时成交。盘前 / 盘后成交两个都不算 (半日市盘后价 ≠ 收盘价)。"""
+    import json
+    import urllib.request
+    req = urllib.request.Request(
+        f"https://api.nasdaq.com/api/quote/{sym}/info?assetclass=etf",
+        headers={"User-Agent": _NASDAQ_UA, "Origin": "https://www.nasdaq.com",
+                 "Referer": "https://www.nasdaq.com/"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        d = json.load(r)["data"]
+    px = lambda blk: float(blk["lastSalePrice"].replace("$", "").replace(",", ""))
+    out = {"close": None, "live": None}
+    sec = d.get("secondaryData") or {}
+    ts = _nasdaq_ts(sec.get("lastTradeTimestamp"))
+    if ts and "Closed" in (sec.get("lastTradeTimestamp") or "") and sec.get("lastSalePrice"):
+        out["close"] = (ts.date().isoformat(), px(sec))
+    pri = d.get("primaryData") or {}
+    ts = _nasdaq_ts(pri.get("lastTradeTimestamp"))
+    if ts and pri.get("lastSalePrice"):
+        if "Closed" in (pri.get("lastTradeTimestamp") or ""):
+            out["close"] = out["close"] or (ts.date().isoformat(), px(pri))
+        elif dtime(9, 30) <= ts.time() < dtime(16, 0) and pri.get("isRealTime"):
+            out["live"] = (ts.date().isoformat(), px(pri))
+    return out
+
+
+def _next_session(last: str, holidays) -> str:
+    """last 之后的下一个交易日 (跳周末和 holidays)。"""
+    from datetime import date, timedelta
+    d = date.fromisoformat(last) + timedelta(days=1)
+    while d.weekday() >= 5 or d in holidays:
+        d += timedelta(days=1)
+    return d.isoformat()
+
+
+def load_closes(symbols: list[str], now_et: datetime, cache_path, holidays=frozenset(),
+                fetch: Callable | None = None, quote: Callable | None = None
+                ) -> tuple[dict, str | None]:
+    """(数据, 备用说明)。Yahoo 齐了: 顺手写缓存, 说明为 None。缺了: 缺的标的用缓存,
+    Nasdaq 补的收盘 / 现价只接在缓存最后一天的**下一个交易日** (中间缺天就不接 ——
+    回看期按根数数, 缺一根全部错位)。缓存也没有就原样返回, 由 compute 报取不到。"""
+    fetch = fetch or fetch_closes          # 运行时取, 测试能整模块换桩
+    quote = quote or nasdaq_quote
+    try:
+        data, err = fetch(symbols), None
+    except Exception as exc:
+        data, err = {}, f"{type(exc).__name__}: {exc}"
+    missing = [s for s in symbols if not data.get(s)]
+    if not missing:
+        write_cache(cache_path, data, now_et)
+        return data, None
+    cache = read_cache(cache_path)
+    if not cache:
+        return data, None
+    parts = []
+    for sym in missing:
+        rows = [tuple(r) for r in cache["closes"].get(sym) or []]
+        if not rows:
+            continue
+        added = []
+        try:
+            q = quote(sym)
+        except Exception:
+            q = {}
+        for key in ("close", "live"):
+            bar = q.get(key)
+            if bar and bar[0] == _next_session(rows[-1][0], holidays):
+                rows.append(bar)
+                added.append("收盘" if key == "close" else "盘中价")
+        data[sym] = rows
+        parts.append(f"{sym} 用 {rows[-1 - len(added)][0]} 的缓存"
+                     + (f" + Nasdaq {'、'.join(added)}" if added else "（Nasdaq 没补上）"))
+    if not parts:
+        return data, None
+    return data, f"Yahoo 取不到（{err or '缺 ' + '、'.join(missing)}）：" + "；".join(parts)
 
 
 # --- 模型 --------------------------------------------------------------------
@@ -272,8 +399,7 @@ def project(settled: dict, rows: list[tuple[str, float]]) -> dict:
     near = [n for n in ("1m", "3m", "6m")
             if abs(m["flips"][n]["distance_pct"]) < PROJ_NEAR_PCT]
     delta = round(m["position"] - settled["position"], 4)
-    alert = (any(v == "short" for n, v in turned.items() if n != "12m")
-             or delta <= -PROJ_ALERT_DELTA)
+    alert = delta <= -PROJ_ALERT_DELTA
     return {"date": rows[-1][0], "price": m["close"], "position": m["position"],
             "delta": delta, "flips": m["flips"], "turned": turned, "near": near,
             "alert": alert}
@@ -308,7 +434,10 @@ def compute(vix: dict | None, now_et: datetime,
         indexes[sym] = {"label": label, **m, **c}
         if with_projection:
             today = len(raw) == len(rows) + 1 and raw[-1][0] == now_et.date().isoformat()
-            indexes[sym]["projection"] = project(m, raw) if today else None
+            pj = project(m, raw) if today else None
+            if pj:
+                pj["alert"] = pj["alert"] and sym in PROJ_ALERT_SYMBOLS
+            indexes[sym]["projection"] = pj
     if not indexes:
         raise CtaError("；".join(errors) or "没有指数数据")
     return {"as_of": max(i["as_of"] for i in indexes.values()),
@@ -356,6 +485,14 @@ def projection_line(m: dict) -> str:
     return head + "；" + "；".join(parts) + tail + "。"
 
 
+def projection_missing(cta: dict | None) -> bool:
+    """尾盘推算没做成 (整段取不到, 或某个指数没有今天的价) —— 邮件主题要写出来,
+    "没有 ALERT" 和 "ALERT 坏了" 得分得清。"""
+    idx = (cta or {}).get("indexes") or {}
+    return not idx or len(idx) < len(INDEXES) or any(m.get("projection") is None
+                                                    for m in idx.values())
+
+
 def alert_reasons(cta: dict | None) -> list[str]:
     """尾盘按现价收盘会翻空 / 大幅减仓的指数 -> 邮件 ALERT 原因。"""
     out = []
@@ -383,6 +520,8 @@ def block(cta: dict | None, error: str | None = None) -> list[str]:
             lines.append(projection_line(m))
     for e in cta.get("errors") or []:
         lines.append(f"- ⚠️ 取数失败 {e}")
+    if cta.get("source_note"):
+        lines.append(f"- ⚠️ {cta['source_note']}")
     vix = cta.get("vix")
     if vix:
         vtxt = (f"VIX/VIX3M {vix['ratio']:.3f}（VIX {vix['vix']:.2f} / "
@@ -394,6 +533,6 @@ def block(cta: dict | None, error: str | None = None) -> list[str]:
     lines += [f"- 截至 {cta['as_of']} 收盘 · {vtxt} · 模型：1/3/6/12 个月趋势信号 × "
               f"{TARGET_VOL:.0%} 波动目标，分位比的是敞口在近 10 年的排名", ""]
     if any("projection" in m for m in cta["indexes"].values()):
-        lines[-1:-1] = ["- 「按现价收盘」用 Yahoo 当天盘中价当收盘重算：只认收盘，"
+        lines[-1:-1] = ["- 「按现价收盘」用当天盘中价（Yahoo，不通时 Nasdaq）当收盘重算：只认收盘，"
                         "最后 15 分钟还会变；真实 CTA 也不一定收盘就调仓"]
     return lines

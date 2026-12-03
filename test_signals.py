@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error as _urlerr
+import urllib.request
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -37,12 +38,23 @@ def _cta_fetch_offline(symbols):
 _CTA_FETCH_REAL = cta_state.fetch_closes
 
 
+_CTA_QUOTE_REAL, _CTA_CACHE_REAL = cta_state.nasdaq_quote, cta_state.read_cache
+_CTA_MISSING_REAL = cta_state.projection_missing
+
+
 def setUpModule():
+    # 备用路径 (缓存 + Nasdaq) 也断开: 开发机 data/ 里可能有真缓存, 不能让它进测试。
+    # 桩下 CTA 永远取不到, 主题的"CTA推算缺"也关掉, 只在专门的测试里打开
     cta_state.fetch_closes = _cta_fetch_offline
+    cta_state.nasdaq_quote = _cta_fetch_offline
+    cta_state.read_cache = lambda path: None
+    cta_state.projection_missing = lambda cta: False
 
 
 def tearDownModule():
     cta_state.fetch_closes = _CTA_FETCH_REAL
+    cta_state.nasdaq_quote, cta_state.read_cache = _CTA_QUOTE_REAL, _CTA_CACHE_REAL
+    cta_state.projection_missing = _CTA_MISSING_REAL
 
 
 def series(vals):
@@ -9656,6 +9668,16 @@ class TestEmailSubjectMain(unittest.TestCase):
         self.assertTrue(self._latest()["quiet"])
         self.assertEqual(self._latest()["generated_et"][:10], self._today())
 
+    def test_close_subject_says_when_cta_projection_is_missing(self):
+        with mock_attr(cta_state, "projection_missing", _CTA_MISSING_REAL):
+            self.assertEqual(self._main("--mode", "close"), 0)
+            self.assertEqual(self._main("--mode", "open", "--force"), 0)
+        close_subj, open_subj = self.sent[0][1], self.sent[1][1]
+        self.assertTrue(close_subj.startswith("[watchlist] 取数失败 SOFI,QQQ · CTA推算缺 — "),
+                        close_subj)
+        self.assertNotIn("ALERT", close_subj)
+        self.assertNotIn("CTA推算缺", open_subj)       # 开盘本来就不推算
+
     def test_alert_report_is_never_quiet(self):
         # 8-K/增发不在"今日动作"里, 摘要会判 quiet — 但带 ALERT 的那封不能再挂 quiet,
         # 否则 quiet 过滤器把它挪出收件箱 (SCAN_EMAIL_SKIP_QUIET 时干脆不发)
@@ -10382,6 +10404,99 @@ class TestCtaGolden(unittest.TestCase):
                     self.assertEqual(m["flips"][n]["signal"], f["signal"])
 
 
+class TestCtaFallback(unittest.TestCase):
+    """Yahoo 不通: 缓存 + Nasdaq /info。缓存读写和 Nasdaq 都在模块级被桩掉了, 这里用真函数。"""
+    NOW = datetime(2026, 12, 2, 15, 45, tzinfo=sc.ET)          # 周三尾盘
+    ROWS = [("2026-11-27", 100.0), ("2026-11-30", 101.0), ("2026-12-01", 102.0)]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "cta_closes.json"
+        self.patches = [mock_attr(cta_state, "read_cache", _CTA_CACHE_REAL)]
+        for p_ in self.patches:
+            p_.__enter__()
+
+    def tearDown(self):
+        for p_ in reversed(self.patches):
+            p_.__exit__()
+        self.tmp.cleanup()
+
+    def _load(self, fetch, quote):
+        return cta_state.load_closes(["QQQ", "SPY"], self.NOW, self.path, sc.NYSE_HOLIDAYS,
+                                     fetch=fetch, quote=quote)
+
+    def test_yahoo_ok_writes_settled_cache(self):
+        live = self.ROWS + [("2026-12-02", 99.0)]                  # 今天未收盘的那根
+        data, note = self._load(lambda s: {"QQQ": live, "SPY": live},
+                                lambda s: self.fail("Yahoo 好的时候不该问 Nasdaq"))
+        self.assertIsNone(note)
+        self.assertEqual(data["QQQ"][-1][0], "2026-12-02")       # 返回的照旧带今天
+        cached = json.loads(self.path.read_text(encoding="utf-8"))["closes"]["QQQ"]
+        self.assertEqual(cached[-1], ["2026-12-01", 102.0])        # 缓存只存结算的
+
+    def test_yahoo_down_uses_cache_plus_nasdaq_live(self):
+        self._load(lambda s: {"QQQ": self.ROWS, "SPY": self.ROWS}, None)
+
+        def boom(_):
+            raise RuntimeError("429")
+        data, note = self._load(boom, lambda s: {"close": ("2026-12-01", 102.5),
+                                                 "live": ("2026-12-02", 98.0)})
+        # 12-01 的收盘缓存里已有, 不重复接; 今天的盘中价接上 -> 尾盘照样能推算
+        self.assertEqual(data["QQQ"][-2:], [("2026-12-01", 102.0), ("2026-12-02", 98.0)])
+        self.assertIn("Yahoo 取不到（RuntimeError: 429）", note)
+        self.assertIn("QQQ 用 2026-12-01 的缓存 + Nasdaq 盘中价", note)
+
+    def test_gap_is_not_bridged(self):
+        self._load(lambda s: {"QQQ": self.ROWS[:2], "SPY": self.ROWS[:2]}, None)   # 缓存到 11-30
+        data, note = self._load(lambda s: {}, lambda s: {"close": None,
+                                                         "live": ("2026-12-02", 98.0)})
+        self.assertEqual(data["QQQ"][-1], ("2026-11-30", 101.0))  # 缺 12-01, 今天的不接
+        self.assertIn("Nasdaq 没补上", note)
+
+    def test_holiday_is_not_a_gap(self):
+        rows = [("2026-11-24", 100.0), ("2026-11-25", 101.0)]       # 11-26 感恩节
+        self._load(lambda s: {"QQQ": rows, "SPY": rows}, None)
+        now = datetime(2026, 11, 27, 12, 0, tzinfo=sc.ET)
+        data, _ = cta_state.load_closes(["QQQ"], now, self.path, sc.NYSE_HOLIDAYS,
+                                        fetch=lambda s: {},
+                                        quote=lambda s: {"close": None,
+                                                         "live": ("2026-11-27", 102.0)})
+        self.assertEqual(data["QQQ"][-1], ("2026-11-27", 102.0))
+
+    def test_no_cache_falls_through_to_the_old_error(self):
+        data, note = self._load(lambda s: {}, lambda s: self.fail("没缓存不用问"))
+        self.assertEqual((data, note), ({}, None))
+
+    def test_nasdaq_info_parsing(self):
+        after_hours = {"data": {
+            "primaryData": {"lastSalePrice": "$662.45", "isRealTime": True,
+                            "lastTradeTimestamp": "Dec 2, 2026 7:05 PM ET"},
+            "secondaryData": {"lastSalePrice": "$666.26", "isRealTime": False,
+                              "lastTradeTimestamp": "Closed at Dec 2, 2026 4:00 PM ET"}}}
+        intraday = {"data": {
+            "primaryData": {"lastSalePrice": "$1,001.50", "isRealTime": True,
+                            "lastTradeTimestamp": "Dec 3, 2026 3:44 PM ET"},
+            "secondaryData": None}}
+        pre = {"data": {
+            "primaryData": {"lastSalePrice": "$660.00", "isRealTime": True,
+                            "lastTradeTimestamp": "Dec 3, 2026 8:10 AM ET"},
+            "secondaryData": {"lastSalePrice": "$666.26",
+                              "lastTradeTimestamp": "Closed at Dec 2, 2026 4:00 PM ET"}}}
+        for payload, want in (
+                (after_hours, {"close": ("2026-12-02", 666.26), "live": None}),  # 盘后价不算收盘
+                (intraday, {"close": None, "live": ("2026-12-03", 1001.5)}),
+                (pre, {"close": ("2026-12-02", 666.26), "live": None})):         # 盘前价不算盘中
+            body = io.BytesIO(json.dumps(payload).encode())
+            with mock_attr(urllib.request, "urlopen", lambda req, timeout=None: body):
+                self.assertEqual(_CTA_QUOTE_REAL("QQQ"), want)
+
+    def test_block_shows_the_fallback(self):
+        rows = TestCtaFetchAndBlock._rows()
+        out = cta.compute(_vix(0.97), self.NOW, fetch=lambda s: {"QQQ": rows})
+        out["source_note"] = "Yahoo 取不到（429）：QQQ 用 2026-11-30 的缓存 + Nasdaq 盘中价"
+        self.assertIn("- ⚠️ Yahoo 取不到（429）", "\n".join(cta.block(out)))
+
+
 class TestCtaClassify(unittest.TestCase):
     def test_inversion_exactly_one_is_inverted(self):
         m = _cta_m(flips={"1m": -1.0})
@@ -10556,8 +10671,34 @@ class TestCtaFetchAndBlock(unittest.TestCase):
         self.assertIn("⚠️ 按现价", text)
         self.assertIn("1 个月信号翻空", text)
         self.assertIn("按模型 CTA 收盘后要减仓", text)
-        self.assertIn("「按现价收盘」用 Yahoo 当天盘中价", text)
+        self.assertIn("「按现价收盘」用当天盘中价", text)
         self.assertRegex(cta.alert_reasons(out)[0], r"^CTA QQQ (\S+/)?1m(/\S+)?翻空 Δ-0\.\d\d$")
+
+    def test_spy_projection_is_report_only(self):
+        # 同样尾盘大跌 12%: QQQ 带 ALERT, SPY 只进报告 (回测里 SPY 的门槛没有额外信息)
+        now = datetime(2026, 12, 1, 15, 45, tzinfo=sc.ET)
+        rows = self._live_rows(-0.12)
+        out = cta.compute(_vix(0.97), now, fetch=lambda s: {"QQQ": rows, "SPY": rows},
+                          with_projection=True)
+        q, s_ = out["indexes"]["QQQ"]["projection"], out["indexes"]["SPY"]["projection"]
+        self.assertEqual(q["delta"], s_["delta"])
+        self.assertLessEqual(s_["delta"], -cta.PROJ_ALERT_DELTA)
+        self.assertTrue(q["alert"])
+        self.assertFalse(s_["alert"])
+        self.assertEqual([r.split()[1] for r in cta.alert_reasons(out)], ["QQQ"])
+        self.assertNotIn("⚠️", cta.projection_line(out["indexes"]["SPY"]))
+        self.assertIn("1 个月信号翻空", cta.projection_line(out["indexes"]["SPY"]))
+
+    def test_flip_alone_is_reported_but_not_an_alert(self):
+        # 只翻空、仓位降得不多: 报告里写, 不推 ALERT (回测里是噪音)
+        m = {"position": 0.5, "projection": {
+            "date": "2026-12-01", "price": 100.0, "position": 0.2, "delta": -0.30,
+            "flips": {"1m": {"level": 101.0, "distance_pct": -0.99, "signal": -1.0}},
+            "turned": {"1m": "short"}, "near": [], "alert": False}}
+        line = cta.projection_line(m)
+        self.assertIn("1 个月信号翻空", line)
+        self.assertNotIn("⚠️", line)
+        self.assertEqual(cta.alert_reasons({"indexes": {"QQQ": m}}), [])
 
     def test_projection_quiet_day_and_near_line(self):
         now = datetime(2026, 12, 1, 15, 45, tzinfo=sc.ET)
@@ -10578,10 +10719,10 @@ class TestCtaFetchAndBlock(unittest.TestCase):
 
     def test_projection_big_deleverage_without_flip_alerts(self):
         m = {"position": 0.8, "projection": {
-            "date": "2026-12-01", "price": 100.0, "position": 0.5, "delta": -0.30,
+            "date": "2026-12-01", "price": 100.0, "position": 0.25, "delta": -0.55,
             "flips": {}, "turned": {}, "near": [], "alert": True}}
         self.assertIn("没有信号翻转；按模型 CTA 收盘后要减仓", cta.projection_line(m))
-        self.assertEqual(cta.alert_reasons({"indexes": {"SPY": m}}), ["CTA SPY 减仓 Δ-0.30"])
+        self.assertEqual(cta.alert_reasons({"indexes": {"SPY": m}}), ["CTA SPY 减仓 Δ-0.55"])
 
     def test_projection_missing_today_bar_and_open_mode(self):
         rows = self._rows()                              # 最后一根是 11-30, 今天没有 bar
