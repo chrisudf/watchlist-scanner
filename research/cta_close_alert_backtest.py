@@ -81,8 +81,13 @@ def episodes(days: pd.Index, all_days: pd.Index) -> int:
     return int(1 + (np.diff(pos) >= EPISODE_GAP).sum()) if len(pos) else 0
 
 
-def report(sym: str, df: pd.DataFrame) -> None:
-    years = (df.index[-1] - df.index[0]).days / 365.25
+def report(sym: str, df: pd.DataFrame, win: pd.Series | None = None) -> None:
+    """win: 只统计这些交易日 (--start / --end)。diff、滚动窗口、之后 5/20 天的结果都在
+    完整的 df 上算, 窗口只用来筛"哪些天算进统计" —— 先截 df 会让边界上的触发日丢掉
+    前面的历史或后面 20 天的结果。"""
+    win = pd.Series(True, index=df.index) if win is None else win
+    days = df.index[win]
+    years = (days[-1] - days[0]).days / 365.25
     delta = df["position"].diff()
     turned = pd.Series(False, index=df.index)
     for n in ("1m", "3m", "6m"):
@@ -90,15 +95,16 @@ def report(sym: str, df: pd.DataFrame) -> None:
     nxt5 = df["position"].shift(-5) - df["position"]
     low20 = (df["close"][::-1].rolling(FWD_DAYS, min_periods=FWD_DAYS).min()[::-1]
              .shift(-1) / df["close"] - 1)
-    valid = low20.notna()
+    valid = low20.notna() & win
     base = (low20[valid] <= DROP).mean()
 
-    print(f"\n## {sym}  {df.index[0]:%Y-%m-%d} → {df.index[-1]:%Y-%m-%d} ({years:.1f} 年)")
+    print(f"\n## {sym}  {days[0]:%Y-%m-%d} → {days[-1]:%Y-%m-%d} ({years:.1f} 年)")
     print(f"基准: 任一交易日之后 {FWD_DAYS} 天内跌 ≥{-DROP:.0%} 的比例 {base:.0%}")
     print("| 条件 | 天/年 | 段/年 | 之后5天仓位再变 (中位) | 20天内最大跌幅 (中位) | 20天内跌≥5% |")
     print("|---|---|---|---|---|---|")
 
     def row(label: str, mask: pd.Series) -> None:
+        mask = mask & win
         d = df.index[mask]
         v = mask & valid
         print(f"| {label} | {len(d) / years:.1f} | {episodes(d, df.index) / years:.1f} | "
@@ -117,12 +123,13 @@ def report(sym: str, df: pd.DataFrame) -> None:
     near = pd.Series(False, index=df.index)
     for n in ("1m", "3m", "6m"):
         near |= df[f"dist_{n}"].abs() < cta.PROJ_NEAR_PCT
+    near &= win
     print(f"\n贴线 (收盘离 1/3/6m 翻转位 < {cta.PROJ_NEAR_PCT}%): {near.sum() / years:.0f} 天/年; "
           f"其中当天就翻空 {(near & turned).sum() / max(near.sum(), 1):.0%}")
-    hits = df.index[delta <= -cta.PROJ_ALERT_DELTA]
+    hits = df.index[(delta <= -cta.PROJ_ALERT_DELTA) & win]
     print(f"Δ ≤ −{cta.PROJ_ALERT_DELTA:.2f} 的全部 {len(hits)} 天: "
           + ", ".join(f"{d:%Y-%m-%d}" for d in hits))
-    cumulative(df, years, low20, valid, delta)
+    cumulative(df, years, low20, valid, delta, win)
 
 
 def first_day(mask: pd.Series) -> pd.Series:
@@ -132,11 +139,13 @@ def first_day(mask: pd.Series) -> pd.Series:
 
 
 def cumulative(df: pd.DataFrame, years: float, low20: pd.Series, valid: pd.Series,
-               delta: pd.Series) -> None:
-    """分几步减完的仓位 (单日都没到门槛) 值不值得提醒: 和单日条件、只看价格的对照比。"""
+               delta: pd.Series, win: pd.Series) -> None:
+    """分几步减完的仓位 (单日都没到门槛) 值不值得提醒: 和单日条件、只看价格的对照比。
+    valid 已经和 win 取过交集; "每段第一天"在完整序列上判断, 再按 win 筛。"""
     p, c = df["position"], df["close"]
     fwd20 = c.shift(-FWD_DAYS) / c - 1
-    print(f"\n累计条件 (每段只算第一次成立那天; 平时 {FWD_DAYS} 天后收益中位 {fwd20.median():+.1%})")
+    print(f"\n累计条件 (每段只算第一次成立那天; 平时 {FWD_DAYS} 天后收益中位 "
+          f"{fwd20[win].median():+.1%})")
     print("| 条件 | 次数 | 每年 | 20天内跌≥5% | 20天后收益 (中位) |")
     print("|---|---|---|---|---|")
     rows = [
@@ -153,7 +162,7 @@ def cumulative(df: pd.DataFrame, years: float, low20: pd.Series, valid: pd.Serie
         ("对照: 只看价格, 离 20 天高点跌 ≥5%", c / c.rolling(20).max() - 1 <= -0.05),
     ]
     for label, mask in rows:
-        f = first_day(mask)
+        f = first_day(mask) & win
         v = f & valid
         print(f"| {label} | {int(f.sum())} | {f.sum() / years:.1f} | "
               f"{(low20[v] <= DROP).mean():.0%} (n={int(v.sum())}) | {fwd20[f].median():+.1%} |")
@@ -173,8 +182,9 @@ def main() -> None:
         print("数据: Yahoo 复权日收盘 (auto_adjust), 和尾盘报告同一来源")
     for sym in cta.INDEXES:
         df = daily(data[sym])
-        df = df[(df.index >= (args.start or "1900")) & (df.index <= (args.end or "2999"))]
-        report(sym, df)
+        win = pd.Series((df.index >= (args.start or "1900")) & (df.index <= (args.end or "2999")),
+                        index=df.index)
+        report(sym, df, win)
 
 
 if __name__ == "__main__":
