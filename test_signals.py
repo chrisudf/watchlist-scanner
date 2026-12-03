@@ -10358,6 +10358,30 @@ def _vix(ratio, v=16.0):
             "ratio": ratio}
 
 
+class TestCtaGolden(unittest.TestCase):
+    """testdata/cta_golden.json = cta-replicator (pandas, 以它为准) 算出的标准答案,
+    三个仓库同一份。这里不一致 = 本仓库的 cta_state.py 和另外两份分叉了。
+    有意改模型: 先在 cta-replicator 跑 tools/make_cta_golden.py, 再把文件原样复制过来。"""
+
+    def test_matches_cta_replicator(self):
+        g = json.loads((Path(__file__).parent / "testdata" / "cta_golden.json")
+                       .read_text(encoding="utf-8"))
+        rows = list(zip(g["dates"], g["closes"]))
+        for want in g["checks"]:
+            with self.subTest(date=want["date"]):
+                m = cta.index_model(rows[:want["n"]])
+                self.assertEqual(cta.classify(m, want["vix"])["state"], want["state"])
+                # index_model 按 4 位 / 1 位小数取整, 容差按取整给
+                for k, tol in (("position", 6e-5), ("exposure", 6e-5),
+                               ("percentile", 0.06), ("vol_off_peak", 6e-5)):
+                    self.assertAlmostEqual(m[k], want[k], delta=tol, msg=k)
+                for n, f in want["flips"].items():
+                    self.assertAlmostEqual(m["flips"][n]["level"], f["level"], delta=0.006)
+                    self.assertAlmostEqual(m["flips"][n]["distance_pct"], f["distance_pct"],
+                                           delta=0.006)
+                    self.assertEqual(m["flips"][n]["signal"], f["signal"])
+
+
 class TestCtaClassify(unittest.TestCase):
     def test_inversion_exactly_one_is_inverted(self):
         m = _cta_m(flips={"1m": -1.0})
