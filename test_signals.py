@@ -10467,6 +10467,28 @@ class TestCtaFallback(unittest.TestCase):
         data, note = self._load(lambda s: {}, lambda s: self.fail("没缓存不用问"))
         self.assertEqual((data, note), ({}, None))
 
+    def test_yahoo_history_without_todays_bar_gets_nasdaq_live(self):
+        # Yahoo 有历史但盘中没给今天那根 (SPY 齐全): 只给 QQQ 补 Nasdaq 盘中价, 尾盘照样能推算
+        live = self.ROWS + [("2026-12-02", 99.0)]
+        data, note = self._load(lambda s: {"QQQ": list(self.ROWS), "SPY": live},
+                                lambda s: {"close": None, "live": ("2026-12-02", 98.0)}
+                                if s == "QQQ" else self.fail("SPY 不用问"))
+        self.assertEqual(data["QQQ"][-1], ("2026-12-02", 98.0))
+        self.assertEqual(data["SPY"], live)
+        self.assertEqual(note, "QQQ Yahoo 缺今天的盘中价，用 Nasdaq 盘中价")
+
+    def test_yahoo_history_lagging_is_left_alone_outside_the_session(self):
+        # 盘后 (或 Yahoo 历史缺不止一天): 不接 Nasdaq 盘中价
+        after = datetime(2026, 12, 2, 16, 30, tzinfo=sc.ET)
+        data, note = cta_state.load_closes(
+            ["QQQ"], after, self.path, sc.NYSE_HOLIDAYS, fetch=lambda s: {"QQQ": list(self.ROWS)},
+            quote=lambda s: self.fail("盘后不该问"))
+        self.assertEqual((data["QQQ"][-1], note), (("2026-12-01", 102.0), None))
+        data, note = self._load(lambda s: {"QQQ": self.ROWS[:2], "SPY": self.ROWS[:2]},
+                                lambda s: {"close": None, "live": ("2026-12-02", 98.0)})
+        self.assertEqual(data["QQQ"][-1], ("2026-11-30", 101.0))   # 缺 12-01, 不跨天接
+        self.assertIn("Nasdaq 也没补上", note)
+
     def test_nasdaq_info_parsing(self):
         after_hours = {"data": {
             "primaryData": {"lastSalePrice": "$662.45", "isRealTime": True,

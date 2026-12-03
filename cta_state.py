@@ -208,6 +208,32 @@ def _next_session(last: str, holidays) -> str:
     return d.isoformat()
 
 
+def _patch_lagging(data: dict, symbols: list[str], now_et: datetime, holidays,
+                   quote: Callable) -> list[str]:
+    """盘中 Yahoo 给了历史、却没有今天那根 bar (盘中数据偶尔滞后): 用 Nasdaq 盘中价补上,
+    只接在 Yahoo 最后一根的下一个交易日 (= 今天)。就地改 data, 返回说明。"""
+    today = now_et.date()
+    if (today.weekday() >= 5 or today in holidays
+            or not dtime(9, 30) <= now_et.time() < dtime(16, 0)):
+        return []
+    out = []
+    for sym in symbols:
+        rows = data.get(sym)
+        if not rows or rows[-1][0] == today.isoformat():
+            continue
+        try:
+            bar = quote(sym).get("live")
+        except Exception:
+            bar = None
+        if (bar and bar[0] == today.isoformat()
+                and _next_session(rows[-1][0], holidays) == bar[0]):
+            data[sym] = list(rows) + [tuple(bar)]
+            out.append(f"{sym} Yahoo 缺今天的盘中价，用 Nasdaq 盘中价")
+        else:
+            out.append(f"{sym} Yahoo 缺今天的盘中价（Nasdaq 也没补上）")
+    return out
+
+
 def load_closes(symbols: list[str], now_et: datetime, cache_path, holidays=frozenset(),
                 fetch: Callable | None = None, quote: Callable | None = None
                 ) -> tuple[dict, str | None]:
@@ -220,14 +246,15 @@ def load_closes(symbols: list[str], now_et: datetime, cache_path, holidays=froze
         data, err = fetch(symbols), None
     except Exception as exc:
         data, err = {}, f"{type(exc).__name__}: {exc}"
+    lag = _patch_lagging(data, symbols, now_et, holidays, quote)
     missing = [s for s in symbols if not data.get(s)]
     if not missing:
         write_cache(cache_path, data, now_et)
-        return data, None
+        return data, ("；".join(lag) or None)
     cache = read_cache(cache_path)
     if not cache:
-        return data, None
-    parts = []
+        return data, ("；".join(lag) or None)
+    parts = lag
     for sym in missing:
         rows = [tuple(r) for r in cache["closes"].get(sym) or []]
         if not rows:
