@@ -80,16 +80,17 @@ VOL_DECLINE = 0.05            # 比峰值回落至少 5% (相对)
 VIX_INVERTED = 1.0            # VIX / VIX3M ≥ 此值 = 倒挂
 CHEAP_HEDGE_VIX = 15.0
 
-# 尾盘 (15:45) 按现价收盘推算: 仓位一天降这么多, 邮件带 ALERT。只是翻空不带: 回测
-# (research/cta_close_alert_backtest.py, Nasdaq 近 9 年未复权) 里收盘翻空每个指数一年约
-# 11 段, 之后 20 天跌 ≥5% 的比例和平时差不多 (QQQ 31% 对 27%, SPY 20% 对 18%), 5 天内
-# 仓位还常回升 —— 推到手机是噪音。Δ ≤ −0.50: QQQ 一年 ~1.7 天, 跌 ≥5% 53% (n=15),
-# 只看"当天跌 ≥1.5%"是 34%。SPY 只进报告不 ALERT: Δ ≤ −0.50 一年 ~3.8 天, 24%; 怎么收紧
-# (当天跌 ≥1.5% 36%、Δ ≤ −0.70 33%) 都和只看当天跌 ≥1.5% 的 32% 差不多 —— SPY 杠杆常在
-# 1 倍左右, 一个信号翻转仓位就动 0.5, 这个门槛等于"单个信号翻空"。样本小, 换 Yahoo
-# 复权数据重跑后再定。
+# 尾盘 (15:45) 按现价收盘推算的仓位变化**只进报告, 不带 ALERT** (PROJ_ALERT_SYMBOLS 为空)。
+# 2026-12-03 用 Yahoo 复权全历史重跑 research/cta_close_alert_backtest.py, 之后 20 天内
+# 跌 ≥5% 的比例:
+#   QQQ 单日 Δ ≤ −0.50: 2017-12 起 47% (n=17), 2000–2017-11 样本外 30% (n=54, 平时 29%),
+#       全历史 34% (n=71, 平时 28%) —— 不如只看"当天跌 ≥1.5%"的 43%
+#   SPY 单日 Δ ≤ −0.50: 全历史 15% (n=148, 平时 17%)
+#   收盘翻空: QQQ 31% / SPY 17%, 和平时一样
+# 先前定 QQQ ALERT 用的 53% (n=15, Nasdaq 近 9 年未复权) 是那 9 年特有的。机制留着
+# (alert_reasons / report_alert_reasons), 有新证据时把指数加回 PROJ_ALERT_SYMBOLS 即可。
 PROJ_ALERT_DELTA = 0.50
-PROJ_ALERT_SYMBOLS = ("QQQ",)
+PROJ_ALERT_SYMBOLS: tuple[str, ...] = ()
 PROJ_NEAR_PCT = 0.3           # 现价离翻转位不到这么多 = 贴线, 最后 15 分钟可能来回穿
 
 # 16:00 ET 收盘后再等这么久才把当天 bar 当收盘 (半日市也按 16:00 算, 保守)
@@ -512,16 +513,8 @@ def projection_line(m: dict) -> str:
     return head + "；" + "；".join(parts) + tail + "。"
 
 
-def projection_missing(cta: dict | None) -> bool:
-    """尾盘推算没做成 (整段取不到, 或某个指数没有今天的价) —— 邮件主题要写出来,
-    "没有 ALERT" 和 "ALERT 坏了" 得分得清。"""
-    idx = (cta or {}).get("indexes") or {}
-    return not idx or len(idx) < len(INDEXES) or any(m.get("projection") is None
-                                                    for m in idx.values())
-
-
 def alert_reasons(cta: dict | None) -> list[str]:
-    """尾盘按现价收盘会翻空 / 大幅减仓的指数 -> 邮件 ALERT 原因。"""
+    """尾盘按现价收盘大幅减仓的指数 -> 邮件 ALERT 原因。PROJ_ALERT_SYMBOLS 为空时恒为 []。"""
     out = []
     for sym, m in ((cta or {}).get("indexes") or {}).items():
         pj = m.get("projection")

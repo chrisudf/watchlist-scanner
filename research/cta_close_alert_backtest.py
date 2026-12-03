@@ -1,20 +1,23 @@
-"""尾盘 CTA ALERT 回测: cta_state.PROJ_ALERT_DELTA / PROJ_NEAR_PCT 两个阈值的依据。
+"""尾盘 CTA ALERT 回测: cta_state.PROJ_ALERT_SYMBOLS 为什么是空的 (尾盘推算只进报告)。
+
+2026-12-03 结论 (Yahoo 复权全历史): QQQ 单日 Δ仓位 ≤ −0.50 之后 20 天跌 ≥5% 的比例,
+2017-12 起 47% (n=17), 2000–2017-11 样本外 30% (n=54, 平时 29%), 全历史 34% (n=71),
+不如只看"当天跌 ≥1.5%"的 43%; SPY 15% 对平时 17%。先前按 Nasdaq 近 9 年得出的 53% (n=15)
+是那段时间特有的。复现: 不带参数跑全历史, 再用 --start / --end 切样本内外。
 
 尾盘报告按 15:45 的现价推算收盘后的仓位; 这里用**收盘价**代替 15:45 的价 (没有逐日
-盘中数据), 所以"推算"= 当天结算后的模型, ALERT 条件和 cta_state.project 一样:
-1/3/6 个月信号今天翻空, 或 Δ仓位 ≤ −门槛。统计:
+盘中数据), 所以"推算"= 当天结算后的模型。统计:
   1. 每年响几次 (按门槛分; 连续几天算一段, 段与段隔 ≥5 个交易日)
-     对照"只看当天跌 ≥1.5%": CTA 条件要比它明显好才有额外信息 (QQQ 有, SPY 没有)
+     对照"只看当天跌 ≥1.5%": CTA 条件要比它明显好才有额外信息
   2. 响了之后: 接下来 5 天模型仓位还降多少; 20 天内价格最多跌多少, 跌 ≥5% 的比例
      (和所有交易日的基准比)
   3. 贴线 (收盘离 1/3/6 个月翻转位 < PROJ_NEAR_PCT%) 一年有几天
   4. 累计减仓 (5 / 10 天累计 Δ、离 20 天内最高仓位), 每段只算条件第一次成立那天,
-     对照"只看价格: 10 天跌 ≥5% / 离 20 天高点跌 ≥5%"。2026-12-03 结论: QQQ 全比单日差
-     (10 天累计 Δ ≤ −1.00 之后跌 ≥5% 只有 8%, 平时 27% —— 慢慢减完 = 卖压已释放),
-     SPY 的 38% 和只看价格的 38% 一样 —— 都不进 ALERT
+     对照"只看价格: 10 天跌 ≥5% / 离 20 天高点跌 ≥5%"。全历史都在平时附近, 不进 ALERT
 
 运行:
   .venv/bin/python research/cta_close_alert_backtest.py            (Yahoo 复权全历史, 联网)
+  .venv/bin/python research/cta_close_alert_backtest.py --end 2017-11-30   (样本外那段)
   .venv/bin/python research/cta_close_alert_backtest.py --nasdaq   (Yahoo 不通时: Nasdaq 近 10 年,
                                                                     未按分红复权 —— 数字只作近似)
 
@@ -78,8 +81,13 @@ def episodes(days: pd.Index, all_days: pd.Index) -> int:
     return int(1 + (np.diff(pos) >= EPISODE_GAP).sum()) if len(pos) else 0
 
 
-def report(sym: str, df: pd.DataFrame) -> None:
-    years = (df.index[-1] - df.index[0]).days / 365.25
+def report(sym: str, df: pd.DataFrame, win: pd.Series | None = None) -> None:
+    """win: 只统计这些交易日 (--start / --end)。diff、滚动窗口、之后 5/20 天的结果都在
+    完整的 df 上算, 窗口只用来筛"哪些天算进统计" —— 先截 df 会让边界上的触发日丢掉
+    前面的历史或后面 20 天的结果。"""
+    win = pd.Series(True, index=df.index) if win is None else win
+    days = df.index[win]
+    years = (days[-1] - days[0]).days / 365.25
     delta = df["position"].diff()
     turned = pd.Series(False, index=df.index)
     for n in ("1m", "3m", "6m"):
@@ -87,15 +95,16 @@ def report(sym: str, df: pd.DataFrame) -> None:
     nxt5 = df["position"].shift(-5) - df["position"]
     low20 = (df["close"][::-1].rolling(FWD_DAYS, min_periods=FWD_DAYS).min()[::-1]
              .shift(-1) / df["close"] - 1)
-    valid = low20.notna()
+    valid = low20.notna() & win
     base = (low20[valid] <= DROP).mean()
 
-    print(f"\n## {sym}  {df.index[0]:%Y-%m-%d} → {df.index[-1]:%Y-%m-%d} ({years:.1f} 年)")
+    print(f"\n## {sym}  {days[0]:%Y-%m-%d} → {days[-1]:%Y-%m-%d} ({years:.1f} 年)")
     print(f"基准: 任一交易日之后 {FWD_DAYS} 天内跌 ≥{-DROP:.0%} 的比例 {base:.0%}")
     print("| 条件 | 天/年 | 段/年 | 之后5天仓位再变 (中位) | 20天内最大跌幅 (中位) | 20天内跌≥5% |")
     print("|---|---|---|---|---|---|")
 
     def row(label: str, mask: pd.Series) -> None:
+        mask = mask & win
         d = df.index[mask]
         v = mask & valid
         print(f"| {label} | {len(d) / years:.1f} | {episodes(d, df.index) / years:.1f} | "
@@ -114,12 +123,13 @@ def report(sym: str, df: pd.DataFrame) -> None:
     near = pd.Series(False, index=df.index)
     for n in ("1m", "3m", "6m"):
         near |= df[f"dist_{n}"].abs() < cta.PROJ_NEAR_PCT
+    near &= win
     print(f"\n贴线 (收盘离 1/3/6m 翻转位 < {cta.PROJ_NEAR_PCT}%): {near.sum() / years:.0f} 天/年; "
           f"其中当天就翻空 {(near & turned).sum() / max(near.sum(), 1):.0%}")
-    hits = df.index[delta <= -cta.PROJ_ALERT_DELTA]
+    hits = df.index[(delta <= -cta.PROJ_ALERT_DELTA) & win]
     print(f"Δ ≤ −{cta.PROJ_ALERT_DELTA:.2f} 的全部 {len(hits)} 天: "
           + ", ".join(f"{d:%Y-%m-%d}" for d in hits))
-    cumulative(df, years, low20, valid, delta)
+    cumulative(df, years, low20, valid, delta, win)
 
 
 def first_day(mask: pd.Series) -> pd.Series:
@@ -129,11 +139,13 @@ def first_day(mask: pd.Series) -> pd.Series:
 
 
 def cumulative(df: pd.DataFrame, years: float, low20: pd.Series, valid: pd.Series,
-               delta: pd.Series) -> None:
-    """分几步减完的仓位 (单日都没到门槛) 值不值得提醒: 和单日条件、只看价格的对照比。"""
+               delta: pd.Series, win: pd.Series) -> None:
+    """分几步减完的仓位 (单日都没到门槛) 值不值得提醒: 和单日条件、只看价格的对照比。
+    valid 已经和 win 取过交集; "每段第一天"在完整序列上判断, 再按 win 筛。"""
     p, c = df["position"], df["close"]
     fwd20 = c.shift(-FWD_DAYS) / c - 1
-    print(f"\n累计条件 (每段只算第一次成立那天; 平时 {FWD_DAYS} 天后收益中位 {fwd20.median():+.1%})")
+    print(f"\n累计条件 (每段只算第一次成立那天; 平时 {FWD_DAYS} 天后收益中位 "
+          f"{fwd20[win].median():+.1%})")
     print("| 条件 | 次数 | 每年 | 20天内跌≥5% | 20天后收益 (中位) |")
     print("|---|---|---|---|---|")
     rows = [
@@ -150,7 +162,7 @@ def cumulative(df: pd.DataFrame, years: float, low20: pd.Series, valid: pd.Serie
         ("对照: 只看价格, 离 20 天高点跌 ≥5%", c / c.rolling(20).max() - 1 <= -0.05),
     ]
     for label, mask in rows:
-        f = first_day(mask)
+        f = first_day(mask) & win
         v = f & valid
         print(f"| {label} | {int(f.sum())} | {f.sum() / years:.1f} | "
               f"{(low20[v] <= DROP).mean():.0%} (n={int(v.sum())}) | {fwd20[f].median():+.1%} |")
@@ -159,6 +171,8 @@ def cumulative(df: pd.DataFrame, years: float, low20: pd.Series, valid: pd.Serie
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--nasdaq", action="store_true", help="Yahoo 不通时用 Nasdaq 近 10 年 (未复权)")
+    ap.add_argument("--start", help="只统计这天及以后 (YYYY-MM-DD); 模型仍用之前的历史热身")
+    ap.add_argument("--end", help="只统计这天及以前 (YYYY-MM-DD)")
     args = ap.parse_args()
     if args.nasdaq:
         data = {s: nasdaq_closes(s) for s in cta.INDEXES}
@@ -167,7 +181,10 @@ def main() -> None:
         data = cta.fetch_closes(list(cta.INDEXES))
         print("数据: Yahoo 复权日收盘 (auto_adjust), 和尾盘报告同一来源")
     for sym in cta.INDEXES:
-        report(sym, daily(data[sym]))
+        df = daily(data[sym])
+        win = pd.Series((df.index >= (args.start or "1900")) & (df.index <= (args.end or "2999")),
+                        index=df.index)
+        report(sym, df, win)
 
 
 if __name__ == "__main__":

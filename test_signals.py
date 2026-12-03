@@ -39,22 +39,18 @@ _CTA_FETCH_REAL = cta_state.fetch_closes
 
 
 _CTA_QUOTE_REAL, _CTA_CACHE_REAL = cta_state.nasdaq_quote, cta_state.read_cache
-_CTA_MISSING_REAL = cta_state.projection_missing
 
 
 def setUpModule():
     # 备用路径 (缓存 + Nasdaq) 也断开: 开发机 data/ 里可能有真缓存, 不能让它进测试。
-    # 桩下 CTA 永远取不到, 主题的"CTA推算缺"也关掉, 只在专门的测试里打开
     cta_state.fetch_closes = _cta_fetch_offline
     cta_state.nasdaq_quote = _cta_fetch_offline
     cta_state.read_cache = lambda path: None
-    cta_state.projection_missing = lambda cta: False
 
 
 def tearDownModule():
     cta_state.fetch_closes = _CTA_FETCH_REAL
     cta_state.nasdaq_quote, cta_state.read_cache = _CTA_QUOTE_REAL, _CTA_CACHE_REAL
-    cta_state.projection_missing = _CTA_MISSING_REAL
 
 
 def series(vals):
@@ -9668,16 +9664,6 @@ class TestEmailSubjectMain(unittest.TestCase):
         self.assertTrue(self._latest()["quiet"])
         self.assertEqual(self._latest()["generated_et"][:10], self._today())
 
-    def test_close_subject_says_when_cta_projection_is_missing(self):
-        with mock_attr(cta_state, "projection_missing", _CTA_MISSING_REAL):
-            self.assertEqual(self._main("--mode", "close"), 0)
-            self.assertEqual(self._main("--mode", "open", "--force"), 0)
-        close_subj, open_subj = self.sent[0][1], self.sent[1][1]
-        self.assertTrue(close_subj.startswith("[watchlist] 取数失败 SOFI,QQQ · CTA推算缺 — "),
-                        close_subj)
-        self.assertNotIn("ALERT", close_subj)
-        self.assertNotIn("CTA推算缺", open_subj)       # 开盘本来就不推算
-
     def test_alert_report_is_never_quiet(self):
         # 8-K/增发不在"今日动作"里, 摘要会判 quiet — 但带 ALERT 的那封不能再挂 quiet,
         # 否则 quiet 过滤器把它挪出收件箱 (SCAN_EMAIL_SKIP_QUIET 时干脆不发)
@@ -10687,21 +10673,32 @@ class TestCtaFetchAndBlock(unittest.TestCase):
         pj = q["projection"]
         self.assertEqual(pj["date"], "2026-12-01")
         self.assertEqual(pj["turned"].get("1m"), "short")
-        self.assertTrue(pj["alert"])
-        self.assertLess(pj["delta"], 0)
+        self.assertLessEqual(pj["delta"], -cta.PROJ_ALERT_DELTA)
+        self.assertFalse(pj["alert"])                   # 默认只进报告 (回测: 没有额外信息)
+        text = "\n".join(cta.block(out))
+        self.assertIn("按现价", text)
+        self.assertNotIn("⚠️ 按现价", text)
+        self.assertIn("1 个月信号翻空", text)
+        self.assertIn("「按现价收盘」用当天盘中价", text)
+        self.assertEqual(cta.alert_reasons(out), [])
+        # 机制还在: 把 QQQ 加回 PROJ_ALERT_SYMBOLS 就带 ALERT
+        with mock_attr(cta, "PROJ_ALERT_SYMBOLS", ("QQQ",)):
+            out = cta.compute(_vix(0.97), now, fetch=lambda s: {"QQQ": rows},
+                              with_projection=True)
         text = "\n".join(cta.block(out))
         self.assertIn("⚠️ 按现价", text)
-        self.assertIn("1 个月信号翻空", text)
         self.assertIn("按模型 CTA 收盘后要减仓", text)
-        self.assertIn("「按现价收盘」用当天盘中价", text)
         self.assertRegex(cta.alert_reasons(out)[0], r"^CTA QQQ (\S+/)?1m(/\S+)?翻空 Δ-0\.\d\d$")
 
-    def test_spy_projection_is_report_only(self):
-        # 同样尾盘大跌 12%: QQQ 带 ALERT, SPY 只进报告 (回测里 SPY 的门槛没有额外信息)
+    def test_alert_only_for_listed_symbols(self):
+        # 同样尾盘大跌 12%: 默认两个都不带 ALERT; 只列 QQQ 时只有 QQQ 带
         now = datetime(2026, 12, 1, 15, 45, tzinfo=sc.ET)
         rows = self._live_rows(-0.12)
-        out = cta.compute(_vix(0.97), now, fetch=lambda s: {"QQQ": rows, "SPY": rows},
-                          with_projection=True)
+        fetch = lambda s: {"QQQ": rows, "SPY": rows}         # noqa: E731
+        out = cta.compute(_vix(0.97), now, fetch=fetch, with_projection=True)
+        self.assertEqual(cta.alert_reasons(out), [])
+        with mock_attr(cta, "PROJ_ALERT_SYMBOLS", ("QQQ",)):
+            out = cta.compute(_vix(0.97), now, fetch=fetch, with_projection=True)
         q, s_ = out["indexes"]["QQQ"]["projection"], out["indexes"]["SPY"]["projection"]
         self.assertEqual(q["delta"], s_["delta"])
         self.assertLessEqual(s_["delta"], -cta.PROJ_ALERT_DELTA)
@@ -10761,9 +10758,13 @@ class TestCtaFetchAndBlock(unittest.TestCase):
 
     def test_report_alert_reasons_include_cta_projection(self):
         regime = dict(TestRenderOpenZoneAlert.REGIME)
-        regime["cta"] = cta.compute(_vix(0.97), datetime(2026, 12, 1, 15, 45, tzinfo=sc.ET),
-                                    fetch=lambda s: {"QQQ": self._live_rows(-0.12)},
-                                    with_projection=True)
+        now = datetime(2026, 12, 1, 15, 45, tzinfo=sc.ET)
+        fetch = lambda s: {"QQQ": self._live_rows(-0.12)}    # noqa: E731
+        regime["cta"] = cta.compute(_vix(0.97), now, fetch=fetch, with_projection=True)
+        self.assertFalse(any(r.startswith("CTA") for r in
+                             sc.report_alert_reasons([], regime, stops=False)))
+        with mock_attr(cta, "PROJ_ALERT_SYMBOLS", ("QQQ",)):
+            regime["cta"] = cta.compute(_vix(0.97), now, fetch=fetch, with_projection=True)
         reasons = sc.report_alert_reasons([], regime, stops=False)
         self.assertTrue(any(r.startswith("CTA QQQ") for r in reasons))
 

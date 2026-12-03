@@ -78,7 +78,7 @@ launchd 每天在 8 个固定布里斯班时点触发 (23:45/00:45/01:30 开盘�
 .venv/bin/python research/mnav_backtest.py                     # mNAV 回测全表 (联网 ~20MB)
 .venv/bin/python btcratio.py                                   # 单看 COIN/BTC 比值段 (不写历史)
 .venv/bin/python research/btcratio_backtest.py --cache         # 比值回测全表 (用缓存; 不带 --cache 联网)
-.venv/bin/python research/cta_close_alert_backtest.py           # 尾盘 CTA ALERT 门槛回测 (Yahoo; 不通时加 --nasdaq)
+.venv/bin/python research/cta_close_alert_backtest.py           # 尾盘 CTA 仓位变化能否当 ALERT (Yahoo; --start/--end 切段, 不通时加 --nasdaq)
 .venv/bin/python scanner.py --mode insider --force             # 晚间内部人 + 8-K 检查 (窗口外强制跑)
 ```
 
@@ -379,21 +379,22 @@ L = 21/63/126/252; composite = 四个信号均值; leverage = min(15% / EWMA 年
 - 只用收盘对收盘: 当天 bar 在 16:15 ET 之前一律丢掉 (所以开盘和尾盘报告读的都是上一个收盘)。
 - **尾盘按现价收盘推算** (2026-12-03): 状态仍按上一个收盘判断; 尾盘报告每个指数下面多一行, 把 Yahoo
   当天盘中价当成今天收盘重跑模型: 仓位从多少变到多少、哪个信号翻空/翻多、哪个离翻转位不到 0.3% (贴线)。
-  **只有 QQQ** 的 Δ仓位 ≤ −0.50 (`PROJ_ALERT_DELTA` / `PROJ_ALERT_SYMBOLS`) 时邮件主题带 ALERT
-  (`CTA QQQ 1m/3m翻空 Δ-0.84`); 只是信号翻空、以及 SPY 的推算, 都只进报告。依据
-  `research/cta_close_alert_backtest.py` (Nasdaq 近 9 年, 未复权; 20 天内跌 ≥5% 的比例):
-  - 收盘翻空: 每个指数一年约 11 段, QQQ 31% 对平时 27%, SPY 20% 对 18%, 5 天内仓位还常回升 —— 噪音
-  - QQQ Δ ≤ −0.50: 一年 ~1.7 天, 53% (n=15); 只看"当天跌 ≥1.5%"是 34% —— CTA 条件有额外信息
-  - SPY Δ ≤ −0.50: 一年 ~3.8 天, 24%; 收紧成"且当天跌 ≥1.5%"36%、Δ ≤ −0.70 33%, 和只看当天跌 ≥1.5% 的
-    32% 差不多 —— SPY 杠杆常在 1 倍左右, 一个信号翻转仓位就动 0.5, 这个门槛等于"单个信号翻空"
-  样本小, 有 Yahoo 时用复权数据重跑再定。
+  **只进报告, 不带 ALERT** (`PROJ_ALERT_SYMBOLS` 为空)。依据 `research/cta_close_alert_backtest.py`
+  (Yahoo 复权全历史, 2026-12-03 重跑; 之后 20 天内跌 ≥5% 的比例):
+  - QQQ 单日 Δ仓位 ≤ −0.50: 2017-12 起 47% (n=17), 但 2000–2017-11 样本外 30% (n=54, 平时 29%),
+    全历史 34% (n=71, 平时 28%); 只看"当天跌 ≥1.5%"是 43% —— CTA 条件不比价格本身多告诉什么
+  - SPY 单日 Δ ≤ −0.50: 全历史 15% (n=148, 平时 17%); 收盘翻空 QQQ 31% / SPY 17%, 和平时一样
+  - 累计减仓 (5 / 10 天累计 Δ、离 20 天最高仓位) 也都在平时附近
+  一开始按 Nasdaq 近 9 年未复权数据定过"QQQ Δ ≤ −0.50 带 ALERT"(53%, n=15), 样本外不成立, 已撤
+  (lesson.md 2026-12-03 两条)。有新证据时把指数加回 `PROJ_ALERT_SYMBOLS`, 主题就会带
+  `CTA QQQ 1m/3m翻空 Δ-0.84` 这样的 ALERT。
   15:45 的价不是收盘价, 贴线的会来回变; 真实 CTA 也不一定收盘就调仓 —— 读成"按模型收盘后要减仓", 不是"马上砸盘"。
 - **Yahoo 不通时** (2026-12-03): 每次 Yahoo 取齐都把结算收盘存进 `data/cta_closes.json`; 取不到就用这份缓存,
   再用 Nasdaq `/info` 补下一个交易日的正式收盘 ("Closed at … 4:00 PM") 和 09:30–16:00 的盘中价 (盘前盘后的成交不算)。
   只接紧挨着缓存最后一天的那个交易日 —— 中间缺天就不接, 回看期按根数数, 缺一根全错位。段里会写一行 ⚠️ 说明用了备用。
   不用 Nasdaq 的日线历史: 只有 10 年、未按分红复权, 和 Yahoo 的复权价拼起来会差一个分红。
-- **尾盘推算没做成** (整段取不到 / 某个指数没有今天的价): 邮件主题摘要后面加 `CTA推算缺` (不带 ALERT, 不改 quiet),
-  "没有 CTA 警报"和"这次没检查"分得清。
+- **尾盘推算没做成** (整段取不到 / 某个指数没有今天的价): 只在段里写一行 (`盘中价没取到，推算跳过`)。
+  ALERT 撤掉后主题里的 `CTA推算缺` 也一起去掉了 —— 它是为了区分"没警报"和"没检查", 没有警报就不需要。
 - VIX/VIX3M 用 regime 段同一份 CBOE 结算收盘 (`regime["vix_close"]`), 不用盘中嫁接点;
   和指数收盘不是同一天时这段末尾会标 ⚠️。
 - 这段取不到 (Yahoo 挂了) 只写一行 ⚠️, 不影响其余扫描。
