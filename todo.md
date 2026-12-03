@@ -713,3 +713,31 @@ RSS 已被挤掉，实时跑应当有）。
 - [ ] 新闻多的票 RSS 只留 ~20 条：可以加第二个源（Google News RSS 实测 200），或在开盘扫描时把
       当天的标题缓存下来给尾盘用。
 - [ ] 触发的票进邮件主题 / ALERT（目前只在正文）。
+
+## 19. 尾盘 CTA 推算 + ALERT + 备用数据源 —— 2026-12-03 加，等生产验证
+
+尾盘报告每个指数多一行"按现价收盘"；只有 QQQ 的单日 Δ仓位 ≤ −0.50 带 ALERT；Yahoo 不通时用
+`data/cta_closes.json` 缓存 + Nasdaq `/info`；推算没做成时主题带 `CTA推算缺`。门槛的依据和走过的弯路见
+lesson.md 2026-12-03。三个仓库共用 `testdata/cta_golden.json`（来自 cta-replicator）。
+
+待验证：
+
+- [ ] 第一个真实 15:45：报告里"按现价"的价格和 QQQ/SPY 实时价对得上（Yahoo 盘中 bar 偶尔滞后）。
+- [ ] droplet 上 `data/cta_closes.json` 第一次生成了，大小合理（QQQ+SPY 全历史 ~0.5MB）。
+- [ ] Nasdaq `/info` **盘中**的返回格式：只在盘后见过真实返回，盘中（`primaryData` 09:30–16:00、
+      `secondaryData` 是什么）是按推测写的解析。Yahoo 好好的时候不会走到，找一次 Yahoo 挂的盘中确认，
+      或手工 `python -c "import cta_state; print(cta_state.nasdaq_quote('QQQ'))"` 在盘中跑一次。
+- [ ] 用 Yahoo 复权全历史重跑 `research/cta_close_alert_backtest.py`（这次只有 Nasdaq 9 年未复权）。
+      QQQ 53% 只有 15 个样本；复权后如果掉到和"只看当天跌 ≥1.5%"差不多，ALERT 就该关掉。
+- [ ] 半年后数一下 ALERT 和 `CTA推算缺` 各出现几次：前者预期一年 1–2 次；后者多了说明 Yahoo 经常不通，
+      该把 Nasdaq 从备用升成并行。
+
+关闭条件：上面前四项确认，且复权回测结论不变。
+
+可以再做（没做）：
+
+- [ ] 尾盘列出"明天的翻转位"（明天要比的那天收盘今天已知）。
+- [ ] 备用路径遇上除息日：缓存是 Yahoo 复权价，Nasdaq 补的是未复权价。缓存最后一天的复权价 = 当时实价，
+      所以平时接得上；但补的那天正好是除息日时，会多出一个分红大小的假跌（QQQ 约 0.15%、SPY 约 0.3%，
+      一年各 4 天）。够不着 Δ ≤ −0.50 的 ALERT，只可能让贴线的信号提前翻。真碰上了再做：按 Nasdaq
+      分红表把缓存除一次权，或那天推算标注"除息日，仅供参考"。（Copilot 在 #54 指出）
