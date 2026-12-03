@@ -3848,7 +3848,7 @@ def alert_subject(subject: str) -> str:
 def report_alert_reasons(results, regime: dict, k8_meta=None,
                          stops: bool = True) -> list[str]:
     """开盘/尾盘报告要不要带 ALERT: 右侧止损 (只看尾盘 —— 止损以收盘为准)、VIX/VIX3M
-    当天穿过 1.0 (倒挂开始/解除)、新的 🔴 8-K 或增发 🟠 (盘前受理的只有开盘报告能
+    当天穿过 1.0 (倒挂开始/解除)、尾盘按现价收盘 CTA 信号翻空或大幅减仓、新的 🔴 8-K 或增发 🟠 (盘前受理的只有开盘报告能
     第一时间接上)。普通日子 = []。"""
     out = []
     stops = [r["symbol"] for r in results if stops and _has_stop(r)]
@@ -3858,6 +3858,7 @@ def report_alert_reasons(results, regime: dict, k8_meta=None,
         out.append("VIX 倒挂开始")
     if regime.get("crossed_down"):
         out.append("VIX 倒挂解除")
+    out += cta_state.alert_reasons(regime.get("cta"))   # 只有尾盘有推算
     if k8_meta is not None:
         hits = k8_alert_hits(results)
         for key, label in ((("8-K", "urgent"), "8-K🔴"), (("增发", "important"), "增发🟠"),
@@ -4332,13 +4333,16 @@ def sig_marks(sig: dict) -> str:
             f"破{m(sig['breakout'])}")
 
 
-def attach_cta(regime: dict, now_et: datetime, fetch=None) -> None:
+def attach_cta(regime: dict, now_et: datetime, fetch=None,
+               with_projection: bool = False) -> None:
     """QQQ/SPY 的 CTA 状态 (cta_state.py) 挂到 regime["cta"]; 取不到记在
-    regime["cta_error"], 不让整次扫描失败。VIX 用结算收盘, 不用盘中点。"""
+    regime["cta_error"], 不让整次扫描失败。VIX 用结算收盘, 不用盘中点。
+    with_projection (尾盘): 再按现价收盘推算仓位变化。"""
     try:
         # 运行时再取 cta_state.fetch_closes (不靠 compute 的默认参数), 测试才能整模块换成离线桩
         regime["cta"] = cta_state.compute(regime.get("vix_close"), now_et,
-                                          fetch=fetch or cta_state.fetch_closes)
+                                          fetch=fetch or cta_state.fetch_closes,
+                                          with_projection=with_projection)
     except Exception as e:
         regime["cta"] = None
         regime["cta_error"] = f"{type(e).__name__}: {e}"
@@ -5399,7 +5403,7 @@ def main() -> int:
     regime = fetch_regime(settings)
     # 走到这里且不是 --force = market_is_live() 刚确认 SPY 在交易, 盘中点必须是今天的
     regime["expect_intraday"] = not args.force
-    attach_cta(regime, now_et)
+    attach_cta(regime, now_et, with_projection=(mode == "close"))
     if regime.get("cta"):
         print("  cta: " + ", ".join(f"{k} {v['state']}"
                                      for k, v in regime["cta"]["indexes"].items()))

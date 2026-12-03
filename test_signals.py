@@ -10508,6 +10508,78 @@ class TestCtaFetchAndBlock(unittest.TestCase):
         self.assertIn("VIX 收盘没取到", text)
         self.assertIn("⚠️ CTA 状态取不到 (boom)", "\n".join(cta.block(None, "boom")))
 
+    @staticmethod
+    def _live_rows(last_move: float, n=600, seed=3):
+        """_rows() 结尾一段稳步上涨, 再接一根今天 (12-01) 的盘中 bar: 收盘价 × (1 + last_move)。"""
+        rows = TestCtaFetchAndBlock._rows(n, seed)
+        rows = rows[:-80] + [(d, rows[-81][1] * 1.004 ** (i + 1))
+                             for i, (d, _) in enumerate(rows[-80:])]
+        return rows + [("2026-12-01", rows[-1][1] * (1 + last_move))]
+
+    def test_projection_flags_a_flip_at_close(self):
+        now = datetime(2026, 12, 1, 15, 45, tzinfo=sc.ET)
+        rows = self._live_rows(-0.12)                   # 尾盘大跌 12%: 1 个月信号必翻空
+        out = cta.compute(_vix(0.97), now, fetch=lambda s: {"QQQ": rows},
+                          with_projection=True)
+        q = out["indexes"]["QQQ"]
+        self.assertEqual(q["as_of"], "2026-11-30")      # 状态仍按上一个收盘
+        pj = q["projection"]
+        self.assertEqual(pj["date"], "2026-12-01")
+        self.assertEqual(pj["turned"].get("1m"), "short")
+        self.assertTrue(pj["alert"])
+        self.assertLess(pj["delta"], 0)
+        text = "\n".join(cta.block(out))
+        self.assertIn("⚠️ 按现价", text)
+        self.assertIn("1 个月信号翻空", text)
+        self.assertIn("按模型 CTA 收盘后要减仓", text)
+        self.assertIn("「按现价收盘」用 Yahoo 当天盘中价", text)
+        self.assertRegex(cta.alert_reasons(out)[0], r"^CTA QQQ (\S+/)?1m(/\S+)?翻空 Δ-0\.\d\d$")
+
+    def test_projection_quiet_day_and_near_line(self):
+        now = datetime(2026, 12, 1, 15, 45, tzinfo=sc.ET)
+        rows = self._live_rows(0.001)
+        out = cta.compute(_vix(0.97), now, fetch=lambda s: {"QQQ": rows},
+                          with_projection=True)
+        pj = out["indexes"]["QQQ"]["projection"]
+        self.assertEqual(pj["turned"], {})
+        self.assertFalse(pj["alert"])
+        self.assertEqual(cta.alert_reasons(out), [])
+        self.assertIn("没有信号翻转", cta.projection_line(out["indexes"]["QQQ"]))
+        # 1 个月翻转位离现价 0.1%: 贴线, 但还没翻 -> 不 ALERT
+        m = dict(out["indexes"]["QQQ"])
+        m["projection"] = dict(pj, near=["1m"])
+        line = cta.projection_line(m)
+        self.assertIn("1 个月贴线", line)
+        self.assertNotIn("⚠️", line)
+
+    def test_projection_big_deleverage_without_flip_alerts(self):
+        m = {"position": 0.8, "projection": {
+            "date": "2026-12-01", "price": 100.0, "position": 0.5, "delta": -0.30,
+            "flips": {}, "turned": {}, "near": [], "alert": True}}
+        self.assertIn("没有信号翻转；按模型 CTA 收盘后要减仓", cta.projection_line(m))
+        self.assertEqual(cta.alert_reasons({"indexes": {"SPY": m}}), ["CTA SPY 减仓 Δ-0.30"])
+
+    def test_projection_missing_today_bar_and_open_mode(self):
+        rows = self._rows()                              # 最后一根是 11-30, 今天没有 bar
+        now = datetime(2026, 12, 1, 15, 45, tzinfo=sc.ET)
+        out = cta.compute(_vix(0.97), now, fetch=lambda s: {"QQQ": rows},
+                          with_projection=True)
+        self.assertIsNone(out["indexes"]["QQQ"]["projection"])
+        self.assertIn("盘中价没取到", "\n".join(cta.block(out)))
+        self.assertEqual(cta.alert_reasons(out), [])
+        # 开盘报告不推算, 也不出这一行
+        out = cta.compute(_vix(0.97), now, fetch=lambda s: {"QQQ": self._live_rows(-0.12)})
+        self.assertNotIn("projection", out["indexes"]["QQQ"])
+        self.assertNotIn("按现价", "\n".join(cta.block(out)))
+
+    def test_report_alert_reasons_include_cta_projection(self):
+        regime = dict(TestRenderOpenZoneAlert.REGIME)
+        regime["cta"] = cta.compute(_vix(0.97), datetime(2026, 12, 1, 15, 45, tzinfo=sc.ET),
+                                    fetch=lambda s: {"QQQ": self._live_rows(-0.12)},
+                                    with_projection=True)
+        reasons = sc.report_alert_reasons([], regime, stops=False)
+        self.assertTrue(any(r.startswith("CTA QQQ") for r in reasons))
+
     def test_scanner_wiring_never_raises_and_renders_first(self):
         now = datetime(2026, 12, 1, 9, 40, tzinfo=sc.ET)
         regime = dict(TestRenderOpenZoneAlert.REGIME)

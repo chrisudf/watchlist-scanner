@@ -50,6 +50,10 @@ PCTL_WINDOW 个交易日里的 mid-rank —— 不用截断后的仓位排: 仓�
 所以敞口在 −1 以下拉开的排名不影响它。模型只用收盘对收盘: 未收盘 (或收盘不到
 SETTLE_MIN 分钟) 的当天 bar 一律丢掉, 盘中价当收盘会把每个信号和翻转位都带偏。
 
+尾盘 (15:45) 另有一行"按现价收盘": 把丢掉的那根当天 bar (Yahoo 里就是现价) 当收盘
+重跑, 看今天收盘会不会让 1/3/6 个月信号翻空、仓位降多少 (project)。状态本身不变,
+仍按上一个收盘判断。
+
 不估算资金量; 请求里只有指数代码, 不涉及任何账户。
 """
 from __future__ import annotations
@@ -75,6 +79,10 @@ VOL_PEAK_SESSIONS = 63        # "近期峰值" = 近 ~3 个月 EWMA 波动率的
 VOL_DECLINE = 0.05            # 比峰值回落至少 5% (相对)
 VIX_INVERTED = 1.0            # VIX / VIX3M ≥ 此值 = 倒挂
 CHEAP_HEDGE_VIX = 15.0
+
+# 尾盘 (15:45) 按现价收盘推算: 1/3/6 个月信号今天收盘会翻空, 或仓位降这么多, 邮件带 ALERT
+PROJ_ALERT_DELTA = 0.25
+PROJ_NEAR_PCT = 0.3           # 现价离翻转位不到这么多 = 贴线, 最后 15 分钟可能来回穿
 
 # 16:00 ET 收盘后再等这么久才把当天 bar 当收盘 (半日市也按 16:00 算, 保守)
 SETTLE_MIN = 15
@@ -254,10 +262,30 @@ def neutral_reason(m: dict) -> str:
     return "，".join(parts) + "，不在三种状态的条件里"
 
 
+def project(settled: dict, rows: list[tuple[str, float]]) -> dict:
+    """把今天未收盘的 bar (Yahoo 里是现价) 当收盘重跑一遍模型, 和结算收盘的模型比。
+    rows 含今天那根; settled = index_model(去掉今天的 rows)。"""
+    m = index_model(rows)
+    turned = {n: ("short" if m["flips"][n]["signal"] < 0 else "long")
+              for n in ("1m", "3m", "6m", "12m")
+              if m["flips"][n]["signal"] != settled["flips"][n]["signal"]}
+    near = [n for n in ("1m", "3m", "6m")
+            if abs(m["flips"][n]["distance_pct"]) < PROJ_NEAR_PCT]
+    delta = round(m["position"] - settled["position"], 4)
+    alert = (any(v == "short" for n, v in turned.items() if n != "12m")
+             or delta <= -PROJ_ALERT_DELTA)
+    return {"date": rows[-1][0], "price": m["close"], "position": m["position"],
+            "delta": delta, "flips": m["flips"], "turned": turned, "near": near,
+            "alert": alert}
+
+
 def compute(vix: dict | None, now_et: datetime,
-            fetch: Callable[[list[str]], dict] = fetch_closes) -> dict:
+            fetch: Callable[[list[str]], dict] = fetch_closes,
+            with_projection: bool = False) -> dict:
     """取数 + 建模 + 分类。vix 来自 regime 的结算收盘 (None = 取不到)。
-    某个指数取不到只记在 errors 里; 全部取不到才抛 CtaError。"""
+    某个指数取不到只记在 errors 里; 全部取不到才抛 CtaError。
+    with_projection (尾盘): 另按今天的现价收盘推算一遍, 挂在 "projection";
+    今天那根没取到 (或已收盘) 时为 None。"""
     errors: list[str] = []
     try:
         data = fetch(list(INDEXES))
@@ -265,7 +293,8 @@ def compute(vix: dict | None, now_et: datetime,
         raise CtaError(f"取数失败: {exc}") from exc
     indexes = {}
     for sym, label in INDEXES.items():
-        rows = drop_unsettled(data.get(sym) or [], now_et)
+        raw = data.get(sym) or []
+        rows = drop_unsettled(raw, now_et)
         try:
             if not rows:
                 raise CtaError("没有数据")
@@ -277,6 +306,9 @@ def compute(vix: dict | None, now_et: datetime,
         if c["state"] == "neutral":
             c["reason"] = neutral_reason(m)
         indexes[sym] = {"label": label, **m, **c}
+        if with_projection:
+            today = len(raw) == len(rows) + 1 and raw[-1][0] == now_et.date().isoformat()
+            indexes[sym]["projection"] = project(m, raw) if today else None
     if not indexes:
         raise CtaError("；".join(errors) or "没有指数数据")
     return {"as_of": max(i["as_of"] for i in indexes.values()),
@@ -299,6 +331,43 @@ ACTION = {
 }
 
 
+def projection_line(m: dict) -> str:
+    """尾盘的"按现价收盘"子条目。"""
+    pj = m["projection"]
+    if pj is None:
+        return "  - 按现价收盘：今天的盘中价没取到，推算跳过"
+    head = ("  - " + ("⚠️ " if pj["alert"] else "")
+            + f"按现价 {pj['price']:.2f} 收盘：仓位 {m['position']:+.2f} → "
+            f"{pj['position']:+.2f}（Δ{pj['delta']:+.2f}）")
+    parts = []
+    for n, side in pj["turned"].items():
+        f = pj["flips"][n]
+        parts.append(f"{LOOKBACK_ZH[n]}信号翻{'空' if side == 'short' else '多'}"
+                     f"（翻转位 {f['level']:.2f}，现价{'低' if side == 'short' else '高'} "
+                     f"{abs(f['distance_pct']):.2f}%）")
+    for n in pj["near"]:
+        if n not in pj["turned"]:
+            f = pj["flips"][n]
+            parts.append(f"{LOOKBACK_ZH[n]}贴线（翻转位 {f['level']:.2f}，"
+                         f"差 {abs(f['distance_pct']):.2f}%，收盘前可能翻）")
+    if not parts:
+        parts.append("没有信号翻转")
+    tail = "；按模型 CTA 收盘后要减仓" if pj["alert"] else ""
+    return head + "；" + "；".join(parts) + tail + "。"
+
+
+def alert_reasons(cta: dict | None) -> list[str]:
+    """尾盘按现价收盘会翻空 / 大幅减仓的指数 -> 邮件 ALERT 原因。"""
+    out = []
+    for sym, m in ((cta or {}).get("indexes") or {}).items():
+        pj = m.get("projection")
+        if pj and pj["alert"]:
+            short = [n for n, v in pj["turned"].items() if v == "short" and n != "12m"]
+            what = "/".join(short) + "翻空" if short else "减仓"
+            out.append(f"CTA {sym} {what} Δ{pj['delta']:+.2f}")
+    return out
+
+
 def block(cta: dict | None, error: str | None = None) -> list[str]:
     """报告开头的「市场状态（CTA）」段 (markdown 行)。"""
     lines = ["## 市场状态（CTA）", ""]
@@ -310,6 +379,8 @@ def block(cta: dict | None, error: str | None = None) -> list[str]:
         act = ACTION.get(m["state"])
         lines.append(f"- {mark} **{sym}** {m['label']}：**{label}** — {m['reason']}"
                      + (f"。{act}" if act else ""))
+        if "projection" in m:
+            lines.append(projection_line(m))
     for e in cta.get("errors") or []:
         lines.append(f"- ⚠️ 取数失败 {e}")
     vix = cta.get("vix")
@@ -322,4 +393,7 @@ def block(cta: dict | None, error: str | None = None) -> list[str]:
         vtxt = "VIX 收盘没取到"
     lines += [f"- 截至 {cta['as_of']} 收盘 · {vtxt} · 模型：1/3/6/12 个月趋势信号 × "
               f"{TARGET_VOL:.0%} 波动目标，分位比的是敞口在近 10 年的排名", ""]
+    if any("projection" in m for m in cta["indexes"].values()):
+        lines[-1:-1] = ["- 「按现价收盘」用 Yahoo 当天盘中价当收盘重算：只认收盘，"
+                        "最后 15 分钟还会变；真实 CTA 也不一定收盘就调仓"]
     return lines
