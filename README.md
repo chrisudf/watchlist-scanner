@@ -275,12 +275,14 @@ Regime 覆盖 (优先于状态):
 .venv/bin/python -m unittest test_regression               # 防偷看未来等护栏, 约 15 秒
 ```
 
-- 数据冻结在 `testdata/backtest/ohlcv.csv.gz` (21 只 + ^VIX/^VIX3M, 2016-01 ~ 2026-12-02, 只有公开行情),
+- 数据冻结在 `testdata/backtest/ohlcv.csv.gz` (21 只个股 2016-01-04 ~ 2026-12-02, ^VIX/^VIX3M 到 2026-12-03, 只有公开行情),
   CI 不联网、每次结果一样。换数据: `research/freeze_regression_data.py`, 然后 `--update`。
 - 重放口径: 每天只给 `technical_snapshot` 截至当天的 252 根日线, `next_state` 逐日推进, 不用价值区
   (zone 是当下定的, 套不到十年前), 所以只覆盖右侧确认 / 趋势 / 止损这条线; 成交量分布关掉
   (描述性, 不进状态机)。右侧"单笔" = 进入 CONFIRMED 当天收盘买、发出止损那天收盘卖。
-- CI (`.github/workflows/tests.yml` 的 backtest job): 把"main 的基线 vs 本 PR 的结果"贴进 PR 评论
+- CI (`.github/workflows/tests.yml` 的 backtest job, 只读权限): 把"main 的基线 vs 本 PR 的结果"写进
+  step summary 并上传成 artifact; `.github/workflows/backtest-comment.yml` (workflow_run 触发, 只跑 main
+  上的代码、不执行 PR 的代码) 再把它贴进 PR 评论
   (确认 / 止损次数、胜率、单笔均值、盈亏比、阶段天数、逐标的、新增 / 消失的事件)。
   **判红只有两种**: 硬规则不过 (NaN、十年确认 < 20 次、某标的每年 > 15 次、止损多于确认), 或结果和
   PR 里提交的基线不一致 —— 后者不是说改坏了, 是让变化显式进 diff。指标变好变坏由人看评论判断,

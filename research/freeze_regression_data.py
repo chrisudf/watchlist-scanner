@@ -22,7 +22,9 @@ SYMBOLS = ["QQQ", "SPY", "NVDA", "AAPL", "MSFT", "GOOG", "AMZN", "META", "TSLA",
            "TSM", "ASML", "COHR", "ISRG", "COST", "KO", "GLD",
            "MSTR", "COIN", "HOOD", "SOFI", "RKLB"]
 REGIME = ["^VIX", "^VIX3M"]
-START, END = "2016-01-01", "2026-12-04"   # END 不含, 即截至 2026-12-03 收盘
+START, END = "2016-01-01", "2026-12-04"   # END 不含: 最多到 12-03 收盘
+# 2026-12-04 冻结的那份: 个股实际到 2026-12-02 (yfinance 当时还没有 12-03 的个股日线),
+# ^VIX/^VIX3M 到 2026-12-03。日期以文件为准, 不以 END 为准。
 
 
 def main() -> int:

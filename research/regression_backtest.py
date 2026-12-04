@@ -19,7 +19,8 @@
   - 右侧"单笔": 进入 CONFIRMED 那天收盘买, 状态机发出"右侧止损触发"那天收盘卖; 到数据末尾
     还没止损的按最后收盘记为未平仓, 不计入胜率 / 均值。
 
-数据: testdata/backtest/ohlcv.csv.gz (research/freeze_regression_data.py 生成, 2016-01 ~ 2026-12-02)。
+数据: testdata/backtest/ohlcv.csv.gz (research/freeze_regression_data.py 生成): 个股 2016-01-04 ~ 2026-12-02,
+^VIX/^VIX3M 到 2026-12-03 (冻结时 yfinance 还没有个股 12-03 的日线)。
 
 运行:
   python research/regression_backtest.py                 # 重放并和基线比, 不一致退出码 1
@@ -271,8 +272,13 @@ def summarize(per_sym_rows: dict[str, list[dict]], regime_rows: list[dict],
     }
 
 
-def run(data=None, workers: int | None = None) -> dict:
-    data = data or load_data()
+def run(data=None, workers: int | None = None, fingerprint: str | None = None) -> dict:
+    """data 不传 = 读冻结文件, 指纹取那个文件的; 传了自己的数据就得给它自己的 fingerprint,
+    否则记为 "custom" —— 不能冒充冻结文件的哈希。"""
+    if data is None:
+        data, fingerprint = load_data(), data_fingerprint()
+    else:
+        fingerprint = fingerprint or "custom"
     s, _ = sc.load_config()
     syms = [k for k in sorted(data) if k not in REGIME_SYMS]
     workers = workers or min(len(syms), os.cpu_count() or 1)
@@ -286,7 +292,7 @@ def run(data=None, workers: int | None = None) -> dict:
         for k in syms:
             per[k] = replay_symbol(data[k], s)
     regime = replay_regime(vix_ratio(data), s)
-    return summarize(per, regime, s, data_fingerprint())
+    return summarize(per, regime, s, fingerprint)
 
 
 # ---------------------------------------------------------------- 硬规则
@@ -430,15 +436,17 @@ def main() -> int:
     bad = hard_violations(res)
     if a.out:
         _dump(res, a.out)
-    if a.update:
-        _dump(res, BASELINE)
-        print(f"基线已更新: {BASELINE.relative_to(ROOT)}")
     t = res["total"]
     print(f"确认 {t['confirms']} / 止损 {t['stops']} / 已平仓 {t['trades']['n']} 笔, "
           f"胜率 {_fmt(t['trades']['win_rate'], rate=True)}, 单笔均值 {_fmt(t['trades']['mean'], True)}")
     if bad:
-        print("硬规则不过:\n  " + "\n  ".join(bad), file=sys.stderr)
+        # 先判硬规则再写基线: 坏结果不能落成基线被顺手提交
+        print("硬规则不过" + ("，基线没有更新" if a.update else "") + ":\n  "
+              + "\n  ".join(bad), file=sys.stderr)
         return 2
+    if a.update:
+        _dump(res, BASELINE)
+        print(f"基线已更新: {BASELINE.relative_to(ROOT)}")
     if not a.update and not a.out:
         return _against_baseline(json.loads(json.dumps(res, ensure_ascii=False)))
     return 0

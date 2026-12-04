@@ -126,6 +126,29 @@ class Baseline(unittest.TestCase):
         dead["total"]["confirms"] = 0
         self.assertIn("不出了", " ".join(rb.hard_violations(dead)))
 
+    def test_custom_data_does_not_claim_frozen_fingerprint(self):
+        data = rb.load_data()
+        lo, hi = "2023-01-01", "2023-12-31"
+        small = {k: data[k][(data[k].index >= lo) & (data[k].index <= hi)]
+                 for k in ("QQQ",) + rb.REGIME_SYMS}
+        res = rb.run(small, workers=1)
+        self.assertEqual(res["data"]["sha256_16"], "custom")
+        self.assertEqual(rb.run(small, workers=1, fingerprint="abc")["data"]["sha256_16"], "abc")
+
+    def test_update_refuses_to_write_bad_baseline(self):
+        import tempfile
+        from unittest import mock
+        bad = json.loads(json.dumps(self.base))
+        bad["total"]["confirms"] = 0
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "baseline.json"
+            with mock.patch.object(rb, "run", return_value=bad), \
+                    mock.patch.object(rb, "BASELINE", target), \
+                    mock.patch.object(sys, "argv", ["regression_backtest.py", "--update"]), \
+                    mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+                self.assertEqual(rb.main(), 2)
+            self.assertFalse(target.exists())
+
     def test_diff_markdown(self):
         same = rb.diff_markdown(self.base, self.base)
         self.assertIn("完全一致", same)

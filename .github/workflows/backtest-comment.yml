@@ -1,0 +1,48 @@
+# 把 tests.yml 的 backtest job 算好的对比贴到 PR 评论。
+# workflow_run 永远跑 main 上这份文件, 不 checkout、不执行 PR 的任何代码, 只读 artifact 里的
+# 一个 markdown 文件当评论正文 —— 所以写权限放在这里是安全的 (tests.yml 那边只读)。
+# fork 来的 PR 在 workflow_run 里拿不到 PR 号, 不贴, step summary 里照样能看。
+name: backtest-comment
+
+on:
+  workflow_run:
+    workflows: [tests]
+    types: [completed]
+
+permissions:
+  actions: read          # 下载另一个 run 的 artifact
+  pull-requests: write
+
+jobs:
+  comment:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.pull_requests[0].number
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true   # 硬规则不过时没有 artifact
+        with:
+          name: backtest-comment
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: art
+      - name: 贴 / 更新评论（有变化才新贴；贴过就原地更新）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          f=art/comment.md
+          [ -f "$f" ] || { echo "没有对比结果 (硬规则不过或不是 PR)"; exit 0; }
+          head -n 1 "$f" | grep -qx '<!-- regression-backtest -->' || { echo "评论格式不对, 不贴"; exit 1; }
+          [ "$(wc -c < "$f")" -lt 60000 ] || { echo "评论太长, 不贴"; exit 1; }
+          id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+                 --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- regression-backtest -->"))) | .id' | tail -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@"$f" > /dev/null
+            echo "更新了评论 $id"
+          elif ! grep -q "完全一致" "$f"; then
+            gh api -X POST "repos/$REPO/issues/$PR/comments" -F body=@"$f" --jq .html_url
+          else
+            echo "和基线一致, 不贴"
+          fi
