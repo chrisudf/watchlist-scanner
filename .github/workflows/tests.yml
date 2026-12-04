@@ -1,0 +1,30 @@
+# 每个 PR、每次推到 main 都跑 test_signals（和部署时 droplet 上跑的是同一套）。
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/tests.yml
+      # 依赖与 README 的安装步骤一致（仓库没有 requirements.txt）
+      - run: pip install yfinance pandas numpy
+      - run: python -m unittest test_signals
