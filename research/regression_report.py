@@ -75,14 +75,25 @@ def validate_result(res, raw_size: int | None = None) -> list[str]:
         bad = [i for i, e in enumerate(ev) if not (isinstance(e, str) and EVENT.fullmatch(e))]
         if bad:
             errs.append(f"events[{bad[0]}] 格式不对 (共 {len(bad)} 条)")
-    ps = res.get("per_symbol")
-    if not isinstance(ps, dict) or len(ps) > MAX_SYMBOLS:
-        errs.append("per_symbol 不是对象或标的太多")
-    for key in ("total", "regime"):
+    # 渲染要用到的形状 —— 缺了就在这里拒, 不能让 diff_markdown 半路抛异常
+    for key in ("data", "settings", "total", "regime", "by_year", "per_symbol"):
         if not isinstance(res.get(key), dict):
             errs.append(f"{key} 不是对象")
-    if isinstance(res.get("total"), dict) and not isinstance(res["total"].get("trades"), dict):
+    if errs:
+        return errs
+    if not isinstance(res["data"].get("sha256_16"), str):
+        errs.append("data.sha256_16 不是字符串")
+    if not isinstance(res["total"].get("trades"), dict):
         errs.append("total.trades 不是对象")
+    if not isinstance(res["regime"].get("stage_days"), dict):
+        errs.append("regime.stage_days 不是对象")
+    ps = res["per_symbol"]
+    if len(ps) > MAX_SYMBOLS:
+        errs.append("per_symbol 标的太多")
+    for sym, p in ps.items():
+        if not isinstance(p, dict) or not isinstance(p.get("trades", {}), dict):
+            errs.append(f"per_symbol.{sym} 形状不对")
+            break
     return errs
 
 
@@ -192,7 +203,12 @@ def main() -> int:
     if e1 or e2:
         print("校验不过, 不渲染:\n  " + "\n  ".join(e1 + e2), file=sys.stderr)
         return 1
-    a.out.write_text(diff_markdown(base, new), encoding="utf-8")
+    try:
+        md = diff_markdown(base, new)
+    except Exception as e:  # noqa: BLE001 — 校验漏掉的形状也只能干净地拒, 不能让 workflow 崩
+        print(f"渲染失败, 不贴: {e.__class__.__name__}", file=sys.stderr)
+        return 1
+    a.out.write_text(md, encoding="utf-8")
     print("same" if base == new else "changed")
     return 0
 

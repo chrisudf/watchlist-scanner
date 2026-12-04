@@ -188,6 +188,11 @@ class Validation(unittest.TestCase):
             "nan": lambda x: x["total"].__setitem__("confirms", math.nan),
             "extra_top": lambda x: x.__setitem__("note", "hi"),
             "type": lambda x: x["per_symbol"][sym].__setitem__("days", {"a": [[[[[[1]]]]]]}),
+            "data_list": lambda x: x.__setitem__("data", []),
+            "no_sha": lambda x: x["data"].pop("sha256_16"),
+            "trades_list": lambda x: x["total"].__setitem__("trades", []),
+            "stage_days_missing": lambda x: x["regime"].pop("stage_days"),
+            "sym_not_obj": lambda x: x["per_symbol"].__setitem__(sym, 3),
         }
         for name, f in cases.items():
             with self.subTest(name):
