@@ -60,7 +60,7 @@
 
 [settings]
 gap_alert_pct = 1.5
-volume_surge = 1.5
+volume_surge = 1.6
 near_zone_pct = 5.0
 
 [tickers.QQQ]
