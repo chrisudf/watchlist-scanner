@@ -49,6 +49,7 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ github.event.workflow_run.pull_requests[0].number }}
           RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
           # 旧 run 比新 run 晚结束时别拿旧结果覆盖评论: 只贴 PR 当前 head 的结果
           head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
@@ -58,7 +59,13 @@ jobs:
           fi
           f="$RUNNER_TEMP/art/new.json"
           if [ ! -f "$f" ]; then
-            # 当前 head 没有结果 (硬规则不过 / job 挂了): 旧评论不能留着冒充最新结果, 下一步原地改成这句
+            # 文件不在有两种情况: run 里真没有这个 artifact (硬规则不过 / job 挂了), 或者只是下载失败。
+            # 后者不能当成"没结果"去改评论 —— 让这一步失败, 旧评论保持原样。查 API 出错也同样失败。
+            n=$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" --jq '[.artifacts[] | select(.name == "backtest-result")] | length')
+            if [ "$n" != 0 ]; then
+              echo "::error::run $RUN_ID 里有 backtest-result, 但下载失败 —— 不改评论"; exit 1
+            fi
+            # 当前 head 确实没有结果: 旧评论不能留着冒充最新结果, 下一步原地改成这句
             echo "没有结果 (硬规则不过或 job 失败)"
             short=$(printf '%s' "$RUN_SHA" | grep -oE '^[0-9a-f]{7}' || true)
             printf '<!-- regression-backtest -->\n### 回测回归\n\n⚠️ 提交 `%s` 没有回测结果 (硬规则不过或 job 失败), 之前贴的结果已过时。详情看这次 tests 的 backtest job。\n' "$short" > "$RUNNER_TEMP/comment.md"
