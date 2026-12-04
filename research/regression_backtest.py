@@ -44,7 +44,9 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import scanner as sc                                # noqa: E402
+from regression_report import _fmt, diff_markdown   # noqa: E402,F401
 
 DATA = ROOT / "testdata" / "backtest" / "ohlcv.csv.gz"
 BASELINE = ROOT / "testdata" / "backtest" / "baseline.json"
@@ -90,11 +92,19 @@ def replay_symbol(hist: pd.DataFrame, s: dict, end=None) -> list[dict]:
 
     end: 只重放到这一天 (含)。传给 snapshot 的永远是截至当天的切片 —— 防偷看未来
     的测试就是拿"截断数据"和"后面数据被改乱"两种情况对比这里的输出。"""
-    sc.volprofile.profiles = _no_vp
     hist = hist.dropna(subset=["Close"])
     if end is not None:
         hist = hist[hist.index <= pd.Timestamp(end)]
     rows, prev = [], "UPTREND"
+    orig_vp = sc.volprofile.profiles
+    sc.volprofile.profiles = _no_vp         # 只在重放期间关掉, 结束 (含异常) 还原
+    try:
+        return _replay_rows(hist, s, rows, prev)
+    finally:
+        sc.volprofile.profiles = orig_vp
+
+
+def _replay_rows(hist: pd.DataFrame, s: dict, rows: list, prev: str) -> list[dict]:
     for t in range(MIN_BARS - 1, len(hist)):
         win = hist.iloc[max(0, t - WINDOW + 1):t + 1]
         tech = sc.technical_snapshot(win, s)
@@ -323,83 +333,7 @@ def hard_violations(res: dict) -> list[str]:
 
 
 # ---------------------------------------------------------------- 对比
-
-def _fmt(v, pct=False, rate=False):
-    if v is None:
-        return "—"
-    if isinstance(v, float):
-        if rate:
-            return f"{v * 100:.2f}%"
-        return f"{v * 100:+.2f}%" if pct else f"{v:.4g}"
-    return str(v)
-
-
-PCT_KEYS = {"win_rate", "mean", "median", "worst", "best", "fwd20_mean",
-            "fwd60_mean", "fwd20_hit", "fwd60_hit"}
-RATE_KEYS = {"win_rate", "fwd20_hit", "fwd60_hit"}   # 比例: 不带正负号
-
-
-def diff_markdown(base: dict, new: dict, max_events: int = 30) -> str:
-    lines = ["<!-- regression-backtest -->", "### 回测回归 (冻结数据 2016–2026, 21 只)", ""]
-    if base.get("data", {}).get("sha256_16") != new["data"]["sha256_16"]:
-        lines += ["⚠️ 冻结数据换过了, 下面的差异包含数据本身的变化。", ""]
-    if base == new:
-        lines.append("✅ 和 main 的基线完全一致: 这次改动不影响右侧确认 / 状态机 / 市场阶段。")
-        return "\n".join(lines) + "\n"
-
-    def row(label, a, b, key=None):
-        pct, rate = key in PCT_KEYS, key in RATE_KEYS
-        mark = " **←**" if a != b else ""
-        return f"| {label} | {_fmt(a, pct, rate)} | {_fmt(b, pct, rate)}{mark} |"
-
-    bt, nt = base["total"], new["total"]
-    lines += ["| 指标 | main | 本 PR |", "|---|---:|---:|",
-              row("右侧确认次数", bt["confirms"], nt["confirms"]),
-              row("右侧止损次数", bt["stops"], nt["stops"]),
-              row("倒挂期间的确认", bt.get("confirms_in_stage1"), nt.get("confirms_in_stage1"))]
-    for k, label in [("n", "已平仓笔数"), ("win_rate", "胜率"), ("mean", "单笔均值"),
-                     ("median", "单笔中位数"), ("worst", "最差一笔"),
-                     ("profit_factor", "盈亏比"), ("avg_bars", "平均持有天数")]:
-        lines.append(row(label, bt["trades"].get(k), nt["trades"].get(k), k))
-    for k, label in [("fwd20_mean", "确认后 20 日均值"), ("fwd20_hit", "确认后 20 日上涨比例"),
-                     ("fwd60_mean", "确认后 60 日均值"), ("fwd60_hit", "确认后 60 日上涨比例")]:
-        lines.append(row(label, bt.get(k), nt.get(k), k))
-    bs, ns = base["regime"]["stage_days"], new["regime"]["stage_days"]
-    for st in sorted(set(bs) | set(ns)):
-        lines.append(row(f"阶段天数 {st}", bs.get(st, 0), ns.get(st, 0)))
-    lines.append(row("倒挂轮数", base["regime"]["stage1_episodes"],
-                     new["regime"]["stage1_episodes"]))
-
-    changed_syms = [sym for sym in sorted(set(base["per_symbol"]) | set(new["per_symbol"]))
-                    if base["per_symbol"].get(sym) != new["per_symbol"].get(sym)]
-    if changed_syms:
-        lines += ["", f"**有变化的标的 ({len(changed_syms)})**", "",
-                  "| 标的 | 确认 | 止损 | 单笔均值 | 胜率 |", "|---|---:|---:|---:|---:|"]
-        for sym in changed_syms:
-            a, b = base["per_symbol"].get(sym, {}), new["per_symbol"].get(sym, {})
-            ta, tb = a.get("trades", {}), b.get("trades", {})
-            lines.append(
-                f"| {sym} | {a.get('confirms', '—')} → {b.get('confirms', '—')} "
-                f"| {a.get('stops', '—')} → {b.get('stops', '—')} "
-                f"| {_fmt(ta.get('mean'), True)} → {_fmt(tb.get('mean'), True)} "
-                f"| {_fmt(ta.get('win_rate'), rate=True)} → {_fmt(tb.get('win_rate'), rate=True)} |")
-
-    be, ne = set(base["events"]), set(new["events"])
-    added, removed = sorted(ne - be), sorted(be - ne)
-    if added or removed:
-        lines += ["", f"**事件变化**: 新增 {len(added)}, 消失 {len(removed)}", "",
-                  "<details><summary>明细</summary>", "", "```diff"]
-        for e in added[:max_events]:
-            lines.append(f"+ {e}")
-        for e in removed[:max_events]:
-            lines.append(f"- {e}")
-        if len(added) > max_events or len(removed) > max_events:
-            lines.append(f"# 各只列前 {max_events} 条")
-        lines += ["```", "", "</details>"]
-    lines += ["", "指标变好变坏由人判断, CI 不按收益拦合并。确认改动是有意的, 就跑 "
-              "`python research/regression_backtest.py --update` 把新基线一起提交。"]
-    return "\n".join(lines) + "\n"
-
+# 渲染在 regression_report.py (只用标准库, main 上的 workflow_run 也用它)
 
 # ---------------------------------------------------------------- CLI
 

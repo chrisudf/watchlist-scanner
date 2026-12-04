@@ -18,6 +18,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "research"))
 import regression_backtest as rb                    # noqa: E402
+import regression_report as rr                      # noqa: E402
 import scanner as sc                                # noqa: E402
 
 CUT = pd.Timestamp("2022-10-14")        # 2022 熊市底附近: 前后状态切换密集
@@ -160,6 +161,60 @@ class Baseline(unittest.TestCase):
         self.assertIn("+ 2099-01-01 QQQ CONFIRMED", md)
         self.assertIn("- " + self.base["events"][0], md)
         self.assertTrue(md.startswith("<!-- regression-backtest -->"))
+
+
+class Validation(unittest.TestCase):
+    """main 上的 workflow_run 只信校验过的 new.json —— PR 能控制它的每个字节。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.base = json.loads(rb.BASELINE.read_text(encoding="utf-8"))
+
+    def _mut(self, f):
+        x = json.loads(json.dumps(self.base))
+        f(x)
+        return rr.validate_result(x)
+
+    def test_baseline_is_valid(self):
+        self.assertEqual(rr.validate_result(self.base), [])
+
+    def test_rejects_untrusted_text(self):
+        sym = next(iter(self.base["per_symbol"]))
+        cases = {
+            "mention": lambda x: x["data"]["symbols"].append("@someone"),
+            "link": lambda x: x["per_symbol"].__setitem__("[x](http://e.vil)", {}),
+            "html": lambda x: x["settings"].__setitem__("k", "<img src=x>"),
+            "event": lambda x: x["events"].append("2024-01-01 QQQ CONFIRMED @everyone"),
+            "nan": lambda x: x["total"].__setitem__("confirms", math.nan),
+            "extra_top": lambda x: x.__setitem__("note", "hi"),
+            "type": lambda x: x["per_symbol"][sym].__setitem__("days", {"a": [[[[[[1]]]]]]}),
+        }
+        for name, f in cases.items():
+            with self.subTest(name):
+                self.assertTrue(self._mut(f), name)
+
+    def test_render_cli_refuses_invalid(self):
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            bad = json.loads(json.dumps(self.base))
+            bad["events"].append("evil @x")
+            nb = Path(d) / "new.json"
+            nb.write_text(json.dumps(bad), encoding="utf-8")
+            out = Path(d) / "c.md"
+            argv = ["regression_report.py", "--render", str(rb.BASELINE), str(nb), "--out", str(out)]
+            with mock.patch.object(sys, "argv", argv), mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+                self.assertEqual(rr.main(), 1)
+            self.assertFalse(out.exists())
+
+
+class SharedState(unittest.TestCase):
+    def test_replay_restores_volume_profile(self):
+        orig = sc.volprofile.profiles
+        data = rb.load_data()
+        hist = data["QQQ"][(data["QQQ"].index >= "2024-01-01") & (data["QQQ"].index <= "2024-03-31")]
+        rb.replay_symbol(hist, sc.load_config()[0])
+        self.assertIs(sc.volprofile.profiles, orig)
 
 
 if __name__ == "__main__":

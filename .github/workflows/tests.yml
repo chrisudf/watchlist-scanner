@@ -1,8 +1,9 @@
 # 每个 PR、每次推到 main 都跑:
 #   unittest  — test_signals（和部署时 droplet 上跑的是同一套）+ test_regression（防偷看未来等护栏）
 #   backtest  — 冻结数据逐日重放状态机（research/regression_backtest.py）:
-#               和 main 的基线对比写进 step summary 并上传成 artifact (评论由 backtest-comment.yml
-#               在 workflow_run 里贴, 那边不执行 PR 代码); 结果和本 PR 提交的基线不一致就判红
+#               和 main 的基线对比写进 step summary, 结果 JSON 上传成 artifact (评论由
+#               backtest-comment.yml 在 workflow_run 里校验、渲染、贴出, 那边不执行 PR 代码);
+#               结果和本 PR 提交的基线不一致就判红
 name: tests
 
 on:
@@ -58,12 +59,12 @@ jobs:
             || cp testdata/backtest/baseline.json "$RUNNER_TEMP/base.json"
           python research/regression_backtest.py --diff "$RUNNER_TEMP/base.json" "$RUNNER_TEMP/new.json" > "$RUNNER_TEMP/comment.md"
           cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
-      - name: 上传对比结果 (给 backtest-comment.yml 贴评论用)
+      - name: 上传结果 JSON (backtest-comment.yml 校验后用 main 的基线渲染评论)
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
-          name: backtest-comment
-          path: ${{ runner.temp }}/comment.md
+          name: backtest-result
+          path: ${{ runner.temp }}/new.json
           if-no-files-found: ignore
           retention-days: 7
       - name: 结果必须等于提交的基线（有意改动就跑 --update 并提交）

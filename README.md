@@ -281,8 +281,9 @@ Regime 覆盖 (优先于状态):
   (zone 是当下定的, 套不到十年前), 所以只覆盖右侧确认 / 趋势 / 止损这条线; 成交量分布关掉
   (描述性, 不进状态机)。右侧"单笔" = 进入 CONFIRMED 当天收盘买、发出止损那天收盘卖。
 - CI (`.github/workflows/tests.yml` 的 backtest job, 只读权限): 把"main 的基线 vs 本 PR 的结果"写进
-  step summary 并上传成 artifact; `.github/workflows/backtest-comment.yml` (workflow_run 触发, 只跑 main
-  上的代码、不执行 PR 的代码) 再把它贴进 PR 评论
+  step summary, 结果 JSON 上传成 artifact; `.github/workflows/backtest-comment.yml` (workflow_run 触发,
+  只跑 main 上的代码、不执行 PR 的代码) 用 `research/regression_report.py` 按白名单校验这份 JSON, 再拿
+  main 的基线渲染、贴进 PR 评论 —— 评论里的文字都出自 main 的代码
   (确认 / 止损次数、胜率、单笔均值、盈亏比、阶段天数、逐标的、新增 / 消失的事件)。
   **判红只有两种**: 硬规则不过 (NaN、十年确认 < 20 次、某标的每年 > 15 次、止损多于确认), 或结果和
   PR 里提交的基线不一致 —— 后者不是说改坏了, 是让变化显式进 diff。指标变好变坏由人看评论判断,
