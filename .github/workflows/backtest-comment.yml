@@ -19,7 +19,9 @@ permissions:
   actions: read          # 下载另一个 run 的 artifact
   pull-requests: write
 
-# 同一个 PR 的评论任务排队一个个来 (不取消: 每个都会先核对 head, 过时的自己跳过)
+# 同一个 PR 的评论任务串行: 最多一个在跑、一个在等, 再来的会顶掉在等的那个 (GitHub 的 concurrency
+# 不是完整队列)。够用: 我们只要当前 head 那次贴出来, 中间被顶掉的本来就过时。串行保证了较新
+# head 的任务一定在较旧的之后跑, 旧任务核对完 head 后才被推上新提交的那一小段窗口, 由新任务覆盖。
 concurrency:
   group: backtest-comment-${{ github.event.workflow_run.pull_requests[0].number || github.run_id }}
   cancel-in-progress: false
@@ -55,11 +57,17 @@ jobs:
             echo "status=stale" >> "$GITHUB_OUTPUT"; exit 0
           fi
           f="$RUNNER_TEMP/art/new.json"
-          [ -f "$f" ] || { echo "没有结果 (硬规则不过或不是 PR)"; echo "status=none" >> "$GITHUB_OUTPUT"; exit 0; }
+          if [ ! -f "$f" ]; then
+            # 当前 head 没有结果 (硬规则不过 / job 挂了): 旧评论不能留着冒充最新结果, 下一步原地改成这句
+            echo "没有结果 (硬规则不过或 job 失败)"
+            short=$(printf '%s' "$RUN_SHA" | grep -oE '^[0-9a-f]{7}' || true)
+            printf '<!-- regression-backtest -->\n### 回测回归\n\n⚠️ 提交 `%s` 没有回测结果 (硬规则不过或 job 失败), 之前贴的结果已过时。详情看这次 tests 的 backtest job。\n' "$short" > "$RUNNER_TEMP/comment.md"
+            echo "status=none" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           status=$(python3 research/regression_report.py --render testdata/backtest/baseline.json "$f" --out "$RUNNER_TEMP/comment.md" --sha "$RUN_SHA")
           echo "status=$status" >> "$GITHUB_OUTPUT"
-      - name: 贴 / 更新评论（有变化才新贴；贴过就原地更新）
-        if: steps.render.outputs.status == 'same' || steps.render.outputs.status == 'changed'
+      - name: 贴 / 更新评论（有变化才新贴；贴过就原地更新；没结果只改旧评论）
+        if: contains(fromJSON('["same","changed","none"]'), steps.render.outputs.status)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -78,5 +86,5 @@ jobs:
           elif [ "$STATUS" = changed ]; then
             gh api -X POST "repos/$REPO/issues/$PR/comments" -F body=@"$RUNNER_TEMP/comment.md" --jq .html_url
           else
-            echo "和基线一致, 不贴"
+            echo "和基线一致或没有结果, 又没贴过, 不贴"
           fi
