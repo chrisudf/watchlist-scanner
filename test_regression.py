@@ -161,6 +161,8 @@ class Baseline(unittest.TestCase):
         self.assertIn("+ 2099-01-01 QQQ CONFIRMED", md)
         self.assertIn("- " + self.base["events"][0], md)
         self.assertTrue(md.startswith("<!-- regression-backtest -->"))
+        self.assertIn("对应提交 `abcdef1`", rb.diff_markdown(self.base, new, sha="abcdef1234"))
+        self.assertNotIn("对应提交", rb.diff_markdown(self.base, new, sha="@evil"))
 
 
 class Validation(unittest.TestCase):

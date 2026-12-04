@@ -114,8 +114,13 @@ PCT_KEYS = {"win_rate", "mean", "median", "worst", "best", "fwd20_mean",
 RATE_KEYS = {"win_rate", "fwd20_hit", "fwd60_hit"}   # 比例: 不带正负号
 
 
-def diff_markdown(base: dict, new: dict, max_events: int = 30) -> str:
+SHA_RE = re.compile(r"[0-9a-f]{7,40}")
+
+
+def diff_markdown(base: dict, new: dict, max_events: int = 30, sha: str | None = None) -> str:
     lines = [MARKER, "### 回测回归 (冻结数据 2016–2026, 21 只)", ""]
+    if sha and SHA_RE.fullmatch(sha):
+        lines += [f"对应提交 `{sha[:7]}`", ""]
     if base.get("data", {}).get("sha256_16") != new["data"]["sha256_16"]:
         lines += ["⚠️ 冻结数据换过了, 下面的差异包含数据本身的变化。", ""]
     if base == new:
@@ -197,6 +202,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--render", nargs=2, type=Path, metavar=("BASE", "NEW"), required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--sha", default=None, help="评论里注明对应的提交 (只接受十六进制)")
     a = ap.parse_args()
     base, e1 = _load(a.render[0])
     new, e2 = _load(a.render[1])
@@ -204,7 +210,7 @@ def main() -> int:
         print("校验不过, 不渲染:\n  " + "\n  ".join(e1 + e2), file=sys.stderr)
         return 1
     try:
-        md = diff_markdown(base, new)
+        md = diff_markdown(base, new, sha=a.sha)
     except Exception as e:  # noqa: BLE001 — 校验漏掉的形状也只能干净地拒, 不能让 workflow 崩
         print(f"渲染失败, 不贴: {e.__class__.__name__}", file=sys.stderr)
         return 1
