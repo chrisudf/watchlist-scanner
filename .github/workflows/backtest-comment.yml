@@ -3,7 +3,10 @@
 # PR 只能控制 artifact 里的 new.json —— 先用 main 的 research/regression_report.py 按白名单校验
 # (只许字母数字和少数符号, 没有 @ / 链接 / 括号; 数字必须有限; 有大小上限), 再拿 main 的基线
 # 渲染评论。所以评论里的文字都出自 main 的代码, 写权限放在这里是安全的 (tests.yml 那边只读)。
+# 只贴 PR 当前 head 的结果: 旧 run 比新 run 晚结束时不覆盖; 同一 PR 的评论任务排队, 贴前再核对一次。
 # fork 来的 PR 在 workflow_run 里拿不到 PR 号, 不贴, step summary 里照样能看。
+# 查这个 workflow 的 run 别按 PR 分支筛: workflow_run 的 run 挂在默认分支名下。
+# 设计和踩过的坑见 lesson.md 2026-12-04 条。
 name: backtest-comment
 
 on:
@@ -15,6 +18,11 @@ permissions:
   contents: read
   actions: read          # 下载另一个 run 的 artifact
   pull-requests: write
+
+# 同一个 PR 的评论任务排队一个个来 (不取消: 每个都会先核对 head, 过时的自己跳过)
+concurrency:
+  group: backtest-comment-${{ github.event.workflow_run.pull_requests[0].number || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   comment:
@@ -57,7 +65,11 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ github.event.workflow_run.pull_requests[0].number }}
           STATUS: ${{ steps.render.outputs.status }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
+          # 贴之前再核对一次: 渲染期间 PR 又推了新提交, 就让新提交的那次 run 去贴
+          head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          [ "$head" = "$RUN_SHA" ] || { echo "PR 已经到 $head, 这次 ($RUN_SHA) 不贴"; exit 0; }
           id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
                  --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- regression-backtest -->"))) | .id' | tail -n 1)
           if [ -n "$id" ]; then

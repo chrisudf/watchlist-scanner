@@ -1321,3 +1321,31 @@ SPY 同条件全历史 15%（n=148），平时 17%。累计减仓、收盘翻空
 
 > **机制留着，开关放常量里。** `PROJ_ALERT_SYMBOLS` 改成空就关掉，测试里换回 `("QQQ",)` 验证机制还在；
 > 将来有新证据，改一行就能重新打开。
+
+---
+
+## 2026-12-04 · 回测评论：跑 PR 代码的 job 拿了写权限，评论文字也由 PR 提供
+
+### 症状
+
+PR #58 第一版把"回测和基线对比"贴 PR 评论的步骤放在 `pull_request` 触发的 job 里，给了 `pull-requests: write`。
+Copilot 指出：这个 job 跑的是 PR 里的代码，PR 改一行 workflow 或脚本就能拿这个 token 改评论、动 PR。改成
+`workflow_run` 后又被指出第二层：贴的是 PR 产出的 markdown 原文，PR 照样能让机器人说任何话（@ 人、贴链接）。
+ibkr-portfolio#45 照搬时补了第三层：同一 PR 连推两次，旧 run 比新 run 晚结束，旧结果会覆盖新评论。
+
+### 根因
+
+"谁来算"和"谁来说"放在了同一个信任域里。算结果必须跑 PR 的代码，贴评论需要写权限，两件事只能分开。
+
+### 教训
+
+> **执行不可信代码的 job 只读；有写权限的 job 不执行、也不原样转述不可信内容**，只吃校验过的数据。现在：
+> `tests.yml` 的 backtest job 只读，只上传 `new.json`；`backtest-comment.yml` 用 `workflow_run` 触发、checkout
+> 默认分支，用 main 的 `research/regression_report.py` 按白名单校验后拿 main 的基线渲染。
+
+> **只贴 PR 当前 head 的结果。** 同一 PR 的评论任务按 PR 号排队（不取消），渲染前、贴之前各核对一次 head。
+
+> **`workflow_run` 的 run 挂在默认分支名下**，按 PR 分支筛找不到它。
+
+已固化为：`test_regression.py` 的校验用例（拒 @、链接、HTML、NaN、错形状）；`backtest-comment.yml` 头部注释和
+concurrency 组。
