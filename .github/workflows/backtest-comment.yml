@@ -3,7 +3,10 @@
 # PR 只能控制 artifact 里的 new.json —— 先用 main 的 research/regression_report.py 按白名单校验
 # (只许字母数字和少数符号, 没有 @ / 链接 / 括号; 数字必须有限; 有大小上限), 再拿 main 的基线
 # 渲染评论。所以评论里的文字都出自 main 的代码, 写权限放在这里是安全的 (tests.yml 那边只读)。
+# 只贴 PR 当前 head 的结果: 旧 run 比新 run 晚结束时不覆盖; 同一 PR 的评论任务排队, 贴前再核对一次。
 # fork 来的 PR 在 workflow_run 里拿不到 PR 号, 不贴, step summary 里照样能看。
+# 查这个 workflow 的 run 别按 PR 分支筛: workflow_run 的 run 挂在默认分支名下。
+# 设计和踩过的坑见 lesson.md 2026-12-04 条。
 name: backtest-comment
 
 on:
@@ -15,6 +18,13 @@ permissions:
   contents: read
   actions: read          # 下载另一个 run 的 artifact
   pull-requests: write
+
+# 同一个 PR 的评论任务串行: 最多一个在跑、一个在等, 再来的会顶掉在等的那个 (GitHub 的 concurrency
+# 不是完整队列)。够用: 我们只要当前 head 那次贴出来, 中间被顶掉的本来就过时。串行保证了较新
+# head 的任务一定在较旧的之后跑, 旧任务核对完 head 后才被推上新提交的那一小段窗口, 由新任务覆盖。
+concurrency:
+  group: backtest-comment-${{ github.event.workflow_run.pull_requests[0].number || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   comment:
@@ -39,6 +49,7 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ github.event.workflow_run.pull_requests[0].number }}
           RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
           # 旧 run 比新 run 晚结束时别拿旧结果覆盖评论: 只贴 PR 当前 head 的结果
           head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
@@ -47,17 +58,33 @@ jobs:
             echo "status=stale" >> "$GITHUB_OUTPUT"; exit 0
           fi
           f="$RUNNER_TEMP/art/new.json"
-          [ -f "$f" ] || { echo "没有结果 (硬规则不过或不是 PR)"; echo "status=none" >> "$GITHUB_OUTPUT"; exit 0; }
+          if [ ! -f "$f" ]; then
+            # 文件不在有两种情况: run 里真没有这个 artifact (硬规则不过 / job 挂了), 或者只是下载失败。
+            # 后者不能当成"没结果"去改评论 —— 让这一步失败, 旧评论保持原样。查 API 出错也同样失败。
+            n=$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" --jq '[.artifacts[] | select(.name == "backtest-result")] | length')
+            if [ "$n" != 0 ]; then
+              echo "::error::run $RUN_ID 里有 backtest-result, 但下载失败 —— 不改评论"; exit 1
+            fi
+            # 当前 head 确实没有结果: 旧评论不能留着冒充最新结果, 下一步原地改成这句
+            echo "没有结果 (硬规则不过或 job 失败)"
+            short=$(printf '%s' "$RUN_SHA" | grep -oE '^[0-9a-f]{7}' || true)
+            printf '<!-- regression-backtest -->\n### 回测回归\n\n⚠️ 提交 `%s` 没有回测结果 (硬规则不过或 job 失败), 之前贴的结果已过时。详情看这次 tests 的 backtest job。\n' "$short" > "$RUNNER_TEMP/comment.md"
+            echo "status=none" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           status=$(python3 research/regression_report.py --render testdata/backtest/baseline.json "$f" --out "$RUNNER_TEMP/comment.md" --sha "$RUN_SHA")
           echo "status=$status" >> "$GITHUB_OUTPUT"
-      - name: 贴 / 更新评论（有变化才新贴；贴过就原地更新）
-        if: steps.render.outputs.status == 'same' || steps.render.outputs.status == 'changed'
+      - name: 贴 / 更新评论（有变化才新贴；贴过就原地更新；没结果只改旧评论）
+        if: contains(fromJSON('["same","changed","none"]'), steps.render.outputs.status)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.workflow_run.pull_requests[0].number }}
           STATUS: ${{ steps.render.outputs.status }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
+          # 贴之前再核对一次: 渲染期间 PR 又推了新提交, 就让新提交的那次 run 去贴
+          head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          [ "$head" = "$RUN_SHA" ] || { echo "PR 已经到 $head, 这次 ($RUN_SHA) 不贴"; exit 0; }
           id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
                  --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- regression-backtest -->"))) | .id' | tail -n 1)
           if [ -n "$id" ]; then
@@ -66,5 +93,5 @@ jobs:
           elif [ "$STATUS" = changed ]; then
             gh api -X POST "repos/$REPO/issues/$PR/comments" -F body=@"$RUNNER_TEMP/comment.md" --jq .html_url
           else
-            echo "和基线一致, 不贴"
+            echo "和基线一致或没有结果, 又没贴过, 不贴"
           fi
