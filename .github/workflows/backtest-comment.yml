@@ -1,0 +1,70 @@
+# 把 tests.yml 的 backtest job 的结果贴到 PR 评论。
+# workflow_run 永远跑默认分支上的这份文件; 这里 checkout 的也是默认分支 (不是 PR 的代码)。
+# PR 只能控制 artifact 里的 new.json —— 先用 main 的 research/regression_report.py 按白名单校验
+# (只许字母数字和少数符号, 没有 @ / 链接 / 括号; 数字必须有限; 有大小上限), 再拿 main 的基线
+# 渲染评论。所以评论里的文字都出自 main 的代码, 写权限放在这里是安全的 (tests.yml 那边只读)。
+# fork 来的 PR 在 workflow_run 里拿不到 PR 号, 不贴, step summary 里照样能看。
+name: backtest-comment
+
+on:
+  workflow_run:
+    workflows: [tests]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read          # 下载另一个 run 的 artifact
+  pull-requests: write
+
+jobs:
+  comment:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.pull_requests[0].number
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4      # 默认分支, 可信
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        continue-on-error: true         # 硬规则不过时没有 artifact
+        with:
+          name: backtest-result
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/art
+      - name: 校验并渲染（用 main 的代码和 main 的基线）
+        id: render
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # 旧 run 比新 run 晚结束时别拿旧结果覆盖评论: 只贴 PR 当前 head 的结果
+          head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          if [ "$head" != "$RUN_SHA" ]; then
+            echo "这次 run 是 $RUN_SHA, PR 现在是 $head —— 结果过时, 不贴"
+            echo "status=stale" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          f="$RUNNER_TEMP/art/new.json"
+          [ -f "$f" ] || { echo "没有结果 (硬规则不过或不是 PR)"; echo "status=none" >> "$GITHUB_OUTPUT"; exit 0; }
+          status=$(python3 research/regression_report.py --render testdata/backtest/baseline.json "$f" --out "$RUNNER_TEMP/comment.md" --sha "$RUN_SHA")
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+      - name: 贴 / 更新评论（有变化才新贴；贴过就原地更新）
+        if: steps.render.outputs.status == 'same' || steps.render.outputs.status == 'changed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          STATUS: ${{ steps.render.outputs.status }}
+        run: |
+          id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+                 --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- regression-backtest -->"))) | .id' | tail -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@"$RUNNER_TEMP/comment.md" > /dev/null
+            echo "更新了评论 $id"
+          elif [ "$STATUS" = changed ]; then
+            gh api -X POST "repos/$REPO/issues/$PR/comments" -F body=@"$RUNNER_TEMP/comment.md" --jq .html_url
+          else
+            echo "和基线一致, 不贴"
+          fi
