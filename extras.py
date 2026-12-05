@@ -55,14 +55,16 @@ def fetch_list(exclude=(), opener=urllib.request.urlopen) -> tuple[list[str], st
             return [], "接口返回格式不对 (没有 tickers 列表)"
     except Exception as e:      # noqa: BLE001 —— 网络 / HTTP / JSON 都只降级
         return [], f"{type(e).__name__}: {e}"
-    skip = {s.upper() for s in exclude}
+    # 按 Yahoo 写法比: 主名单写 BRK-B、接口回 BRK.B 是同一只, 两种写法都回来也只算一次
+    skip = {yahoo_symbol(s.upper()) for s in exclude}
     out, seen = [], set()
     for t in raw:
         if not isinstance(t, str):
             continue
         t = t.strip().upper()
-        if TICKER_RE.match(t) and t not in skip and t not in seen:
-            seen.add(t)
+        key = yahoo_symbol(t)
+        if TICKER_RE.match(t) and key not in skip and key not in seen:
+            seen.add(key)
             out.append(t)
         if len(out) >= MAX_TICKERS:
             break

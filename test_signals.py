@@ -11476,6 +11476,11 @@ class TestExtrasFetch(unittest.TestCase):
                          (["PFE", "BRK.B"], None))
         self.assertEqual(seen["auth"], "Bearer k")
 
+    def test_dot_and_dash_are_the_same_ticker(self):
+        body = json.dumps({"tickers": ["BRK.B", "BRK-B", "BF.B", "PFE"]}).encode()
+        out, _ = ex.fetch_list(exclude={"BF-B"}, opener=lambda r, timeout: _Resp(body))
+        self.assertEqual(out, ["BRK.B", "PFE"])
+
     def test_cap(self):
         many = [f"A{i}" for i in range(ex.MAX_TICKERS + 50)]
         out, err = ex.fetch_list(opener=lambda r, timeout: _Resp(
@@ -11565,6 +11570,33 @@ class TestAttachExtras(unittest.TestCase):
         st = json.loads((self.data / ex.STATE_NAME).read_text(encoding="utf-8"))
         self.assertNotIn("OLD", st)
 
+    def test_empty_list_clears_state_on_scheduled_close_only(self):
+        ex.save_state(self.data, {"OLD": {"state": "UPTREND", "since": "2026-11-01"}}, ["OLD"])
+        with mock_attr(ex, "fetch_list", lambda exclude=(): ([], None)):
+            self.assertEqual(self._run(manual=True), ([], {"n": 0, "error": None}))
+            self.assertIn("OLD", ex.load_state(self.data))
+            self._run(mode="open")
+            self.assertIn("OLD", ex.load_state(self.data))
+            self._run()
+        self.assertEqual(ex.load_state(self.data), {})
+
+    def test_list_error_does_not_clear_state(self):
+        ex.save_state(self.data, {"OLD": {"state": "UPTREND", "since": "2026-11-01"}}, ["OLD"])
+        with mock_attr(ex, "fetch_list", lambda exclude=(): ([], "HTTPError: 500")):
+            self._run()
+        self.assertIn("OLD", ex.load_state(self.data))
+
+    def test_no_insider_no_8k_skip_sec(self):
+        def boom(*a, **k):
+            raise AssertionError("不该发 SEC 请求")
+        with mock_attr(sc, "attach_insider", boom), mock_attr(sc, "attach_8k", boom):
+            out, meta = sc.attach_extras(
+                {}, {"stage": "NORMAL"}, dict(sc.SETTINGS_DEFAULTS), "close", True,
+                "2026-12-07", date(2026, 12, 7), None, no_insider=True, no_8k=True)
+        self.assertIsNone(meta["error"])
+        self.assertIsNone(out[0]["insider"])
+        self.assertIsNone(out[0]["8k"])
+
     def test_events_only_for_top(self):
         with mock_attr(ex, "EVENTS_TOP", 1):
             out, _ = self._run()
@@ -11611,10 +11643,11 @@ class TestExtrasMain(unittest.TestCase):
         cfg = {**sc.TICKER_DEFAULTS, "value_zone": [13.0, 16.0]}
         self.extra = ([{"symbol": "PFE", "extra": True}], {"n": 1, "error": None})
 
-        def fake_extras(tickers, *a):
+        def fake_extras(tickers, *a, **kw):
             # 邮件之前已经写过一次, 带的是上一份的
             prev = json.loads(self.path.read_text(encoding="utf-8"))["extra_results"]
             self.calls.append(("extras", sorted(tickers), prev))
+            self.kw = kw
             return self.extra
         self.path = self.reports / "latest-close-manual.json"
         self.patches = [
@@ -11651,6 +11684,8 @@ class TestExtrasMain(unittest.TestCase):
         self.path.write_text(json.dumps({"extra_results": [{"symbol": "OLD"}]}), encoding="utf-8")
         self.assertEqual(self._main(), 0)
         self.assertEqual(self.calls, [("extras", ["SOFI"], [{"symbol": "OLD"}])])
+        # 命令行的 --no-insider / --no-8k 传进来了
+        self.assertEqual(self.kw, {"no_insider": True, "no_8k": True})
         latest = json.loads(self.path.read_text(encoding="utf-8"))
         self.assertEqual(latest["extra_results"], [{"symbol": "PFE", "extra": True}])
         self.assertEqual(latest["extra_meta"], {"n": 1, "error": None})

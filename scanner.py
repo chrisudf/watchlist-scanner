@@ -5328,19 +5328,27 @@ def previous_extra_results(path: Path) -> list:
 
 
 def attach_extras(tickers: dict, regime: dict, settings: dict, mode: str, manual: bool,
-                  d: str, today: date, client, workers: int = 4):
+                  d: str, today: date, client, workers: int = 4,
+                  no_insider: bool = False, no_8k: bool = False):
     """手机用户自己加的票 -> (extra_results | None, meta | None)。
 
     meta None = 没配 (SCAN_EXTRA_TICKERS_URL / _KEY), 整段不跑, latest json 不动。
     extra_results None = 名单取不到: 沿用上一份的, meta 里写原因。
     形状和主名单的 results 一样 (analyze_ticker, 不拉期权链), 外加 "extra": True;
-    没有价值区 (用户的区间在 app 那边套)。整段包在 try 里: 附加信息, 出错只降级。"""
+    没有价值区 (用户的区间在 app 那边套)。整段包在 try 里: 附加信息, 出错只降级。
+    no_insider / no_8k 跟着命令行的 --no-insider / --no-8k: 关了就不发这两类 SEC 请求。
+    申报不记"已报过" (mark_seen): app 不读 new 旗标; 记了的话这只票以后挪进主名单,
+    它的申报在邮件里就不再标 🆕。"""
     if not extras.configured():
         return None, None
     syms, err = extras.fetch_list(exclude=tickers)
     if err:
         return None, {"n": 0, "error": f"名单取不到: {err}"}
     if not syms:
+        # 名单成功取到但是空的 (用户把自己加的票都删了): 定时尾盘照样清状态,
+        # 不然以后重新加回来会接着用很久以前的 state/since
+        if mode == "close" and not manual:
+            extras.save_state(DATA, {}, [])
         return [], {"n": 0, "error": None}
     try:
         ysym = {s_: extras.yahoo_symbol(s_) for s_ in syms}
@@ -5368,10 +5376,13 @@ def attach_extras(tickers: dict, regime: dict, settings: dict, mode: str, manual
         # 8-K / 内部人只查名单最前面的 (看的人多的在前); 其余明确写 None = 没查
         top = out[:extras.EVENTS_TOP]
         tmap = {r["symbol"]: cfg for r in top}
-        attach_insider(top, tmap, hist, today, client=client)
-        attach_8k(top, tmap, today, client=client)
-        for r in out[extras.EVENTS_TOP:]:
-            r["insider"], r["8k"] = None, None
+        if not no_insider:
+            attach_insider(top, tmap, hist, today, client=client)
+        if not no_8k:
+            attach_8k(top, tmap, today, client=client)
+        for r in out:
+            r.setdefault("insider", None)
+            r.setdefault("8k", None)
         # 状态机的上一状态: 同主名单的闸, 只有定时尾盘扫描推进
         if mode == "close" and not manual:
             for r in out:
@@ -5766,7 +5777,8 @@ def main() -> int:
     # 不能等这一两百只。算完把 latest json 再写一遍; 出错只记一句, 不影响 rc
     if not args.tickers and not getattr(args, "no_extra", False):
         extra, extra_meta = attach_extras(tickers, regime, settings, mode, manual, d,
-                                          now_et.date(), client, args.workers)
+                                          now_et.date(), client, args.workers,
+                                          no_insider=args.no_insider, no_8k=args.no_8k)
         if extra_meta is not None:
             print(f"  extras: {extra_meta['n']} 只"
                   + (f" ({extra_meta['error']})" if extra_meta.get("error") else ""))
