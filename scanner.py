@@ -58,6 +58,7 @@ import yfinance as yf
 import btcratio
 import calendar_events
 import cta_state
+import extras
 import filings8k
 import insider
 import mnav
@@ -5317,6 +5318,77 @@ def ping_heartbeat() -> None:
         print(f"heartbeat ping failed: {e}", file=sys.stderr)
 
 
+def previous_extra_results(path: Path) -> list:
+    """上一份同名 latest json 里的 extra_results; 没有 / 读不了 = []。"""
+    try:
+        old = json.loads(path.read_text(encoding="utf-8")).get("extra_results")
+        return old if isinstance(old, list) else []
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def attach_extras(tickers: dict, regime: dict, settings: dict, mode: str, manual: bool,
+                  d: str, today: date, client, workers: int = 4):
+    """手机用户自己加的票 -> (extra_results | None, meta | None)。
+
+    meta None = 没配 (SCAN_EXTRA_TICKERS_URL / _KEY), 整段不跑, latest json 不动。
+    extra_results None = 名单取不到: 沿用上一份的, meta 里写原因。
+    形状和主名单的 results 一样 (analyze_ticker, 不拉期权链), 外加 "extra": True;
+    没有价值区 (用户的区间在 app 那边套)。整段包在 try 里: 附加信息, 出错只降级。"""
+    if not extras.configured():
+        return None, None
+    syms, err = extras.fetch_list(exclude=tickers)
+    if err:
+        return None, {"n": 0, "error": f"名单取不到: {err}"}
+    if not syms:
+        return [], {"n": 0, "error": None}
+    try:
+        ysym = {s_: extras.yahoo_symbol(s_) for s_ in syms}
+        by_y = batch_history(sorted(set(ysym.values())))
+        hist = {s_: by_y.get(ysym[s_]) for s_ in syms}
+        prev = extras.load_state(DATA)
+        cfg = {**TICKER_DEFAULTS, "options": False}
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(analyze_ticker, s_, cfg, hist.get(s_), prev.get(s_, {}),
+                                regime, settings, mode, False): s_ for s_ in syms}
+            by_sym = {futs[f]: f.result() for f in as_completed(futs)}
+            # 财报 / 除息: analyze_ticker 不拉期权链时不取日历。None = 取不到, 不是没有
+            def _cal(s_):
+                try:
+                    return _calendar_info(yf.Ticker(ysym[s_]))
+                except Exception:   # noqa: BLE001 —— 一只取不到不连累整批
+                    return None
+            cal = dict(zip(syms, pool.map(_cal, syms)))
+        out = [by_sym[s_] for s_ in syms]
+        for r in out:
+            r["extra"] = True
+            info = cal.get(r["symbol"])
+            r["earnings"] = info["earnings"] if info else None
+            r["exdiv"] = info["exdiv"] if info else None
+        # 8-K / 内部人只查名单最前面的 (看的人多的在前); 其余明确写 None = 没查
+        top = out[:extras.EVENTS_TOP]
+        tmap = {r["symbol"]: cfg for r in top}
+        attach_insider(top, tmap, hist, today, client=client)
+        attach_8k(top, tmap, today, client=client)
+        for r in out[extras.EVENTS_TOP:]:
+            r["insider"], r["8k"] = None, None
+        # 状态机的上一状态: 同主名单的闸, 只有定时尾盘扫描推进
+        if mode == "close" and not manual:
+            for r in out:
+                if r["error"] or r["tech"] is None:
+                    continue
+                prev[r["symbol"]] = next_persisted_state(prev.get(r["symbol"], {}), r, d)
+                r["state_since"] = prev[r["symbol"]]["since"]
+            extras.save_state(DATA, prev, syms)
+        else:
+            for r in out:
+                r["state_since"] = prev.get(r["symbol"], {}).get("since")
+        return ([{k: v for k, v in r.items() if k != "cfg"} for r in out],
+                {"n": len(out), "error": None})
+    except Exception as e:      # noqa: BLE001
+        return None, {"n": 0, "error": f"模块异常 {type(e).__name__}: {e}"}
+
+
 def batch_history(symbols: list[str]) -> dict[str, pd.DataFrame | None]:
     # actions=True: 附带 Dividends/Stock Splits 两列, 零额外请求 —
     # split_after 靠 Stock Splits 检测拆股 (zone 作废的唯一"一夜致死"路径)
@@ -5367,6 +5439,9 @@ def main() -> int:
     ap.add_argument("--no-events", action="store_true",
                     help="skip the next-10-trading-days event table in the close report "
                          "(calendar_events.py)")
+    ap.add_argument("--no-extra", action="store_true",
+                    help="skip tickers added in the mobile app (extras.py; "
+                         "SCAN_EXTRA_TICKERS_URL / SCAN_EXTRA_TICKERS_KEY)")
     ap.add_argument("--workers", type=int, default=4)
     args = ap.parse_args()
 
@@ -5636,12 +5711,16 @@ def main() -> int:
     # 邮箱的 quiet 过滤器会把它挪出收件箱, SCAN_EMAIL_SKIP_QUIET 更会直接不发
     if alert_reasons:
         quiet = False
+    latest_path = REPORTS / f"latest-{mode}{suffix}.json"
     latest = {
         "mode": mode, "generated_et": now_et.isoformat(), "regime": regime,
         "subject_summary": subject_summary, "quiet": quiet,
         "results": [{k: v for k, v in r.items() if k != "cfg"} for r in results],
+        # 手机用户自己加的票在邮件之后才算 (见 main 末尾), 这之前先沿用上一份的,
+        # 免得 app 里这些票空一两分钟
+        "extra_results": previous_extra_results(latest_path),
     }
-    (REPORTS / f"latest-{mode}{suffix}.json").write_text(
+    latest_path.write_text(
         json.dumps(latest, indent=2, ensure_ascii=False, default=str),
         encoding="utf-8")
 
@@ -5683,6 +5762,21 @@ def main() -> int:
     # 闸和 watchlist 那份快照一样: 只有定时尾盘扫描
     if mode == "close" and not manual and revisions_meta is not None:
         snapshot_universe(revisions_meta, tickers, d)
+    # 手机用户自己加的票 (extras.py): 也排在邮件之后 —— 尾盘报告要赶在收盘前到,
+    # 不能等这一两百只。算完把 latest json 再写一遍; 出错只记一句, 不影响 rc
+    if not args.tickers and not getattr(args, "no_extra", False):
+        extra, extra_meta = attach_extras(tickers, regime, settings, mode, manual, d,
+                                          now_et.date(), client, args.workers)
+        if extra_meta is not None:
+            print(f"  extras: {extra_meta['n']} 只"
+                  + (f" ({extra_meta['error']})" if extra_meta.get("error") else ""))
+            if extra is not None:
+                latest["extra_results"] = extra
+            latest["extra_meta"] = extra_meta
+            tmp = latest_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(latest, indent=2, ensure_ascii=False, default=str),
+                           encoding="utf-8")
+            tmp.replace(latest_path)
     return rc
 
 
