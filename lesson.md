@@ -1352,3 +1352,25 @@ ibkr-portfolio#45 照搬时补了第三层：同一 PR 连推两次，旧 run �
 
 已固化为：`test_regression.py` 的校验用例（拒 @、链接、HTML、NaN、错形状）；`backtest-comment.yml` 头部注释和
 concurrency 组。
+
+## 2026-12-05 · 手机用户自己加的票：接口做了一半，另一半从没写
+
+### 症状
+
+用户在 TickerWing 里加的票（PFE、新上市的 ANT）一直没有价格、状态、成交量分布，看起来像是"成交量分布被删了"。
+sec-filing-downloader 12/03 就有 `/api/m/scan-tickers` 和读 `extra_results` 的代码，文档还写着"scanner 的 extras.py"，
+但扫描器这边从来没有这个模块，两边的密钥也都没配。
+
+### 根因
+
+跨仓库的功能只在一边合并了，文档按"两边都做完"写，没有人在线上核对过另一半。
+
+### 教训
+
+> **跨仓库的功能，合并一边时在另一边的 todo 里留一条，上线后用真实数据走一遍全链路**（这次：加一只票 → 下一次扫描 →
+> latest json 的 `extra_results` 里有它 → app 卡片有成交量分布）。只看到"接口在、测试绿"不算做完。
+
+> 复用主名单的函数给额外名单用时，命令行开关（`--no-insider` / `--no-8k`）、manual 闸、"已报过"记账要一起想清楚：
+> 额外名单的申报**不**记已报过，否则这只票以后挪进主名单，邮件里就不再标 🆕。
+
+已固化为：`test_signals.py` 的 `TestExtrasFetch` / `TestAttachExtras` / `TestExtrasMain`。

@@ -11430,5 +11430,288 @@ class VolumeProfileTests(unittest.TestCase):
         self.assertTrue(t["vp"]["6M"]["partial"])
 
 
+# ---------------------------------------------------------------------------
+# 手机用户自己加的票 (extras.py, 2026-12-05)
+# ---------------------------------------------------------------------------
+
+import extras as ex
+
+
+class _Resp:
+    def __init__(self, body):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self):
+        return self.body
+
+
+class TestExtrasFetch(unittest.TestCase):
+    def setUp(self):
+        self.env = mock_attr(os, "environ", {ex.URL_ENV: "https://x.test/api/m/scan-tickers",
+                                             ex.KEY_ENV: "k"})
+        self.env.__enter__()
+
+    def tearDown(self):
+        self.env.__exit__()
+
+    def test_not_configured_is_silent(self):
+        with mock_attr(os, "environ", {}):
+            self.assertFalse(ex.configured())
+            self.assertEqual(ex.fetch_list(), ([], None))
+
+    def test_filters_dedups_excludes_and_sends_key(self):
+        seen = {}
+
+        def opener(req, timeout):
+            seen["auth"] = req.get_header("Authorization")
+            return _Resp(json.dumps({"tickers": ["pfe", "BRK.B", "PFE", "AAPL", "bad ticker",
+                                                 7, "", "TOOLONGXX"]}).encode())
+        self.assertEqual(ex.fetch_list(exclude={"AAPL"}, opener=opener),
+                         (["PFE", "BRK.B"], None))
+        self.assertEqual(seen["auth"], "Bearer k")
+
+    def test_dot_and_dash_are_the_same_ticker(self):
+        body = json.dumps({"tickers": ["BRK.B", "BRK-B", "BF.B", "PFE"]}).encode()
+        out, _ = ex.fetch_list(exclude={"BF-B"}, opener=lambda r, timeout: _Resp(body))
+        self.assertEqual(out, ["BRK.B", "PFE"])
+
+    def test_cap(self):
+        many = [f"A{i}" for i in range(ex.MAX_TICKERS + 50)]
+        out, err = ex.fetch_list(opener=lambda r, timeout: _Resp(
+            json.dumps({"tickers": many}).encode()))
+        self.assertIsNone(err)
+        self.assertEqual(len(out), ex.MAX_TICKERS)
+
+    def test_errors_degrade(self):
+        def boom(req, timeout):
+            raise _urlerr.URLError("down")
+        out, err = ex.fetch_list(opener=boom)
+        self.assertEqual(out, [])
+        self.assertIn("down", err)
+        out, err = ex.fetch_list(opener=lambda r, timeout: _Resp(b'{"x": 1}'))
+        self.assertEqual(out, [])
+        self.assertIn("格式", err)
+
+
+class TestAttachExtras(unittest.TestCase):
+    """attach_extras 离线跑: 和主名单同形状, 有成交量分布、财报日; 状态只在定时尾盘落盘。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data = Path(self.tmp.name)
+        self.asked_hist = []
+
+        def hist(syms):
+            self.asked_hist.append(list(syms))
+            return {s_: _ohlcv_downtrend(40.0, n=300) for s_ in syms}
+
+        def ins(results, tickers, hist, today, client=None):
+            for r in results:
+                r["insider"] = {"summary": {"n": 0}}
+
+        def k8(results, tickers, today, client=None, prices=None):
+            for r in results:
+                r["8k"] = {"events": []}
+        self.patches = [
+            mock_attr(os, "environ", {ex.URL_ENV: "u", ex.KEY_ENV: "k"}),
+            mock_attr(sc, "DATA", self.data),
+            mock_attr(ex, "fetch_list", lambda exclude=(): (["PFE", "BRK.B"], None)),
+            mock_attr(sc, "batch_history", hist),
+            mock_attr(sc, "_calendar_info", lambda tk: {"earnings": "2027-01-27", "exdiv": None}),
+            mock_attr(sc, "attach_insider", ins),
+            mock_attr(sc, "attach_8k", k8)]
+        for p_ in self.patches:
+            p_.__enter__()
+
+    def tearDown(self):
+        for p_ in reversed(self.patches):
+            p_.__exit__()
+        self.tmp.cleanup()
+
+    def _run(self, mode="close", manual=False):
+        return sc.attach_extras({"AAPL": dict(sc.TICKER_DEFAULTS)}, {"stage": "NORMAL"},
+                                dict(sc.SETTINGS_DEFAULTS), mode, manual, "2026-12-07",
+                                date(2026, 12, 7), None)
+
+    def test_shape_matches_main_results(self):
+        out, meta = self._run()
+        self.assertEqual(meta, {"n": 2, "error": None})
+        self.assertEqual([r["symbol"] for r in out], ["PFE", "BRK.B"])
+        # Yahoo 用 BRK-B 取价, 结果里还是用户加的 BRK.B
+        self.assertEqual(self.asked_hist, [["BRK-B", "PFE"]])
+        for r in out:
+            self.assertTrue(r["extra"])
+            self.assertIsNone(r["error"])
+            self.assertNotIn("cfg", r)
+            self.assertEqual(set(r["tech"]["vp"]), {"3M", "6M", "12M"})
+            self.assertEqual(r["earnings"], "2027-01-27")
+            self.assertNotEqual(r["state"], "NO_DATA")
+            self.assertEqual(r["8k"], {"events": []})
+            self.assertEqual(r["state_since"], "2026-12-07")
+
+    def test_state_persisted_only_on_scheduled_close(self):
+        self._run(manual=True)
+        self.assertFalse((self.data / ex.STATE_NAME).exists())
+        self._run(mode="open")
+        self.assertFalse((self.data / ex.STATE_NAME).exists())
+        self._run()
+        st = json.loads((self.data / ex.STATE_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(set(st), {"PFE", "BRK.B"})
+
+    def test_removed_ticker_dropped_from_state(self):
+        ex.save_state(self.data, {"OLD": {"state": "UPTREND", "since": "2026-11-01"}}, ["OLD"])
+        self._run()
+        st = json.loads((self.data / ex.STATE_NAME).read_text(encoding="utf-8"))
+        self.assertNotIn("OLD", st)
+
+    def test_empty_list_clears_state_on_scheduled_close_only(self):
+        ex.save_state(self.data, {"OLD": {"state": "UPTREND", "since": "2026-11-01"}}, ["OLD"])
+        with mock_attr(ex, "fetch_list", lambda exclude=(): ([], None)):
+            self.assertEqual(self._run(manual=True), ([], {"n": 0, "error": None}))
+            self.assertIn("OLD", ex.load_state(self.data))
+            self._run(mode="open")
+            self.assertIn("OLD", ex.load_state(self.data))
+            self._run()
+        self.assertEqual(ex.load_state(self.data), {})
+
+    def test_list_error_does_not_clear_state(self):
+        ex.save_state(self.data, {"OLD": {"state": "UPTREND", "since": "2026-11-01"}}, ["OLD"])
+        with mock_attr(ex, "fetch_list", lambda exclude=(): ([], "HTTPError: 500")):
+            self._run()
+        self.assertIn("OLD", ex.load_state(self.data))
+
+    def test_no_insider_no_8k_skip_sec(self):
+        def boom(*a, **k):
+            raise AssertionError("不该发 SEC 请求")
+        with mock_attr(sc, "attach_insider", boom), mock_attr(sc, "attach_8k", boom):
+            out, meta = sc.attach_extras(
+                {}, {"stage": "NORMAL"}, dict(sc.SETTINGS_DEFAULTS), "close", True,
+                "2026-12-07", date(2026, 12, 7), None, no_insider=True, no_8k=True)
+        self.assertIsNone(meta["error"])
+        self.assertIsNone(out[0]["insider"])
+        self.assertIsNone(out[0]["8k"])
+
+    def test_events_only_for_top(self):
+        with mock_attr(ex, "EVENTS_TOP", 1):
+            out, _ = self._run()
+        self.assertEqual(out[0]["8k"], {"events": []})
+        self.assertIsNone(out[1]["8k"])
+        self.assertIsNone(out[1]["insider"])
+
+    def test_calendar_failure_is_none_not_empty(self):
+        def boom(tk):
+            raise RuntimeError("429")
+        with mock_attr(sc, "_calendar_info", boom):
+            out, meta = self._run()
+        self.assertIsNone(meta["error"])
+        self.assertIsNone(out[0]["earnings"])
+
+    def test_list_error_keeps_previous(self):
+        with mock_attr(ex, "fetch_list", lambda exclude=(): ([], "HTTPError: 401")):
+            out, meta = self._run()
+        self.assertIsNone(out)
+        self.assertIn("401", meta["error"])
+
+    def test_not_configured(self):
+        with mock_attr(os, "environ", {}):
+            self.assertEqual(self._run(), (None, None))
+
+    def test_module_crash_degrades(self):
+        def boom(syms):
+            raise RuntimeError("yahoo down")
+        with mock_attr(sc, "batch_history", boom):
+            out, meta = self._run()
+        self.assertIsNone(out)
+        self.assertIn("yahoo down", meta["error"])
+
+
+class TestExtrasMain(unittest.TestCase):
+    """main() 接线: 先沿用上一份的 extra_results 写盘, 邮件之后再换成这一轮的。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.reports, self.data = root / "reports", root / "data"
+        self.reports.mkdir()
+        self.calls = []
+        cfg = {**sc.TICKER_DEFAULTS, "value_zone": [13.0, 16.0]}
+        self.extra = ([{"symbol": "PFE", "extra": True}], {"n": 1, "error": None})
+
+        def fake_extras(tickers, *a, **kw):
+            # 邮件之前已经写过一次, 带的是上一份的
+            prev = json.loads(self.path.read_text(encoding="utf-8"))["extra_results"]
+            self.calls.append(("extras", sorted(tickers), prev))
+            self.kw = kw
+            return self.extra
+        self.path = self.reports / "latest-close-manual.json"
+        self.patches = [
+            mock_attr(sc, "REPORTS", self.reports), mock_attr(sc, "DATA", self.data),
+            mock_attr(sc, "IV_HISTORY", self.data / "iv_history.csv"),
+            mock_attr(sc, "OPTFLOW_HISTORY", self.data / "optflow_history.csv"),
+            mock_attr(sc, "load_config", lambda: (dict(sc.SETTINGS_DEFAULTS), {"SOFI": cfg})),
+            mock_attr(sc, "fetch_regime", lambda s: dict(TestRenderOpenZoneAlert.REGIME)),
+            mock_attr(sc, "batch_history", lambda syms: {s_: None for s_ in syms}),
+            mock_attr(sc, "market_is_live", lambda: True),
+            mock_attr(sc, "next_earnings", lambda tk: None),
+            mock_attr(sc, "load_state", lambda: {}),
+            mock_attr(sc, "save_state", lambda st: None),
+            mock_attr(sc, "append_journal", lambda rows, path=None: 0),
+            mock_attr(sc, "attach_extras", fake_extras)]
+        for p_ in self.patches:
+            p_.__enter__()
+
+    def tearDown(self):
+        for p_ in reversed(self.patches):
+            p_.__exit__()
+        self.tmp.cleanup()
+
+    def _main(self, *argv):
+        import contextlib
+        with mock_attr(sys, "argv", ["scanner.py", "--mode", "close", "--force", "--no-insider",
+                                     "--no-8k", "--no-options", "--no-shortside",
+                                     "--no-revisions", "--no-why", "--no-events", *argv]), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return sc.main()
+
+    def test_writes_extra_results_after_carrying_previous(self):
+        self.path.write_text(json.dumps({"extra_results": [{"symbol": "OLD"}]}), encoding="utf-8")
+        self.assertEqual(self._main(), 0)
+        self.assertEqual(self.calls, [("extras", ["SOFI"], [{"symbol": "OLD"}])])
+        # 命令行的 --no-insider / --no-8k 传进来了
+        self.assertEqual(self.kw, {"no_insider": True, "no_8k": True})
+        latest = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(latest["extra_results"], [{"symbol": "PFE", "extra": True}])
+        self.assertEqual(latest["extra_meta"], {"n": 1, "error": None})
+        self.assertEqual(latest["results"][0]["symbol"], "SOFI")
+
+    def test_list_failure_keeps_previous(self):
+        self.path.write_text(json.dumps({"extra_results": [{"symbol": "OLD"}]}), encoding="utf-8")
+        self.extra = (None, {"n": 0, "error": "名单取不到: 401"})
+        self._main()
+        latest = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(latest["extra_results"], [{"symbol": "OLD"}])
+        self.assertIn("401", latest["extra_meta"]["error"])
+
+    def test_not_configured_leaves_no_meta(self):
+        self.extra = (None, None)
+        self._main()
+        latest = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(latest["extra_results"], [])
+        self.assertNotIn("extra_meta", latest)
+
+    def test_subset_and_flag_skip(self):
+        self._main("--no-extra")
+        self._main("--tickers", "SOFI")
+        self.assertEqual(self.calls, [])
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

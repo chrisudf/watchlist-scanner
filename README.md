@@ -696,6 +696,30 @@ SOFI 12/5); 发债 38 份全是 ⚪。8-K 融资公告: 非 MSTR 的 64 份 7.01
 - **限制**: 日线不知道日内在哪个价成交多, 是近似; 上市不满窗口长度的票照算并标 `*`。
   这是固定窗口的成交量分布, 不是富途 / 东财那种按换手率衰减的"筹码分布"。
 
+## 手机 app 用户自己加的票 (extras.py, 2026-12-05)
+
+TickerWing 的用户可以加默认名单 (`watchlist.toml`) 以外的票。扫描器每次扫描**发完邮件之后**
+向 sec-filing-downloader 取这份名单, 给这些票各算一份轻量结果, 写进 `latest-*.json` 的
+`extra_results`:
+
+- 和主名单同一个 `analyze_ticker`, 不拉期权链: 价格、20/200 日线、状态、成交量分布; 另取财报日 / 除息日
+- 没有价值区 —— 用户自己的区间在 app 那边套
+- 名单最前面 40 只 (看的人多的在前) 另查近 7 天的 8-K 和内部人买入; 其余这两项是 `null`
+- 不进邮件报告、ALERT、推荐流水账、iv/optflow 历史; 状态机的上一状态单独存
+  `data/extra_state.json`, 只有定时尾盘扫描推进 (同主名单的 manual 闸)
+- 主 json 先沿用上一份的 `extra_results` 写盘, 算完再换成这一轮的; `extra_meta` 记只数和出错原因。
+  名单取不到时保留上一份的
+- 上市不满 25 个交易日的新票 (20 日线算不出) 和主名单一样是 `insufficient price history`
+
+配置 (两个都要, 缺一个整段不跑):
+
+| 变量 | 值 |
+|---|---|
+| `SCAN_EXTRA_TICKERS_URL` | sec-filing-downloader 的 `/api/m/scan-tickers` 完整地址 |
+| `SCAN_EXTRA_TICKERS_KEY` | 和那边 `MOBILE_SCANNER_KEY` 同一串 |
+
+`--no-extra` 跳过; `--tickers` 手工子集也不跑。
+
 ## 未来 10 个交易日事件表 (2026-11-29)
 
 尾盘报告在"概览"之后有一段"未来 10 个交易日", 按日列出 (只列有事的天):
