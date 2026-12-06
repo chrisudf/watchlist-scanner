@@ -2267,14 +2267,15 @@ class TestRenderCloseZoneLines(unittest.TestCase):
         # 手机上"这票的接货带在哪"要和标的挨着 — 原来隔了 7 列 (状态/操作/
         # 收盘/Δ%/vs20日/量比/三选二), 横向扫过去才对得上
         text = self._render(self._result(335.31, (315.0, 340.0), 310.0))
-        self.assertIn("| 标的 | 价值区 | 收盘 | 状态 |", text)
+        # 风险灯 (2026-12-06) 紧跟价值区: 邮件宽度放不下 13 列, 放最后要横滑才看得到
+        self.assertIn("| 标的 | 价值区 | 风险灯 | 收盘 | 状态 |", text)
         row = next(l for l in text.splitlines() if l.startswith("| XX |"))
         self.assertEqual(_split(row)[1], "315-340 (区内)")
-        self.assertEqual(_split(row)[2], "335.31")
-        self.assertEqual(_split(row)[3], "价值区内(左侧)")
-        # 换位不增列; 第 12 列是 2026-12 加的期权异动, 第 13 列是 2026-12-06 加的风险灯
+        self.assertTrue(_split(row)[2].startswith("正常"), _split(row)[2])
+        self.assertEqual(_split(row)[3], "335.31")
+        self.assertEqual(_split(row)[4], "价值区内(左侧)")
+        # 第 12 列是 2026-12 加的期权异动
         self.assertEqual(len(_split(row)), 13)
-        self.assertTrue(_split(row)[12].endswith("正常"), _split(row)[12])
 
     def test_ladder_all_rungs_below_close_no_note(self):
         text = self._render(self._result(400.0, (315.0, 340.0), 310.0,
@@ -11752,9 +11753,12 @@ class TestRiskLights(unittest.TestCase):
 
     def test_cell(self):
         r = sc.risk_lights(self._tech(dd=-20.0, v200=None), {"vix": 30.0, "ratio": 0.9})
-        self.assertEqual(sc.risk_cell(r), "**●·● 降敞口**")
+        self.assertEqual(sc.risk_cell(r), "**降敞口** 回撤+大盘 (缺趋势)")
         self.assertEqual(sc.risk_cell(sc.risk_lights(self._tech(), {"vix": 15, "ratio": 0.8})),
-                         "○○○ 正常")
+                         "正常")
+        one = sc.risk_lights(self._tech(dd=-5.0, v200=-1.0), None)
+        self.assertEqual(sc.risk_cell(one), "留意 趋势 (缺大盘)")
+        self.assertNotIn("●", sc.risk_cell(r) + sc.risk_cell(one))
         self.assertEqual(sc.risk_cell(None), "—")
 
     def test_regime_block_line(self):

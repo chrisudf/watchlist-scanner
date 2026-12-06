@@ -2893,14 +2893,18 @@ def risk_lights(tech: dict | None, regime: dict | None) -> dict | None:
     return {**lights, "count": n, "level": key, "label": label}
 
 
+RISK_NAMES = (("dd52", "回撤"), ("below200", "趋势"), ("market", "大盘"))
+
+
 def risk_cell(risk: dict | None) -> str:
-    """概览表的一格: 依次 回撤/趋势/大盘, ● 亮 ○ 灭 · 数据不够。"""
+    """概览表的一格: 等级 + 亮着的灯名, 如 "**降敞口** 回撤+趋势"; 取不到的灯
+    写 "缺X" (不计数)。不用 ●○: 邮件字体里两个圆点大小差很多, 读不出哪盏亮。"""
     if not risk:
         return "—"
-    dots = "".join("●" if risk[k] else ("·" if risk[k] is None else "○")
-                   for k in ("dd52", "below200", "market"))
-    text = f"{dots} {risk['label']}"
-    return f"**{text}**" if risk["level"] == "reduce" else text
+    lit = "+".join(n for k, n in RISK_NAMES if risk[k])
+    miss = "/".join(n for k, n in RISK_NAMES if risk[k] is None)
+    label = f"**{risk['label']}**" if risk["level"] == "reduce" else risk["label"]
+    return " ".join(x for x in (label, lit, miss and f"(缺{miss})") if x)
 
 
 def analyze_ticker(sym: str, cfg: dict, hist: pd.DataFrame | None,
@@ -4601,8 +4605,8 @@ def render_close(results, regime, ivdf, now_et, insider_meta=None,
 
     ordered = by_actionability(results)
     lines += ["## 概览 (按可操作性排序)", "",
-              "| 标的 | 价值区 | 收盘 | 状态 | 操作 | Δ% | vs20日 "
-              "| 量比 | 三选二 | iv/rv | IVP(30天) | 期权异动 | 风险灯 |",
+              "| 标的 | 价值区 | 风险灯 | 收盘 | 状态 | 操作 | Δ% | vs20日 "
+              "| 量比 | 三选二 | iv/rv | IVP(30天) | 期权异动 |",
               "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in ordered:
         t = r["tech"]
@@ -4625,21 +4629,22 @@ def render_close(results, regime, ivdf, now_et, insider_meta=None,
                 if r["iv30"] and t["rv30"]
                 else fmt(r["iv30"] and r["iv30"] * 100, ".0f", "%"))
         lines.append(
-            f"| {r['symbol']} | {zone_s} | {t['close']:.2f} "
+            # 风险灯紧跟价值区: 邮件里 13 列放不下, 放最后一列要横滑才看得到
+            f"| {r['symbol']} | {zone_s} | {risk_cell(r.get('risk'))} "
+            f"| {t['close']:.2f} "
             f"| {STATE_LABEL[r['state']]} | {action_label(r)} "
             f"| {t['change_pct']:+.1f} | {t['vs_sma20_pct']:+.1f}% "
             f"| {t['vol_ratio']:.1f}x | {sig_marks(t['signals'])} "
             f"| {ivrv} | {fmt(ivp, '.0f')} "
-            f"| {optflow.overview_cell(r.get('optflow'))} "
-            f"| {risk_cell(r.get('risk'))} |")
+            f"| {optflow.overview_cell(r.get('optflow'))} |")
     lines += [
         "",
         "> 三选二: **低**=不再新低(近5日低点 > 前15日低点) · **收**=放量收复"
         "20日线(收盘上穿 + 量比≥1.5) · **破**=突破前20日高 — ✓成立/·未成立, "
         "≥2个✓且有真实回调前提才算确认。价值区: 上方+X% = 现价高于接货带"
         "上沿X%(等回落), 区内 = 可接货, 破下沿 = 检查论点。",
-        "> 风险灯 (依次 回撤/趋势/大盘, ●亮 ○灭 ·数据不够): 距52周高 ≤-15% · "
-        "收盘<200日线 · VIX>25 或倒挂。亮 1 盏留意, ≥2 盏降敞口 (减仓 / 降杠杆 / "
+        "> 风险灯 (写出亮着的灯, 缺X = 那盏取不到数据、不计数): 回撤 = 距52周高 ≤-15% · "
+        "趋势 = 收盘<200日线 · 大盘 = VIX>25 或倒挂。亮 1 盏留意, ≥2 盏降敞口 (减仓 / 降杠杆 / "
         "put 走远) — 2012-2026 回测 20 日内跌超 10% 的概率 0/1/2/3 盏 = "
         "14/23/29/37%, 但平均收益不更低: 是风险不是方向, 不清仓不做空。",
         ""]
