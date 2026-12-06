@@ -4440,9 +4440,10 @@ def regime_block(regime: dict) -> list[str]:
            if regime.get("intraday")
            else f"  (as of {regime['as_of']}, {regime['source']})"),
         f"- 阶段: **{regime['stage']}** — {REGIME_NOTES[regime['stage']]}",
-        ("- 大盘风险灯: **亮** (VIX>25 或 VIX/VIX3M≥1) — 每只票的风险灯都多算一盏"
-         if market_risk_light(regime) else
-         "- 大盘风险灯: 灭 (VIX≤25 且未倒挂)"),
+        {True: "- 大盘风险灯: **亮** (VIX>25 或 VIX/VIX3M≥1) — 每只票的风险灯都多算一盏",
+         False: "- 大盘风险灯: 灭 (VIX≤25 且未倒挂)",
+         None: "- 大盘风险灯: 数据不够 (VIX/VIX3M 取不到) — 不计数, 别当成灭"}[
+            market_risk_light(regime)],
     ]
     vx = regime.get("vx") or {}
     if vx.get("error"):

@@ -11765,6 +11765,10 @@ class TestRiskLights(unittest.TestCase):
         self.assertIn("大盘风险灯: **亮**", "\n".join(sc.regime_block(base)))
         base.update(ratio=0.9, stage="NORMAL")
         self.assertIn("大盘风险灯: 灭", "\n".join(sc.regime_block(base)))
+        base.update(ratio=float("nan"))     # 取不到 ≠ 灭
+        text = "\n".join(sc.regime_block(base))
+        self.assertIn("大盘风险灯: 数据不够", text)
+        self.assertNotIn("大盘风险灯: 灭", text)
 
     def test_analyze_ticker_attaches_risk(self):
         # 主名单和手机加的票 (attach_extras) 都走 analyze_ticker, 所以 latest json 两边都带 risk
