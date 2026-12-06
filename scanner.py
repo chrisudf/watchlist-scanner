@@ -2847,19 +2847,76 @@ def technical_snapshot(hist: pd.DataFrame, s: dict) -> dict | None:
     }
 
 
+# --------------------------------------------------------------------------
+# 风险灯: 三个最简单的"大跌概率变高了"信号, 用来减仓 / 降杠杆, 不是买卖点
+# --------------------------------------------------------------------------
+# 口径 (三个仓库一致: watchlist-scanner / ibkr-portfolio / tickerwing):
+#   回撤灯 收盘距 252 日最高收盘跌了 ≥ 15%
+#   趋势灯 收盘 < 200 日均线
+#   大盘灯 VIX > 25 或 VIX/VIX3M ≥ 1 (倒挂) — 全市场同一盏
+#   亮 0 盏 = 正常, 1 盏 = 留意, ≥ 2 盏 = 降敞口
+# 回测 (2026-12-06, watchlist 22 只 2012-2026 日线, 7.1 万个交易日): 之后 20 个交易日
+# 盘中最低跌超 10% 的概率 — 0 盏 14% / 1 盏 23% / 2 盏 29% / 3 盏 37%;
+# 各灯单独 (按各标的自己最差 10% 的 20 日回撤算) 是不亮时的 1.9 / 1.6 / 1.6 倍。
+# 但 20 日平均收益并不更低 (0 盏 +1.8%, 3 盏 +3.6%): 灯亮 = 尾部变肥, 不是方向,
+# 所以对应的动作是降杠杆 / 卖 put 走远一点, 不是清仓或做空。都是跌了之后才亮, 不是预警。
+RISK_DD52_PCT = -15.0
+RISK_VIX = 25.0
+RISK_VIX_RATIO = 1.0
+RISK_LEVELS = {0: ("normal", "正常"), 1: ("watch", "留意"), 2: ("reduce", "降敞口")}
+
+
+def market_risk_light(regime: dict | None) -> bool | None:
+    """大盘灯: VIX > 25 或 VIX/VIX3M ≥ 1。regime 取不到 = None (不算亮也不算灭)。"""
+    if not regime:
+        return None
+    vix, ratio = regime.get("vix"), regime.get("ratio")
+    if not _finite_num(vix) or not _finite_num(ratio):
+        return None
+    return vix > RISK_VIX or ratio >= RISK_VIX_RATIO
+
+
+def risk_lights(tech: dict | None, regime: dict | None) -> dict | None:
+    """-> {"dd52", "below200", "market": bool | None, "count", "level", "label"}。
+    None 的灯 = 数据不够 (上市不满 200 日没有 200 日线) 不计数; tech 为空返回 None。"""
+    if not tech:
+        return None
+    dd = tech.get("from_52w_high_pct")
+    v200 = tech.get("vs_sma200_pct")
+    lights = {
+        "dd52": (dd <= RISK_DD52_PCT) if _finite_num(dd) else None,
+        "below200": (v200 < 0) if _finite_num(v200) else None,
+        "market": market_risk_light(regime),
+    }
+    n = sum(1 for v in lights.values() if v)
+    key, label = RISK_LEVELS[min(n, 2)]
+    return {**lights, "count": n, "level": key, "label": label}
+
+
+def risk_cell(risk: dict | None) -> str:
+    """概览表的一格: 依次 回撤/趋势/大盘, ● 亮 ○ 灭 · 数据不够。"""
+    if not risk:
+        return "—"
+    dots = "".join("●" if risk[k] else ("·" if risk[k] is None else "○")
+                   for k in ("dd52", "below200", "market"))
+    text = f"{dots} {risk['label']}"
+    return f"**{text}**" if risk["level"] == "reduce" else text
+
+
 def analyze_ticker(sym: str, cfg: dict, hist: pd.DataFrame | None,
                    prev_state: dict, regime: dict, s: dict, mode: str,
                    fetch_options: bool) -> dict:
     r = {"symbol": sym, "cfg": cfg, "state": "NO_DATA", "notes": [],
          "tech": None, "earnings": "", "iv30": None, "self_ivp": None,
          "csp": None, "leap": None, "spread": None, "ladder": None,
-         "rr25": None, "error": None}
+         "rr25": None, "risk": None, "error": None}
     try:
         tech = technical_snapshot(hist, s) if hist is not None else None
         if tech is None:
             r["error"] = "insufficient price history"
             return r
         r["tech"] = tech
+        r["risk"] = risk_lights(tech, regime)
         zone = cfg["value_zone"]
         # 拆股 = zone 一夜作废: auto_adjust 后价格自洽而手工 zone 还是
         # 旧股本口径, strike<=上沿失去束缚力 — 置 zone_invalid 并按无
@@ -4383,6 +4440,9 @@ def regime_block(regime: dict) -> list[str]:
            if regime.get("intraday")
            else f"  (as of {regime['as_of']}, {regime['source']})"),
         f"- 阶段: **{regime['stage']}** — {REGIME_NOTES[regime['stage']]}",
+        ("- 大盘风险灯: **亮** (VIX>25 或 VIX/VIX3M≥1) — 每只票的风险灯都多算一盏"
+         if market_risk_light(regime) else
+         "- 大盘风险灯: 灭 (VIX≤25 且未倒挂)"),
     ]
     vx = regime.get("vx") or {}
     if vx.get("error"):
@@ -4541,14 +4601,14 @@ def render_close(results, regime, ivdf, now_et, insider_meta=None,
     ordered = by_actionability(results)
     lines += ["## 概览 (按可操作性排序)", "",
               "| 标的 | 价值区 | 收盘 | 状态 | 操作 | Δ% | vs20日 "
-              "| 量比 | 三选二 | iv/rv | IVP(30天) | 期权异动 |",
-              "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+              "| 量比 | 三选二 | iv/rv | IVP(30天) | 期权异动 | 风险灯 |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in ordered:
         t = r["tech"]
         if t is None:
             lines.append(f"| {r['symbol']} | — | — "
                          f"| {STATE_LABEL['NO_DATA']} "
-                         f"| — | — | — | — | — | — | — | — |")
+                         f"| — | — | — | — | — | — | — | — | — |")
             continue
         zone = r["cfg"]["value_zone"]
         if r.get("zone_invalid"):
@@ -4569,13 +4629,18 @@ def render_close(results, regime, ivdf, now_et, insider_meta=None,
             f"| {t['change_pct']:+.1f} | {t['vs_sma20_pct']:+.1f}% "
             f"| {t['vol_ratio']:.1f}x | {sig_marks(t['signals'])} "
             f"| {ivrv} | {fmt(ivp, '.0f')} "
-            f"| {optflow.overview_cell(r.get('optflow'))} |")
+            f"| {optflow.overview_cell(r.get('optflow'))} "
+            f"| {risk_cell(r.get('risk'))} |")
     lines += [
         "",
         "> 三选二: **低**=不再新低(近5日低点 > 前15日低点) · **收**=放量收复"
         "20日线(收盘上穿 + 量比≥1.5) · **破**=突破前20日高 — ✓成立/·未成立, "
         "≥2个✓且有真实回调前提才算确认。价值区: 上方+X% = 现价高于接货带"
         "上沿X%(等回落), 区内 = 可接货, 破下沿 = 检查论点。",
+        "> 风险灯 (依次 回撤/趋势/大盘, ●亮 ○灭 ·数据不够): 距52周高 ≤-15% · "
+        "收盘<200日线 · VIX>25 或倒挂。亮 1 盏留意, ≥2 盏降敞口 (减仓 / 降杠杆 / "
+        "put 走远) — 2012-2026 回测 20 日内跌超 10% 的概率 0/1/2/3 盏 = "
+        "14/23/29/37%, 但平均收益不更低: 是风险不是方向, 不清仓不做空。",
         ""]
     # 概览表里 Δ% 大的那几只, 紧接着给线索
     lines += why_lines or []
