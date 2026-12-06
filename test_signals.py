@@ -2272,7 +2272,9 @@ class TestRenderCloseZoneLines(unittest.TestCase):
         self.assertEqual(_split(row)[1], "315-340 (区内)")
         self.assertEqual(_split(row)[2], "335.31")
         self.assertEqual(_split(row)[3], "价值区内(左侧)")
-        self.assertEqual(len(_split(row)), 12)     # 换位不增列; 第 12 列是 2026-12 加的期权异动
+        # 换位不增列; 第 12 列是 2026-12 加的期权异动, 第 13 列是 2026-12-06 加的风险灯
+        self.assertEqual(len(_split(row)), 13)
+        self.assertTrue(_split(row)[12].endswith("正常"), _split(row)[12])
 
     def test_ladder_all_rungs_below_close_no_note(self):
         text = self._render(self._result(400.0, (315.0, 340.0), 310.0,
@@ -11711,6 +11713,76 @@ class TestExtrasMain(unittest.TestCase):
         self._main("--tickers", "SOFI")
         self.assertEqual(self.calls, [])
 
+
+
+class TestRiskLights(unittest.TestCase):
+    """风险灯: 回撤 (距52周高 ≤-15%) / 趋势 (收盘<200日线) / 大盘 (VIX>25 或倒挂)。"""
+
+    def _tech(self, dd=-5.0, v200=3.0):
+        return {"from_52w_high_pct": dd, "vs_sma200_pct": v200}
+
+    def test_all_off_is_normal(self):
+        r = sc.risk_lights(self._tech(), {"vix": 18.0, "ratio": 0.9})
+        self.assertEqual((r["dd52"], r["below200"], r["market"]), (False, False, False))
+        self.assertEqual((r["count"], r["level"], r["label"]), (0, "normal", "正常"))
+
+    def test_edges_are_inclusive_where_documented(self):
+        # -15% 本身算亮; 200 日线上刚好 0% 不算跌破; VIX 恰好 25 不亮, ratio 恰好 1 亮
+        r = sc.risk_lights(self._tech(dd=-15.0, v200=0.0), {"vix": 25.0, "ratio": 1.0})
+        self.assertEqual((r["dd52"], r["below200"], r["market"]), (True, False, True))
+        self.assertEqual(r["level"], "reduce")
+        r = sc.risk_lights(self._tech(dd=-14.99, v200=-0.01), {"vix": 25.0, "ratio": 0.99})
+        self.assertEqual((r["dd52"], r["below200"], r["market"]), (False, True, False))
+        self.assertEqual((r["count"], r["level"]), (1, "watch"))
+
+    def test_vix_alone_lights_market(self):
+        self.assertTrue(sc.market_risk_light({"vix": 25.01, "ratio": 0.8}))
+
+    def test_missing_data_is_none_and_not_counted(self):
+        # 新上市不满 200 日: vs_sma200_pct = None; regime 取不到: 大盘灯 None
+        r = sc.risk_lights(self._tech(dd=-20.0, v200=None), None)
+        self.assertEqual((r["dd52"], r["below200"], r["market"]), (True, None, None))
+        self.assertEqual(r["count"], 1)
+        self.assertIsNone(sc.market_risk_light({"vix": float("nan"), "ratio": 1.2}))
+        self.assertIsNone(sc.risk_lights(None, {"vix": 30, "ratio": 1.1}))
+
+    def test_three_lights_still_reduce(self):
+        r = sc.risk_lights(self._tech(dd=-30.0, v200=-10.0), {"vix": 40.0, "ratio": 1.2})
+        self.assertEqual((r["count"], r["level"]), (3, "reduce"))
+
+    def test_cell(self):
+        r = sc.risk_lights(self._tech(dd=-20.0, v200=None), {"vix": 30.0, "ratio": 0.9})
+        self.assertEqual(sc.risk_cell(r), "**●·● 降敞口**")
+        self.assertEqual(sc.risk_cell(sc.risk_lights(self._tech(), {"vix": 15, "ratio": 0.8})),
+                         "○○○ 正常")
+        self.assertEqual(sc.risk_cell(None), "—")
+
+    def test_regime_block_line(self):
+        base = {"vix": 20.0, "vix3m": 19.0, "ratio": 1.05, "vxn": None,
+                "as_of": "2026-09-25", "source": "CBOE", "stage": "STAGE1",
+                "vx": {}, "vvix": {}, "move": {}, "stale_days": 0,
+                "last_episode": None, "crossed_up": False, "crossed_down": False}
+        self.assertIn("大盘风险灯: **亮**", "\n".join(sc.regime_block(base)))
+        base.update(ratio=0.9, stage="NORMAL")
+        self.assertIn("大盘风险灯: 灭", "\n".join(sc.regime_block(base)))
+        base.update(ratio=float("nan"))     # 取不到 ≠ 灭
+        text = "\n".join(sc.regime_block(base))
+        self.assertIn("大盘风险灯: 数据不够", text)
+        self.assertNotIn("大盘风险灯: 灭", text)
+
+    def test_analyze_ticker_attaches_risk(self):
+        # 主名单和手机加的票 (attach_extras) 都走 analyze_ticker, 所以 latest json 两边都带 risk
+        idx = pd.bdate_range("2025-01-01", periods=300)
+        close = pd.Series(np.linspace(100, 70, 300), index=idx)
+        hist = pd.DataFrame({"Open": close, "High": close * 1.01, "Low": close * 0.99,
+                             "Close": close, "Volume": 1_000_000.0})
+        cfg = {**sc.TICKER_DEFAULTS, "options": False}
+        regime = {"vix": 30.0, "ratio": 1.1, "stage": "STAGE1"}
+        r = sc.analyze_ticker("ZZZ", cfg, hist, {}, regime, sc.load_config()[0], "close", False)
+        self.assertEqual((r["risk"]["dd52"], r["risk"]["below200"], r["risk"]["market"]),
+                         (True, True, True))
+        r = sc.analyze_ticker("ZZZ", cfg, None, {}, regime, sc.load_config()[0], "close", False)
+        self.assertIsNone(r["risk"])
 
 
 if __name__ == "__main__":
