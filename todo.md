@@ -741,12 +741,12 @@ RSS 已被挤掉，实时跑应当有）。
       一年各 4 天）。只影响报告里那一行（ALERT 已撤），只可能让贴线的信号提前翻。真碰上了再做：按 Nasdaq
       分红表把缓存除一次权，或那天推算标注"除息日，仅供参考"。（Copilot 在 #54 指出）
 
-## 20. 风险灯 —— 2026-12-06 加，等 tickerwing / ibkr-portfolio 接上并走一遍全链路
+## 20. 风险灯 —— 2026-12-06 加，等 tickerwing 接上并走一遍全链路
 
-**状态**: scanner 侧算好并写进 latest json 的 `risk`；tickerwing 卡片显示、ibkr-portfolio
-持仓的风险灯是各自仓库的 PR（口径三边一致，见 README「风险灯」）。
+**状态**: scanner 侧算好并写进 latest json 的 `risk`；sec 后端 `/api/m/*` 透传；tickerwing
+列表和卡片显示（口径见 README「风险灯」）。ibkr-portfolio 的版本 12/07 撤回了（ibkr-portfolio#49，
+仪表盘已经太复杂），不再接。
 
 **怎么才算可以关掉**: 线上下一次尾盘扫描后 —— latest-close.json 的 results 和 extra_results
-每只都有 `risk`；邮件概览表最后一列有灯；手机 app 卡片显示同一个档位；ibkr-portfolio 对
-同一只票给出同样的灯。
+每只都有 `risk`；邮件概览表第 3 列（紧跟价值区）有灯；手机 app 显示同一个档位。
 
