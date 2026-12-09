@@ -316,9 +316,10 @@ def parity_price(holdings: float, btc: float, claims_b: float,
 
 def ladder(holdings, shares_basic, shares_dil, btc, claims_b, cfg) -> dict:
     """三档价格, 按当前 BTC 和 BTC −10% / −20% 各给一组。T1 取企业价值线与稀释线
-    中更低的价 (哪条更低记在 t1_bind)。"""
+    中更低的价 (哪条更低记在 t1_bind)。净债权占比高时 EV 线会低过 T2/T3 的稀释线,
+    后档压到不高于前档 (原价记在 t2_dil_px / t3_dil_px)。"""
     out = {"btc_grid": [1.0, 0.9, 0.8], "t1": [], "t1_ev_px": [], "t1_dil_px": [],
-           "t2": [], "t3": [], "t1_bind": []}
+           "t2": [], "t3": [], "t1_bind": [], "t2_dil_px": [], "t3_dil_px": []}
     for f in out["btc_grid"]:
         b = btc * f
         p_ev = parity_price(holdings, b, claims_b, shares_basic, cfg["t1_ev"])
@@ -327,8 +328,13 @@ def ladder(holdings, shares_basic, shares_dil, btc, claims_b, cfg) -> dict:
         out["t1_dil_px"].append(p_dil)
         out["t1"].append(min(p_ev, p_dil))
         out["t1_bind"].append("EV" if p_ev <= p_dil else "稀释")
-        out["t2"].append(price_at(cfg["t2_dil"], holdings, shares_dil, b))
-        out["t3"].append(price_at(cfg["t3_dil"], holdings, shares_dil, b))
+        p2 = price_at(cfg["t2_dil"], holdings, shares_dil, b)
+        p3 = price_at(cfg["t3_dil"], holdings, shares_dil, b)
+        out["t2_dil_px"].append(p2)
+        out["t3_dil_px"].append(p3)
+        # 后档不高于前档: 否则 T2 先于 T1 触发, tier 判定也会跳档
+        out["t2"].append(min(p2, out["t1"][-1]))
+        out["t3"].append(min(p3, out["t2"][-1]))
     return out
 
 
@@ -515,6 +521,12 @@ def _grid(vals: list[float]) -> str:
     return " / ".join(f"${v:,.0f}" for v in vals)
 
 
+def _capped(lad: dict, k: str) -> str:
+    """当前 BTC 下这一档被前档压过时, 注明稀释线原价。"""
+    raw = lad[f"{k}_dil_px"][0]
+    return f" (稀释线 ${raw:,.0f} 高于前档, 已压低)" if raw > lad[k][0] + 1e-9 else ""
+
+
 def symbol_lines(sym: str, a: dict, cfg: dict) -> list[str]:
     f = a["flags"]
     tr = a["btc_trend"]
@@ -548,8 +560,8 @@ def symbol_lines(sym: str, a: dict, cfg: dict) -> list[str]:
     out.append(f"  - 阶梯 (按当前 BTC / −10% / −20% 换算): "
                f"T1 {_grid(lad['t1'])} [min(EV≤{cfg['t1_ev']:g} {_grid(lad['t1_ev_px'])}, "
                f"稀释≤{cfg['t1_dil']:g} {_grid(lad['t1_dil_px'])}), 现由{lad['t1_bind'][0]}线定] · "
-               f"T2 稀释≤{cfg['t2_dil']:g} {_grid(lad['t2'])} · "
-               f"T3 稀释≤{cfg['t3_dil']:g} {_grid(lad['t3'])} · "
+               f"T2 稀释≤{cfg['t2_dil']:g} {_grid(lad['t2'])}{_capped(lad, 't2')} · "
+               f"T3 稀释≤{cfg['t3_dil']:g} {_grid(lad['t3'])}{_capped(lad, 't3')} · "
                f"止盈 {cfg['take_profit'][0]:g}–{cfg['take_profit'][1]:g} = "
                f"${a['take_profit_px'][0]:,.0f}–{a['take_profit_px'][1]:,.0f}")
     if tr["sma20"] is not None:
