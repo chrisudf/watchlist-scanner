@@ -1403,6 +1403,15 @@ class TestCSPTicketZoneCap(unittest.TestCase):
         self.assertIn("skip_reason", t)
         self.assertIn("太薄", t["skip_reason"])
 
+    def test_cheap_mid_skip_does_not_blame_annualized(self):
+        # 低价股: 年化过线、只是 mid < csp_min_mid (12-08 SOFI 11P @0.15 年化 21%) —
+        # 原因要写 mid, 不能写"年化仅 21.2% (< 10%)"
+        t = sc.csp_ticket(self._cc(spot=10.0, sigma=0.60), 10.0, None, "2026-11-20",
+                          "NORMAL", [8.0, 9.5], sc.SETTINGS_DEFAULTS)
+        self.assertIn("权利金 0.", t["skip_reason"])
+        self.assertIn("单张权利金太小", t["skip_reason"])
+        self.assertNotIn("年化仅", t["skip_reason"])
+
     def test_earnings_inside_window_blocks(self):
         # short 不跨财报: 窗口内唯一到期日在财报之后 → 整票 skip
         t = sc.csp_ticket(self._cc(), 100.0, None, "2026-09-20", "NORMAL",
@@ -6316,6 +6325,22 @@ class TestMnavMath(unittest.TestCase):
         self.assertAlmostEqual(lad["t1"][0], 122.4, delta=0.3)
         self.assertTrue(lad["t1"][0] > lad["t1"][1] > lad["t1"][2])
         self.assertTrue(lad["t1"][0] > lad["t2"][0] > lad["t3"][0])
+
+    def test_ladder_monotonic_when_ev_line_is_deep(self):
+        # 2026-12-08 实测: 净债权占 BTC 市值 35%, EV 0.97 线 $58 低过稀释 0.7 线 $61 —
+        # T2 不能高于 T1 (否则先触发 T2), 压到 T1; T3 $55 本来就更低, 不动
+        h, sb, sd, btc = 853_000.0, 434.6e6, 463.2e6, 47_712.0
+        cfg = _mn_cfg()
+        lad = mn.ladder(h, sb, sd, btc, 14.43, cfg)
+        self.assertEqual(lad["t1_bind"][0], "EV")
+        self.assertAlmostEqual(lad["t1"][0], 57.6, delta=0.3)
+        self.assertAlmostEqual(lad["t2_dil_px"][0], 61.5, delta=0.3)
+        self.assertAlmostEqual(lad["t2"][0], lad["t1"][0])
+        self.assertAlmostEqual(lad["t3"][0], lad["t3_dil_px"][0])
+        for i in range(3):
+            self.assertTrue(lad["t1"][i] >= lad["t2"][i] >= lad["t3"][i])
+        self.assertIn("已压低", mn._capped(lad, "t2"))
+        self.assertEqual(mn._capped(lad, "t3"), "")
 
     def test_episodes_merge_small_gaps(self):
         idx = pd.bdate_range("2026-01-05", periods=30)

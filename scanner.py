@@ -2247,10 +2247,20 @@ def csp_ticket(cc: ChainCache, spot: float, iv30: float | None,
     # 真恐慌时周权 IV 全曲线最肥 (剧本), 年化天然过线, 此门不拦
     if (ticket["annualized_pct"] < s["csp_min_annualized"]
             or ticket["mid"] < s["csp_min_mid"]):
+        # 两道闸分开写原因: 年化过线、只是 mid 太小时不能说"年化仅 X% (< 线)"
+        why = []
+        if ticket["annualized_pct"] < s["csp_min_annualized"]:
+            why.append(f"年化仅 {ticket['annualized_pct']:.1f}% "
+                       f"(< {s['csp_min_annualized']:g}%)")
+        if ticket["mid"] < s["csp_min_mid"]:
+            why.append(f"权利金 {ticket['mid']:.2f} < {s['csp_min_mid']:.2f} (手续费占比过高, "
+                       f"年化 {ticket['annualized_pct']:.1f}%)")
         return {"skip_reason": (
             f"接货档权利金太薄: {exp} {ticket['strike']:g}P @ ~{ticket['mid']:.2f} "
-            f"年化仅 {ticket['annualized_pct']:.1f}% (< {s['csp_min_annualized']:g}%) — "
-            "IV 低/距离远, 剧本: 左侧改正股限价单或等 IV 回升再卖")}
+            f"{'; '.join(why)} — "
+            + ("IV 低/距离远" if ticket["annualized_pct"] < s["csp_min_annualized"]
+               else "单张权利金太小")
+            + ", 剧本: 左侧改正股限价单或等 IV 回升再卖")}
     return ticket
 
 
