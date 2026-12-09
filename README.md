@@ -568,7 +568,7 @@ watchlist 个股 (ETF/指数跳过) 近 7 天的**非业绩** 8-K, 按条目号�
 | 🟠 发信 | 定价增发 / 老股东减持 (发行价、较前收折价、总额) · 增发启动 (初步招股书, 未定价) · 股票发行 (封面没解析出价格) · ATM 新额度 · 强制可转换优先股 / 可转债 / 优先股新发行 · 配股 · 7.01/8.01 融资公告 |
 | ⚪ 只列 | 发债 (含初步版, 不稀释) · ATM 修订 / 续展 · 优先股补充 · 转售登记 · 并购发股说明书 · IPO 招股书 · 储架注册 · 认不出类型 |
 
-- **封面解析**: `offering_cover.py` 是 sec-filing-downloader `app/offering_cover.py` 的原样拷贝
+- **封面解析**: `offering_cover.py` 是 sec-filing-downloader `app/services/offering_cover.py` 的原样拷贝
   (改口径两边一起改); `offerings.py` 在它之上再分一次 —— 它拒收的初步版要按标题分发股/发债,
   没解析出价格的股票发行也不能漏 (GOOG 6/4、META 10/28 两笔大单都是这样)。每份只读前 100KB,
   按申报编号缓存在 `data/offering_cache.json`。

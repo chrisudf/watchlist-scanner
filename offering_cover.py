@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
-# 原样拷贝自 sec-filing-downloader 的 app/offering_cover.py (该文件最后一次提交 418460f,
-# 2026-10-19; PARSE_VER 1)。两个仓库分开部署、互不 import, 所以拷一份。改解析口径时两边
+# 原样拷贝自 sec-filing-downloader 的 app/services/offering_cover.py (内容最后一次改动是提交
+# 418460f, 2026-10-19; 12/09 只是从 app/ 搬到 app/services/, 内容没变; PARSE_VER 1)。
+# 两个仓库分开部署、互不 import, 所以拷一份。改解析口径时两边
 # 一起改 —— 那边有 19,451 份封面的研究和真实样本测试。本仓库只在 offerings.py 里加分级,
 # 不改这个文件 (下面说的 offering_service 是那边的模块)。
 """424B 招股书封面解析：只认「固定价格的股票发行」，抽发行价 / 定价日 / 前收盘 / 股数 / 一二级。
