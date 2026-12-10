@@ -105,9 +105,9 @@ CLOSE_WINDOW = ((15, 30), (16, 5))
 # Form 4 到这时已经齐了 (实测 71% 在收盘后 16:00-22:00 提交)。cron 在布里斯班
 # 12:15 / 13:15 各一发 (= 22:15 EDT / 22:15 EST), 窗口只放过 22 点那一发
 INSIDER_WINDOW = ((22, 5), (22, 59))
-# 盘后/盘前快查 (--mode sec-fast, 2026-12-10): 只查会让手机响的申报 (🔴 8-K、🟠 增发、
-# 🟠 13D), 每 15 分钟一发。起因: NVDA 12-09 16:39 ET 交的 8-K 到 22:15 晚间检查才发信,
-# 整段盘后 (到 20:00) 都错过了。普通 🟠 8-K / ⚪ 仍留给 22:15 晚间检查和开盘报告。
+# 盘后/盘前快查 (--mode sec-fast, 2026-12-10): 新的 🔴 / 🟠 每 15 分钟一发 (⚪ 留给开盘
+# 报告)。起因: NVDA 12-09 16:39 ET 交的 8-K 到 22:15 晚间检查才发信, 整段盘后 (到 20:00)
+# 都错过了。只有 🟠 8-K 的那封主题不带 ALERT (手机不响)。
 # 盘后窗口从 16:10 起 (尾盘报告窗口到 16:05, 首发是 16:15), 止于 21:59 让出 22:15 晚间
 # 检查; 盘前窗口止于 09:29, 让出 09:45 开盘报告。两边写同一份 8k_seen.json, 偶尔重叠
 # 最坏是一条重报一次
@@ -4071,6 +4071,12 @@ def _is_fast_alert(e: dict) -> bool:
     return (_sec_kind(e), e["tier"]) in FAST_ALERT_KEYS
 
 
+def _is_fast_item(e: dict) -> bool:
+    """快查发信的范围: 🔴 和全部 🟠 (2026-12-10 用户: 红橙都及时发)。主题带不带
+    ALERT 另看 FAST_ALERT_KEYS —— 只有 🟠 8-K (董事变动、信贷协议…) 的那封不响。"""
+    return e["tier"] in ("urgent", "important")
+
+
 def _keep_new(k8_meta: dict, keep) -> dict:
     """k8_meta 的浅拷贝, 每只的 new 只留 keep(e) 为真的 (events 不动)。"""
     return {**k8_meta, "by_symbol": {
@@ -4081,11 +4087,12 @@ def _keep_new(k8_meta: dict, keep) -> dict:
 
 def run_sec_fast(args, now_et: datetime) -> int:
     """--mode sec-fast: 盘后 16:10-21:59 / 盘前 04:00-09:29 ET 每 15 分钟查一次 SEC,
-    只为 🔴 8-K、🟠 增发、🟠 13D 发信 (主题带 ALERT, 手机会响)。
+    有新的 🔴 / 🟠 就发信; 主题带 ALERT (手机会响) 的只有 🔴 8-K、🟠 增发、🟠 13D,
+    只有 🟠 8-K 的那封不带 (同晚间检查)。
 
     只查 8-K / 增发 / 13D, 不查内部人 (Form 4 等 22:15 晚间检查一次看齐)。发信成功后
-    只把邮件里报过的这几类记"已报过", 22:15 晚间检查和开盘报告就不再重复; 同一份
-    申报里没进这封邮件的 🟠 8-K / ⚪ 照旧留给它们。没有新的 = SKIP 静默; 取数失败
+    只把邮件里报过的记"已报过", 22:15 晚间检查和开盘报告就不再重复; ⚪ 照旧留给开盘
+    报告。没有新的 = SKIP 静默; 取数失败
     也只进日志 (下一个 15 分钟、晚间检查都会重试)。"""
     if not args.force:
         if now_et.weekday() >= 5 or not any(in_window(now_et, w) for w in SEC_FAST_WINDOWS):
@@ -4114,21 +4121,21 @@ def run_sec_fast(args, now_et: datetime) -> int:
     print(f"sec-fast {d} {now_et:%H:%M} ET — {len(stocks)} tickers, "
           f"{k8_meta.get('requests', 0)} SEC 请求"
           + ("" if k8_meta.get("enabled") else f" (未启用: {k8_meta.get('reason')})"))
-    alert_meta = _keep_new(k8_meta, _is_fast_alert)
+    alert_meta = _keep_new(k8_meta, _is_fast_item)
     for r in results:
         r["8k"] = alert_meta["by_symbol"].get(r["symbol"])
     hits = k8_alert_hits(results)
     if not hits:
         for line in k8_status_lines(results, k8_meta):
             print(line)
-        print("no new 8-K🔴 / 增发🟠 / 13D🟠 — skip")
+        print("no new 🔴 / 🟠 — skip")
         return SKIP
 
     lines = [f"# {K8_TITLE} — {d} {when} ({now_et:%H:%M} ET)", ""]
     lines += k8_event_lines(results, only_new=True, tiers=("urgent", "important"))
     lines += k8_status_lines(results, k8_meta)
-    lines += ["", f"> {when}快查: 每 15 分钟一次, 只报 🔴 8-K、🟠 增发、🟠 13D; 其余 🟠 8-K "
-              "留给美东 22:15 晚间检查。这里报过的晚间检查和开盘报告不再重复。", K8_FOOTER]
+    lines += ["", f"> {when}快查: 每 15 分钟一次, 报新的 🔴 / 🟠 (⚪ 留给开盘报告)。"
+              "这里报过的晚间检查和开盘报告不再重复。", K8_FOOTER]
     report_path = REPORTS / f"{d}-sec-{now_et:%H%M}{'-manual' if manual else ''}.md"
     REPORTS.mkdir(exist_ok=True)
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -4138,8 +4145,11 @@ def run_sec_fast(args, now_et: datetime) -> int:
         return 0
     parts = [f"{kind}{filings8k.TIER_MARK[lv]} {', '.join(syms)}"
              for (kind, lv), syms in hits.items()]
-    subject = alert_subject(f"[watchlist] {d} {when} SEC — " + " · ".join(parts)
-                            + (" manual" if manual else ""))
+    subject = (f"[watchlist] {d} {when} SEC — " + " · ".join(parts)
+               + (" manual" if manual else ""))
+    # 只有 🟠 8-K 的那封不带 ALERT —— 手机不响 (同晚间检查)
+    if any(k in hits for k in FAST_ALERT_KEYS):
+        subject = alert_subject(subject)
     try:
         send_email_report(report_path, subject)
         _sent_marker(report_path).write_text(now_et.isoformat(), encoding="utf-8")

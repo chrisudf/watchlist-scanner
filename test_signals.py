@@ -5509,24 +5509,28 @@ class TestInsiderEvening(unittest.TestCase):
             self.assertEqual(self._fast(self._args(), t), sc.SKIP)
         self.assertEqual(self.sent, [])
 
-    def test_sec_fast_alerts_only_urgent_and_leaves_orange_8k_for_evening(self):
+    def test_sec_fast_sends_red_and_orange_leaves_headline(self):
         self.k8_new = {"HOOD": [_k8ev("k-1", "urgent", ["5.02"]),
                                 _k8ev("k-2", "important", ["1.01"])],
                        "SOFI": [_k8ev("k-3", "headline", ["8.01"])]}
         self.assertEqual(self._fast(self._args(), self.MON_1645), 0)
         self.assertEqual(self.sent, [("2026-10-05-sec-1645.md",
-                                      "[watchlist] ALERT 2026-10-05 盘后 SEC — 8-K🔴 HOOD")])
+                                      "[watchlist] ALERT 2026-10-05 盘后 SEC — "
+                                      "8-K🔴 HOOD · 8-K🟠 HOOD")])
         text = (self.reports / "2026-10-05-sec-1645.md").read_text(encoding="utf-8")
         self.assertTrue(text.startswith("# 重大事件 8-K / 增发 / 13D — 2026-10-05 盘后 (16:45 ET)"))
         self.assertIn("**HOOD** 8-K: 5.02", text)
-        self.assertNotIn("1.01", text)
-        self.assertNotIn("**SOFI**", text)
-        self.assertEqual(set(self._k8_seen()), {"k-1"})
-        # 22:15 晚间检查: 🔴 已报过不再报, 🟠 照报
+        self.assertIn("**HOOD** 8-K: 1.01", text)
+        self.assertNotIn("**SOFI**", text)              # ⚪ 留给开盘报告
+        # 记了已报过 -> 22:15 晚间检查 (filings8k.new_events 按 8k_seen 过滤) 不再重报
+        self.assertEqual(set(self._k8_seen()), {"k-1", "k-2"})
+
+    def test_sec_fast_orange_8k_only_is_sent_without_alert(self):
         self.k8_new = {"HOOD": [_k8ev("k-2", "important", ["1.01"])]}
-        self.news = False
-        self.assertEqual(self._check(self._args(), self.MON_2215), 0)
-        self.assertEqual(self.sent[-1][1], "[watchlist] 2026-10-05 晚间 SEC — 8-K🟠 HOOD")
+        self.assertEqual(self._fast(self._args(), self.MON_1645), 0)
+        self.assertEqual(self.sent, [("2026-10-05-sec-1645.md",
+                                      "[watchlist] 2026-10-05 盘后 SEC — 8-K🟠 HOOD")])
+        self.assertEqual(set(self._k8_seen()), {"k-2"})
 
     def test_sec_fast_offering_and_premarket_subject(self):
         ev = dict(_k8ev("o-1", "important", []), src="offering", form="424B5",
@@ -5536,8 +5540,8 @@ class TestInsiderEvening(unittest.TestCase):
         self.assertEqual(self._fast(self._args(), t), 0)
         self.assertEqual(self.sent[0][1], "[watchlist] ALERT 2026-10-06 盘前 SEC — 增发🟠 SOFI")
 
-    def test_sec_fast_nothing_urgent_is_silent(self):
-        self.k8_new = {"HOOD": [_k8ev("k-2", "important", ["1.01"])]}
+    def test_sec_fast_headline_only_is_silent(self):
+        self.k8_new = {"HOOD": [_k8ev("k-3", "headline", ["8.01"])]}
         self.assertEqual(self._fast(self._args(), self.MON_1645), sc.SKIP)
         self.assertEqual(self.sent, [])
         self.assertEqual(self._k8_seen(), {})
