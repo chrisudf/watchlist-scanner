@@ -5479,6 +5479,87 @@ class TestInsiderEvening(unittest.TestCase):
         self.k8_new = {"HOOD": [_k8ev("k-1", "urgent", ["4.02"])]}
         self.assertEqual(self._check(self._args(no_8k=True), self.MON_2215), sc.SKIP)
 
+    # ---- 盘后/盘前快查 (--mode sec-fast) ------------------------------------------
+
+    MON_1645 = datetime(2026, 10, 5, 16, 45, tzinfo=sc.ET)
+
+    def _fast(self, args, t):
+        import contextlib
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return sc.run_sec_fast(args, t)
+
+    def test_sec_fast_windows(self):
+        inside = lambda h, m: any(sc.in_window(datetime(2026, 10, 5, h, m, tzinfo=sc.ET), w)
+                                  for w in sc.SEC_FAST_WINDOWS)
+        for hm in ((16, 10), (16, 15), (16, 45), (21, 59), (4, 0), (7, 30), (9, 29)):
+            self.assertTrue(inside(*hm), hm)
+        for hm in ((15, 59), (16, 5), (22, 0), (22, 15), (3, 59), (9, 30), (9, 45), (12, 0)):
+            self.assertFalse(inside(*hm), hm)
+        # 不和晚间检查 / 开盘报告 / 尾盘报告的窗口重叠 (它们写同一份 8k_seen.json)
+        for w in sc.SEC_FAST_WINDOWS:
+            for other in (sc.INSIDER_WINDOW, sc.OPEN_WINDOW, sc.CLOSE_WINDOW):
+                self.assertTrue(w[1] < other[0] or other[1] < w[0], (w, other))
+
+    def test_sec_fast_outside_window_and_weekend_skip_without_fetching(self):
+        self.k8_new = {"HOOD": [_k8ev("k-1", "urgent", ["4.02"])]}
+        for t in (datetime(2026, 10, 5, 22, 15, tzinfo=sc.ET),
+                  datetime(2026, 10, 5, 12, 0, tzinfo=sc.ET),
+                  datetime(2026, 10, 10, 16, 45, tzinfo=sc.ET)):     # 周六
+            self.assertEqual(self._fast(self._args(), t), sc.SKIP)
+        self.assertEqual(self.sent, [])
+
+    def test_sec_fast_alerts_only_urgent_and_leaves_orange_8k_for_evening(self):
+        self.k8_new = {"HOOD": [_k8ev("k-1", "urgent", ["5.02"]),
+                                _k8ev("k-2", "important", ["1.01"])],
+                       "SOFI": [_k8ev("k-3", "headline", ["8.01"])]}
+        self.assertEqual(self._fast(self._args(), self.MON_1645), 0)
+        self.assertEqual(self.sent, [("2026-10-05-sec-1645.md",
+                                      "[watchlist] ALERT 2026-10-05 盘后 SEC — 8-K🔴 HOOD")])
+        text = (self.reports / "2026-10-05-sec-1645.md").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# 重大事件 8-K / 增发 / 13D — 2026-10-05 盘后 (16:45 ET)"))
+        self.assertIn("**HOOD** 8-K: 5.02", text)
+        self.assertNotIn("1.01", text)
+        self.assertNotIn("**SOFI**", text)
+        self.assertEqual(set(self._k8_seen()), {"k-1"})
+        # 22:15 晚间检查: 🔴 已报过不再报, 🟠 照报
+        self.k8_new = {"HOOD": [_k8ev("k-2", "important", ["1.01"])]}
+        self.news = False
+        self.assertEqual(self._check(self._args(), self.MON_2215), 0)
+        self.assertEqual(self.sent[-1][1], "[watchlist] 2026-10-05 晚间 SEC — 8-K🟠 HOOD")
+
+    def test_sec_fast_offering_and_premarket_subject(self):
+        ev = dict(_k8ev("o-1", "important", []), src="offering", form="424B5",
+                  labels=[("", "增发", "important")])
+        self.k8_new = {"SOFI": [ev]}
+        t = datetime(2026, 10, 6, 7, 30, tzinfo=sc.ET)
+        self.assertEqual(self._fast(self._args(), t), 0)
+        self.assertEqual(self.sent[0][1], "[watchlist] ALERT 2026-10-06 盘前 SEC — 增发🟠 SOFI")
+
+    def test_sec_fast_nothing_urgent_is_silent(self):
+        self.k8_new = {"HOOD": [_k8ev("k-2", "important", ["1.01"])]}
+        self.assertEqual(self._fast(self._args(), self.MON_1645), sc.SKIP)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self._k8_seen(), {})
+
+    def test_sec_fast_email_failure_and_manual_mark_nothing(self):
+        self.k8_new = {"HOOD": [_k8ev("k-1", "urgent", ["4.02"])]}
+        self.fail_email = True
+        self.assertEqual(self._fast(self._args(), self.MON_1645), 1)
+        self.assertEqual(self._k8_seen(), {})
+        self.fail_email = False
+        self.assertEqual(self._fast(self._args(force=True), self.MON_1645), 0)
+        self.assertEqual(self.sent[-1][0], "2026-10-05-sec-1645-manual.md")
+        self.assertEqual(self._k8_seen(), {})
+
+    def test_main_routes_sec_fast_mode(self):
+        calls = []
+        with mock_attr(sc, "run_sec_fast", lambda a, t: calls.append(a.mode) or 7), \
+                mock_attr(sc, "resend_pending_reports", lambda d, t: calls.append("resend")), \
+                mock_attr(sys, "argv", ["scanner.py", "--mode", "sec-fast", "--email"]):
+            self.assertEqual(sc.main(), 7)
+        self.assertEqual(calls, ["resend", "sec-fast"])
+
     def test_main_routes_insider_mode(self):
         calls = []
         with mock_attr(sc, "run_insider_check", lambda a, t: calls.append(a.mode) or 42), \
@@ -8475,6 +8556,19 @@ MSTR_502 = ("Designation of Principal Accounting Officer As previously disclosed
             "retired from Strategy. On June 29, 2026, the Board designated Andrew Kang, "
             "Strategy’s Executive Vice President & Chief Financial Officer, as principal "
             "accounting officer.")
+# 2026-12-09 16:39 ET 实测的误报: 只有 5.02(e) 薪酬, 第二句回顾一个月前的辞职 (原文节选)
+NVDA_502_COMP = (
+    "(e) On December 7, 2026, the Compensation Committee, or the Committee, of the Board of "
+    "Directors of NVIDIA Corporation, or the Company, approved certain compensation changes "
+    "for the Company’s executive officers, as described below. Chief Executive Officer "
+    "Compensation Jen-Hsun Huang, the Company’s President and Chief Executive Officer, "
+    "resigned on November 11, 2026 due to his violations of the Company’s Code of Conduct "
+    "and Conflict of Interest Policy. Upon his resignation, Mr. Huang forfeited all equity "
+    "awards that were unvested. After Mr. Huang’s reinstatement as the Company’s President "
+    "and Chief Executive Officer, the Committee determined, and Mr. Huang agreed, to reduce "
+    "his annual base salary to $1. Other Executive Officer Retention Awards The Committee "
+    "approved the grant, effective December 8, 2026, of retention awards of restricted "
+    "stock units.")
 RKLB_701 = ("On October 14, 2026, Rocket Lab Corporation (the “Company”) issued a press release "
             "providing an update relating to the development of its Neutron rocket. A copy of "
             "the press release is furnished as Exhibit 99.1. The information set forth under "
@@ -8505,6 +8599,40 @@ class TestFilings8kParse(unittest.TestCase):
         self.assertEqual(k8.classify(["5.02"], {"5.02": amzn})["tier"], "important")
         # 正文没取到: 没法判断, 按 🟠
         self.assertEqual(k8.classify(["5.02"], None)["tier"], "important")
+
+    def test_502_recap_of_old_departure_is_not_urgent(self):
+        # 12-09 交的那份: 回顾 11-11 辞职 (早于申报日 10 天以上) —— 不升 🔴
+        c = k8.classify(["5.02"], {"5.02": NVDA_502_COMP}, "2026-12-09")
+        self.assertEqual((c["tier"], c["cxo"]), ("important", False))
+        self.assertEqual(c["labels"][0][1], "高管薪酬")
+        # 摘要用复任那句, 不用"批准了某些薪酬变动"的第一句
+        s = k8.pick_snippet(c["labels"], {"5.02": NVDA_502_COMP}, c["hit"])
+        self.assertTrue(s.startswith("After Mr. Huang’s reinstatement"), s)
+        # 11-11 当时那份 (11-13 交): 照样 🔴, 摘要是触发的那句
+        c = k8.classify(["5.02"], {"5.02": NVDA_502}, "2026-11-13")
+        self.assertEqual(c["tier"], "urgent")
+        s = k8.pick_snippet(c["labels"], {"5.02": NVDA_502}, c["hit"])
+        self.assertIn("accepted the resignation of Jen-Hsun Huang", s)
+        # 没给申报日 (旧调用) = 只认 previously, 行为同以前
+        self.assertEqual(k8.classify(["5.02"], {"5.02": NVDA_502_COMP})["tier"], "urgent")
+
+    def test_502_recap_rules(self):
+        self.assertTrue(k8.is_recap("As previously disclosed, the CFO resigned.", None))
+        self.assertTrue(k8.is_recap("He resigned as CEO on November 11, 2026.", "2026-12-09"))
+        # 申报日前 10 天以内 = 本次事件 (4 个工作日 + 假日余量)
+        self.assertFalse(k8.is_recap("He resigned as CEO on November 30, 2026.", "2026-12-09"))
+        # 有一个日期是新的 (将来生效) 就不算回顾
+        self.assertFalse(k8.is_recap("On November 2, 2026 the CFO notified us that she will "
+                                     "resign effective December 31, 2026.", "2026-12-09"))
+        self.assertFalse(k8.is_recap("The CEO resigned.", "2026-12-09"))   # 没写日期
+        self.assertFalse(k8.is_recap("He resigned on Foo 1, 2026.", "bad-date"))
+
+    def test_502_comp_only_detection(self):
+        self.assertTrue(k8.comp_only_502(NVDA_502_COMP))
+        self.assertFalse(k8.comp_only_502("(b) On May 1, the CFO resigned. (e) Bonus."))
+        self.assertFalse(k8.comp_only_502(NVDA_502))           # 没有段落标号
+        self.assertEqual(k8.classify(["5.02"], {"5.02": MSTR_502}, "2026-07-06")["labels"][0][1],
+                         "高管/董事变动")
 
     def test_parse_items_mute(self):
         self.assertEqual(k8.parse_items("7.01,8.01,9.01", ("7.01", "8.01")), ["9.01"])

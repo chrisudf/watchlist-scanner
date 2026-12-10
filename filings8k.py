@@ -15,7 +15,7 @@ S-3 储架注册也进这一段, 同一个"已报过"、同一封晚间邮件。
 分级 (item 是 SEC 8-K 表格的条目号, submissions JSON 的 items 字段直接给):
   🔴 紧急  1.03 破产 · 2.04 债务加速到期 · 2.06 减值 · 3.01 退市/不符合上市标准 ·
            4.01 换审计师 · 4.02 以前的财报不可依赖 · 5.01 控制权变更 ·
-           5.02 里 CEO / CFO 离任 (读正文判断)
+           5.02 里 CEO / CFO 离任 (读正文判断; 回顾一个多星期前旧事的句子不算)
   🟠 重要  1.01 / 1.02 重大协议签订/终止 · 2.01 并购/处置完成 · 2.03 新增债务 ·
            2.05 重组/裁员 · 3.02 未登记增发 · 3.03 股东权利变更 · 5.02 其他高管/董事变动
   ⚪ 摘要  7.01 Reg FD · 8.01 其他事项 —— 报告里一句正文, 不发邮件
@@ -149,6 +149,20 @@ _DEPART_RE = re.compile(
     r"\bresign|\bretire|\bdepart|\bterminat|\bstep(?:s|ped|ping)?\s+down"
     r"|\bwill\s+not\s+stand|\bseparat(?:e|ion)\s+from", re.I)
 _CXO_RE = re.compile(r"chief\s+executive|chief\s+financial|\bCEO\b|\bCFO\b", re.I)
+# 回顾旧离任 -> 不升 🔴 (2026-12-10): NVDA 12-09 盘后那份只有 5.02(e) 薪酬, 第二句回顾
+# "Huang ... resigned on November 11, 2026" (一个月前, 当时那份 8-K 已经 🔴 报过), 同句
+# 规则照样命中, 邮件标成"CEO/CFO 离任"。8-K 要在事件后 4 个工作日内交, 所以句子里写明的
+# 日期**全都**早于申报日 RECAP_DAYS 天以上 = 旧事回顾; "As previously disclosed /
+# announced / reported" 开头的句子同理。句子里没写日期的照旧按离任算 (宁可多报)
+RECAP_DAYS = 10             # 4 个工作日 + 周末 + 假日余量
+_RECAP_RE = re.compile(r"\bpreviously\s+(?:disclosed|announced|reported)", re.I)
+_MONTHS = ("january february march april may june july august september october "
+           "november december").split()
+_DATE_RE = re.compile(r"\b(" + "|".join(_MONTHS) + r")\s+(\d{1,2}),\s*(\d{4})", re.I)
+# 5.02 没有离任时, 摘要优先用提到 CEO/CFO 任免的那句 (复任、任命、临时 CEO), 不用
+# "Committee approved certain compensation changes …" 这种第一句套话
+_APPOINT_RE = re.compile(r"\bappoint|\breinstat|\belect(?:ed|ion)\b|\bnamed\b|\bpromot"
+                         r"|\bsucceed|\bsuccessor|\binterim\b", re.I)
 
 # 官方条目标题 —— 摘要前去掉 (公司写法有出入: 大小写、"Material Agreement"
 # 少个 Definitive, 所以按词表匹配, 不按全文)
@@ -307,10 +321,55 @@ def snippet(body: str, item: str = "", n: int = SNIPPET_CHARS) -> str:
     return (cut[:sp] if sp > n * 0.6 else cut).rstrip(" ,;:") + "…"
 
 
-def cxo_departure(body: str) -> bool:
-    """同一句里既有离任动词, 又有 CEO/CFO。"""
-    return any(_DEPART_RE.search(s) and _CXO_RE.search(s)
-               for s in sentences(body))
+def _dates_in(s: str) -> list[date]:
+    out = []
+    for m in _DATE_RE.finditer(s):
+        try:
+            out.append(date(int(m.group(3)), _MONTHS.index(m.group(1).lower()) + 1,
+                            int(m.group(2))))
+        except ValueError:
+            pass
+    return out
+
+
+def is_recap(s: str, filed: str | None) -> bool:
+    """这一句是在回顾以前已经报过的事 (见 RECAP_DAYS)。filed = 申报日 YYYY-MM-DD。"""
+    if _RECAP_RE.search(s):
+        return True
+    if not filed:
+        return False
+    try:
+        cut = date.fromisoformat(filed) - timedelta(days=RECAP_DAYS)
+    except ValueError:
+        return False
+    ds = _dates_in(s)
+    return bool(ds) and max(ds) < cut
+
+
+def cxo_departure_sentence(body: str, filed: str | None = None) -> str | None:
+    """同一句里既有离任动词, 又有 CEO/CFO, 且不是回顾旧事 -> 那一句; 没有 = None。"""
+    for s in sentences(body):
+        if _DEPART_RE.search(s) and _CXO_RE.search(s) and not is_recap(s, filed):
+            return s
+    return None
+
+
+def cxo_departure(body: str, filed: str | None = None) -> bool:
+    return cxo_departure_sentence(body, filed) is not None
+
+
+def comp_only_502(body: str) -> bool:
+    """5.02 正文只有 (e) 段 (薪酬安排), 没有 (b)/(c)/(d) 的离任/任命/选举。"""
+    marks = set(re.findall(r"(?:^|[\s.;])\(([b-e])\)\s", " " + body))
+    return marks == {"e"}
+
+
+def cxo_change_sentence(body: str) -> str | None:
+    """5.02 里提到 CEO/CFO 任免 (复任、任命、临时) 的第一句, 给摘要用。"""
+    for s in sentences(strip_title(body, "5.02")):
+        if _CXO_RE.search(s) and _APPOINT_RE.search(s):
+            return s
+    return None
 
 
 def financing_sentence(body: str) -> str | None:
@@ -326,22 +385,34 @@ def parse_items(raw: str, mute=()) -> list[str]:
             if x.strip() and x.strip() not in mute]
 
 
-def classify(items: list[str], sections: dict[str, str] | None) -> dict | None:
+def classify(items: list[str], sections: dict[str, str] | None,
+             filed: str | None = None) -> dict | None:
     """-> {"tier", "labels": [(item, 中文名, 级别)], "cxo": bool,
-    "fin": {item: 融资公告那一句}} 或 None (不显示)。
+    "fin": {item: 融资公告那一句}, "hit": {item: 摘要该用的那一句}} 或 None (不显示)。
+    filed = 申报日 (YYYY-MM-DD), 用来认出回顾旧离任的句子; None = 只认"previously"。
 
     sections=None = 正文没取到: 5.02 没法判断 CEO/CFO, 按 🟠 处理并由调用方
     标"正文未取到"; 7.01/8.01 也没法判断是不是融资公告, 照 ⚪。"""
     labels = []
     cxo = False
     fin: dict[str, str] = {}
+    hit: dict[str, str] = {}
     for it in items:
         if it in URGENT_ITEMS:
             labels.append((it, URGENT_ITEMS[it], "urgent"))
         elif it == "5.02":
-            cxo = bool(sections) and cxo_departure(sections.get("5.02", ""))
-            labels.append((it, "CEO/CFO 离任" if cxo else IMPORTANT_ITEMS[it],
-                           "urgent" if cxo else "important"))
+            body = (sections or {}).get("5.02", "")
+            dep = cxo_departure_sentence(body, filed) if body else None
+            cxo = dep is not None
+            if cxo:
+                hit[it] = dep
+                labels.append((it, "CEO/CFO 离任", "urgent"))
+                continue
+            key = cxo_change_sentence(body) if body else None
+            if key:
+                hit[it] = key
+            labels.append((it, "高管薪酬" if body and comp_only_502(body)
+                           else IMPORTANT_ITEMS[it], "important"))
         elif it in IMPORTANT_ITEMS:
             labels.append((it, IMPORTANT_ITEMS[it], "important"))
         elif it in HEADLINE_ITEMS:
@@ -354,13 +425,15 @@ def classify(items: list[str], sections: dict[str, str] | None) -> dict | None:
     if not labels:
         return None
     tier = min((lv for _i, _n, lv in labels), key=TIER_ORDER.__getitem__)
-    return {"tier": tier, "labels": labels, "cxo": cxo, "fin": fin}
+    return {"tier": tier, "labels": labels, "cxo": cxo, "fin": fin, "hit": {**hit, **fin}}
 
 
 def pick_snippet(labels, sections: dict[str, str] | None,
                  fin: dict[str, str] | None = None) -> str:
-    """优先最高级别那条 item 的正文; 升级成融资公告的条目用命中的那一句
-    (第一句常是 "As previously disclosed …" 的背景交代)。都没有正文 = ''。"""
+    """优先最高级别那条 item 的正文; 升级成融资公告 / CEO·CFO 离任的条目、以及
+    提到 CEO/CFO 任免的 5.02 用命中的那一句 (fin = classify 的 "hit"; 第一句常是
+    "As previously disclosed …" 的背景交代或"批准了某些薪酬变动"的套话)。
+    都没有正文 = ''。"""
     if not sections:
         return ""
     for it, _n, _lv in sorted(labels, key=lambda x: TIER_ORDER[x[2]]):
@@ -644,7 +717,7 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
                        "sections": {k: v[:4000] for k, v in secs.items()}}
                 cache[acc] = ent
         secs = ent["sections"] if ent else None
-        cls = classify(items, secs)
+        cls = classify(items, secs, filed)
         events.append({
             "acc": acc, "form": form, "filed": filed,
             "accepted": accepted_et(col("acceptanceDateTime", i)),
@@ -652,7 +725,7 @@ def events_for(client, cik: int, today: date, cache: dict, budget: list[int],
             "items": items, "url": url, "amend": form.endswith("/A"),
             "tier": cls["tier"], "labels": cls["labels"], "cxo": cls["cxo"],
             "fin": bool(cls["fin"]),
-            "snippet": pick_snippet(cls["labels"], secs, cls["fin"]),
+            "snippet": pick_snippet(cls["labels"], secs, cls["hit"]),
             "body_missing": ent is None,
         })
     # 占总股本放在最后、用自己的预算: 股本请求不能挤掉 8-K 正文和封面 (回测 2026-11-30:

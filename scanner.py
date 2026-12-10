@@ -105,6 +105,13 @@ CLOSE_WINDOW = ((15, 30), (16, 5))
 # Form 4 到这时已经齐了 (实测 71% 在收盘后 16:00-22:00 提交)。cron 在布里斯班
 # 12:15 / 13:15 各一发 (= 22:15 EDT / 22:15 EST), 窗口只放过 22 点那一发
 INSIDER_WINDOW = ((22, 5), (22, 59))
+# 盘后/盘前快查 (--mode sec-fast, 2026-12-10): 只查会让手机响的申报 (🔴 8-K、🟠 增发、
+# 🟠 13D), 每 15 分钟一发。起因: NVDA 12-09 16:39 ET 交的 8-K 到 22:15 晚间检查才发信,
+# 整段盘后 (到 20:00) 都错过了。普通 🟠 8-K / ⚪ 仍留给 22:15 晚间检查和开盘报告。
+# 盘后窗口从 16:10 起 (尾盘报告窗口到 16:05, 首发是 16:15), 止于 21:59 让出 22:15 晚间
+# 检查; 盘前窗口止于 09:29, 让出 09:45 开盘报告。两边写同一份 8k_seen.json, 偶尔重叠
+# 最坏是一条重报一次
+SEC_FAST_WINDOWS = (((16, 10), (21, 59)), ((4, 0), (9, 29)))
 
 MAX_STALE_TRADE_DAYS = 5         # option lastPrice older than this = unusable
 
@@ -4056,6 +4063,99 @@ def run_insider_check(args, now_et: datetime) -> int:
     return 0
 
 
+# 会让邮件主题带 ALERT 的那几类 (同 report_alert_reasons / run_insider_check)
+FAST_ALERT_KEYS = (("8-K", "urgent"), ("增发", "important"), ("13D", "important"))
+
+
+def _is_fast_alert(e: dict) -> bool:
+    return (_sec_kind(e), e["tier"]) in FAST_ALERT_KEYS
+
+
+def _keep_new(k8_meta: dict, keep) -> dict:
+    """k8_meta 的浅拷贝, 每只的 new 只留 keep(e) 为真的 (events 不动)。"""
+    return {**k8_meta, "by_symbol": {
+        s_: ({**info, "new": [e for e in info.get("new", []) if keep(e)]}
+             if isinstance(info, dict) else info)
+        for s_, info in (k8_meta.get("by_symbol") or {}).items()}}
+
+
+def run_sec_fast(args, now_et: datetime) -> int:
+    """--mode sec-fast: 盘后 16:10-21:59 / 盘前 04:00-09:29 ET 每 15 分钟查一次 SEC,
+    只为 🔴 8-K、🟠 增发、🟠 13D 发信 (主题带 ALERT, 手机会响)。
+
+    只查 8-K / 增发 / 13D, 不查内部人 (Form 4 等 22:15 晚间检查一次看齐)。发信成功后
+    只把邮件里报过的这几类记"已报过", 22:15 晚间检查和开盘报告就不再重复; 同一份
+    申报里没进这封邮件的 🟠 8-K / ⚪ 照旧留给它们。没有新的 = SKIP 静默; 取数失败
+    也只进日志 (下一个 15 分钟、晚间检查都会重试)。"""
+    if not args.force:
+        if now_et.weekday() >= 5 or not any(in_window(now_et, w) for w in SEC_FAST_WINDOWS):
+            print(f"outside sec-fast windows ({now_et:%a %H:%M} ET) — skip")
+            return SKIP
+    if getattr(args, "no_8k", False):
+        print("sec-fast with --no-8k — nothing to do")
+        return SKIP
+    manual = args.force or bool(args.tickers)
+    d = now_et.strftime("%Y-%m-%d")
+    when = "盘后" if now_et.hour >= 12 else "盘前"
+    settings, tickers = load_config()
+    if args.tickers:
+        keep = {t.strip().upper() for t in args.tickers.split(",")}
+        tickers = {k: v for k, v in tickers.items() if k in keep}
+    stocks = [s_ for s_, c in tickers.items() if c["kind"] == "stock"]
+    results = [{"symbol": s_, "cfg": tickers[s_]} for s_ in stocks]
+    client = sec_client()
+    # 先不拉日线 (每 15 分钟一次, 能省则省); 只有新的 🟠 增发要按现价折股时再拉一次,
+    # 正文/封面都已进缓存, 第二遍只多一次 submissions
+    k8_meta = attach_8k(results, tickers, now_et.date(), client=client)
+    if ("增发", "important") in k8_alert_hits(results):
+        hist = batch_history(stocks) if stocks else {}
+        k8_meta = attach_8k(results, tickers, now_et.date(), client=client,
+                            prices=last_closes(hist))
+    print(f"sec-fast {d} {now_et:%H:%M} ET — {len(stocks)} tickers, "
+          f"{k8_meta.get('requests', 0)} SEC 请求"
+          + ("" if k8_meta.get("enabled") else f" (未启用: {k8_meta.get('reason')})"))
+    alert_meta = _keep_new(k8_meta, _is_fast_alert)
+    for r in results:
+        r["8k"] = alert_meta["by_symbol"].get(r["symbol"])
+    hits = k8_alert_hits(results)
+    if not hits:
+        for line in k8_status_lines(results, k8_meta):
+            print(line)
+        print("no new 8-K🔴 / 增发🟠 / 13D🟠 — skip")
+        return SKIP
+
+    lines = [f"# {K8_TITLE} — {d} {when} ({now_et:%H:%M} ET)", ""]
+    lines += k8_event_lines(results, only_new=True, tiers=("urgent", "important"))
+    lines += k8_status_lines(results, k8_meta)
+    lines += ["", f"> {when}快查: 每 15 分钟一次, 只报 🔴 8-K、🟠 增发、🟠 13D; 其余 🟠 8-K "
+              "留给美东 22:15 晚间检查。这里报过的晚间检查和开盘报告不再重复。", K8_FOOTER]
+    report_path = REPORTS / f"{d}-sec-{now_et:%H%M}{'-manual' if manual else ''}.md"
+    REPORTS.mkdir(exist_ok=True)
+    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines))
+    print(f"\nREPORT {report_path}")
+    if not args.email:
+        return 0
+    parts = [f"{kind}{filings8k.TIER_MARK[lv]} {', '.join(syms)}"
+             for (kind, lv), syms in hits.items()]
+    subject = alert_subject(f"[watchlist] {d} {when} SEC — " + " · ".join(parts)
+                            + (" manual" if manual else ""))
+    try:
+        send_email_report(report_path, subject)
+        _sent_marker(report_path).write_text(now_et.isoformat(), encoding="utf-8")
+        print(f"email sent to {os.environ.get('SCAN_EMAIL_TO')}")
+    except Exception as e:
+        print(f"EMAIL FAILED: {e} — 未记已报过, 下一次快查 / 晚间检查会再报",
+              file=sys.stderr)
+        return 1
+    if not manual:
+        try:
+            filings8k.mark_seen(alert_meta, now_et.date(), DATA)
+        except OSError as e:
+            print(f"  8-K: 记录已报过失败 ({e}) — 会再报一次", file=sys.stderr)
+    return 0
+
+
 def _only_alerts(k8_meta: dict) -> dict:
     """k8_meta 里每只的 new 只留 🔴/🟠 (晚间邮件只报了这些)。"""
     return {"by_symbol": {
@@ -5501,9 +5601,10 @@ def batch_history(symbols: list[str]) -> dict[str, pd.DataFrame | None]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="左右侧 watchlist 扫描器")
-    ap.add_argument("--mode", choices=["open", "close", "auto", "insider"],
+    ap.add_argument("--mode", choices=["open", "close", "auto", "insider", "sec-fast"],
                     default="auto",
-                    help="insider = 晚间只查内部人买入 (美东 22:05-22:59)")
+                    help="insider = 晚间只查内部人买入 (美东 22:05-22:59); "
+                         "sec-fast = 盘后/盘前每 15 分钟只查 🔴 8-K / 🟠 增发 / 🟠 13D")
     ap.add_argument("--force", action="store_true",
                     help="ignore window/duplicate/market-live gates")
     ap.add_argument("--tickers", help="comma-separated subset (testing)")
@@ -5545,6 +5646,8 @@ def main() -> int:
         resend_pending_reports(now_et.strftime("%Y-%m-%d"), now_et)
     if args.mode == "insider":
         return run_insider_check(args, now_et)
+    if args.mode == "sec-fast":
+        return run_sec_fast(args, now_et)
     mode = resolve_mode(args.mode, now_et)
     if mode is None:
         if args.force:
