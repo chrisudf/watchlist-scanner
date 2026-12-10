@@ -49,8 +49,8 @@ if [ "${1:-}" = "insider" ]; then
 fi
 
 # 盘后/盘前 SEC 快查: cron 每 15 分钟一发, 窗口 (16:10-21:59 / 04:00-09:29 ET,
-# 周一到周五) 由 scanner 按美东时钟判, 所以 cron 行和服务器时区无关。只为 🔴 8-K /
-# 🟠 增发 / 🟠 13D 发信; 没有 / 窗口外 = exit 3 静默。flock: 上一发还没跑完 (SEC 慢)
+# 周一到周五) 由 scanner 按美东时钟判, 所以 cron 行和服务器时区无关。有新的 🔴 / 🟠
+# 才发信; 没有 / 窗口外 = exit 3 静默。flock: 上一发还没跑完 (SEC 慢)
 # 就跳过这一发, 免得两个进程同时写 data/8k_seen.json
 if [ "${1:-}" = "sec-fast" ]; then
   exec 9>"data/.sec-fast.lock"
