@@ -1405,3 +1405,27 @@ NVDA 12-09 16:39 ET 交了一份只有 Item 5.02(e)（高管薪酬）的 8-K。�
 
 已固化为：`test_signals.py` 的 `test_502_recap_of_old_departure_is_not_urgent`（原文节选）/ `test_502_recap_rules` /
 `test_sec_fast_*`（窗口不与晚间、开盘、尾盘重叠；快查报过的晚间不重报）。
+
+## 2026-12-11 · PC 端放宽：1200 拍脑袋不够，测试邮件也没测到
+
+### 现象
+
+- #69 把 PC 端从 680 放到 1200，用户看完说"还是不够宽"，概览表还要横拖。
+- 用 Gmail 接口给自己发的测试邮件，PC 上显示的是 680 的卡片版，根本没测到媒体查询。
+
+### 原因
+
+- 宽度是估的。实测 (Gmail 网页版量 `<table>.scrollWidth`) 概览表加了风险灯后 13 列要 1117px，1200 减去左右内边距只剩 1160，几乎没余量。
+- Gmail API / 连接器发的 htmlBody，`<head>` 里的 `<style>` 被整个剥掉；Resend 发的邮件 Gmail 会保留。
+
+### 修法
+
+- PC 端上限改 1400px，单元格内边距 7/9 → 6/8。手机端和 CSS 被剥掉时仍是 680 + 卡片。
+
+### 教训
+
+> **改宽度先量实际内容宽度**，在 Gmail 里量 `table.scrollWidth`，再留出余量。
+
+> **邮件样式只能用真实发信通道 (Resend) 测**。用 Gmail 接口发的测试邮件会丢掉 `<style>`，看到的是降级版。
+
+已固化为：`test_signals.py` 的 `test_desktop_is_wider_mobile_keeps_680`。
