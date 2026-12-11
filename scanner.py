@@ -4710,6 +4710,15 @@ def events_block(results, tickers, today: date) -> list[str]:
                 f"- ⚠️ 事件表异常: {type(e).__name__}: {e}", ""]
 
 
+# 暂时不写进报告的段 (12/11 用户: 信息太多, 先只看最重要的)。数据照常抓取、照常存
+# 快照, 只是不出现在报告/邮件里 —— 想恢复就把名字从这里删掉。
+REPORT_HIDDEN = frozenset({"shortside", "volprofile", "revisions"})
+
+
+def _report_section(name: str, lines: list[str]) -> list[str]:
+    return [] if name in REPORT_HIDDEN else lines
+
+
 def render_close(results, regime, ivdf, now_et, insider_meta=None,
                  revisions_meta=None, mnav_meta=None, shortside_meta=None,
                  btcratio_meta=None, k8_meta=None, events_lines=None,
@@ -4721,7 +4730,8 @@ def render_close(results, regime, ivdf, now_et, insider_meta=None,
     lines += action_block(results)
     lines += regime_block(regime)
     # 空头面紧跟市场状态 (10/28 用户要的): 和市场状态一样是背景读数, 先看再看个股
-    lines += shortside_block(results, shortside_meta, now_et.date())
+    lines += _report_section(
+        "shortside", shortside_block(results, shortside_meta, now_et.date()))
 
     ordered = by_actionability(results)
     lines += ["## 概览 (按可操作性排序)", "",
@@ -4770,12 +4780,12 @@ def render_close(results, regime, ivdf, now_et, insider_meta=None,
         ""]
     # 概览表里 Δ% 大的那几只, 紧接着给线索
     lines += why_lines or []
-    lines += volprofile.block(ordered)
+    lines += _report_section("volprofile", volprofile.block(ordered))
     lines += optflow_lines or []
     lines += events_lines or []
     lines += insider_block(results, insider_meta)
     lines += k8_block(results, k8_meta)
-    lines += revisions_block(results, revisions_meta)
+    lines += _report_section("revisions", revisions_block(results, revisions_meta))
     lines += mnav_block(mnav_meta)
     lines += btcratio_block(btcratio_meta)
 
@@ -4990,11 +5000,12 @@ def render_open(results, regime, now_et, s: dict, insider_meta=None,
         lines += [""] + k8[:-1]
     # 空头面紧跟市场状态 (这里市场状态下面就是异动列表, 不能插在两者之间, 否则异动会
     # 落进空头面的标题下)。和修正段一样单独成节、不进异动列表
-    ss = shortside_block(results, shortside_meta, now_et.date())
+    ss = _report_section(
+        "shortside", shortside_block(results, shortside_meta, now_et.date()))
     if ss:
         lines += [""] + ss[:-1]
     # 修正段单独成节, 不进异动列表 —— 每天都有内容, 混进去"无异动"就永远不出了
-    rev = revisions_block(results, revisions_meta)
+    rev = _report_section("revisions", revisions_block(results, revisions_meta))
     if rev:
         lines += [""] + rev[:-1]
     # mNAV 段同理: 每天都有内容, 单独成节
@@ -5107,7 +5118,7 @@ def _sep_aligns(line: str) -> list[str | None]:
 # 同灭, 不会出现"表出来了样式没了"。逐格内联要 100+ 字节, 10/28 加空头面表后
 # 邮件涨到 102KB, 正好压在 Gmail 截断线上 (test_html_stays_well_under_gmail_clip_limit)
 _WIDE_TABLE_CSS = (
-    ".wl-h{padding:6px 8px;font-weight:600;font-size:12px;color:#475569;"
+    ".wl-h{padding:6px 8px;font-weight:600;font-size:13px;color:#475569;"
     "border-bottom:2px solid #cbd5e1;text-align:left}"
     ".wl-c{padding:6px 8px;border-bottom:1px solid #e2e8f0}"
     ".wl-z{background:#f8fafc}"
@@ -5260,7 +5271,7 @@ def md_to_email_html(md: str) -> str:
                 buf.append(lines[i].strip()[2:])
                 i += 1
             out.append(
-                f'<div style="margin:10px 0;padding:9px 11px;background:#f8fafc;'
+                f'<div class="wl-s" style="margin:10px 0;padding:9px 11px;background:#f8fafc;'
                 f'border-left:3px solid #cbd5e1;font-size:12px;color:#475569;'
                 f'line-height:1.6">{_md_inline(" ".join(buf))}</div>')
             continue
@@ -5276,7 +5287,7 @@ def md_to_email_html(md: str) -> str:
                 colors = _mark_style(text)
                 if indent >= 2:
                     out.append(
-                        f'<div style="margin:2px 0 2px 20px;font-size:12px;'
+                        f'<div class="wl-s" style="margin:2px 0 2px 20px;font-size:12px;'
                         f'color:#64748b;line-height:1.65">· '
                         f'{_md_inline(text)}</div>')
                 elif colors:
@@ -5312,6 +5323,15 @@ def md_to_email_html(md: str) -> str:
         # 要横拖 (12/11 用户要 PC 端少滑动; 1200 余量不够)。只写在媒体查询里,
         # 手机 (≤600px) 和 CSS 被剥掉时仍是 680
         ".wl-inner{padding:18px 20px!important;max-width:1400px!important}"
+        # 大屏字号整体 +2px (12/11 用户: 桌面字体调大): 正文 13→15、小字 12→14、
+        # 表格 13→14、标题 19/17/15→22/19/17。内联字号是手机版, 不动
+        ".wl-inner p,.wl-inner div{font-size:15px!important}"
+        ".wl-inner .wl-s{font-size:14px!important}"
+        ".wl-inner .wl-f{font-size:12px!important}"
+        ".wl-inner h1{font-size:22px!important}"
+        ".wl-inner h2{font-size:19px!important}"
+        ".wl-inner h3{font-size:17px!important}"
+        ".wl-wide table{font-size:14px!important}"
         + _WIDE_TABLE_CSS +
         "}</style>")
     body = (
@@ -5321,7 +5341,7 @@ def md_to_email_html(md: str) -> str:
         f'background:#ffffff;padding:16px 14px;border-radius:8px;'
         f'font-family:{_FONT};-webkit-text-size-adjust:100%">'
         + "".join(out) +
-        f'<p style="margin:20px 0 0;padding-top:12px;'
+        f'<p class="wl-f" style="margin:20px 0 0;padding-top:12px;'
         f'border-top:1px solid #e2e8f0;font-size:11px;color:#94a3b8">'
         f'watchlist-scanner · 自动发送, 请勿回复</p>'
         f'</div></div>')

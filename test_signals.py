@@ -13,6 +13,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import urllib.error as _urlerr
 import urllib.request
 from datetime import date, datetime, timedelta
@@ -671,6 +672,18 @@ class TestEmailHtml(unittest.TestCase):
         self.assertIn("max-width:1400px!important", media)
         self.assertIn('class="wl-inner" style="max-width:680px', h)
         self.assertNotIn("1400px", h[h.index("</style>"):])
+
+    def test_desktop_fonts_are_larger_mobile_inline_unchanged(self):
+        # 桌面字号只在媒体查询里放大; 内联 (手机 / CSS 被剥掉) 仍是 13px 正文
+        h = sc.md_to_email_html("# 标题\n- 一行\n  - 子项\n> 说明")
+        media = h[h.index("@media"):h.index("</style>")]
+        self.assertIn(".wl-inner p,.wl-inner div{font-size:15px!important}", media)
+        self.assertIn(".wl-inner .wl-s{font-size:14px!important}", media)
+        self.assertIn(".wl-wide table{font-size:14px!important}", media)
+        body = h[h.index("</style>"):]
+        self.assertIn("font-size:13px", body)
+        self.assertNotIn("!important", body)
+        self.assertEqual(body.count('class="wl-s"'), 2)   # 子项 + 引用说明
 
     def test_html_stays_well_under_gmail_clip_limit(self):
         # Gmail 超过 ~102KB 会截断成 "[Message clipped]" — 报告被静默切掉
@@ -5925,6 +5938,7 @@ class TestRevisionsReport(unittest.TestCase):
         self.assertFalse(any(l.startswith("- ⚠️") for l in rv.report_block([("MCD", ok)])))
 
 
+@mock.patch.object(sc, "REPORT_HIDDEN", frozenset())  # 测段本身: 临时取消隐藏
 class TestRevisionsRunAndAttach(unittest.TestCase):
     def test_run_isolates_failures(self):
         def fetch(sym):
@@ -6172,6 +6186,7 @@ class TestRevisionsUniverse(unittest.TestCase):
                       "(RuntimeError: Too Many Requests)", w)
 
 
+@mock.patch.object(sc, "REPORT_HIDDEN", frozenset())  # 测段本身: 临时取消隐藏
 class TestRevisionsMain(unittest.TestCase):
     """main() 的接线: 快照只在定时尾盘扫描写, --force/--tickers/开盘都不写;
     --no-revisions 整段不拉不出; 扩展快照池在报告和邮件之后取。"""
@@ -7629,6 +7644,7 @@ class TestShortsideBlock(unittest.TestCase):
         self.assertIn("IBKR 借券文件停在 2026-10-20 01:18", text)
 
 
+@mock.patch.object(sc, "REPORT_HIDDEN", frozenset())  # 测段本身: 临时取消隐藏
 class TestShortsideAttach(unittest.TestCase):
     CARRY = (f"{sc.CARRY_NOTE_PREFIX} ~47.50 vs 日线收盘 50.00 (-5.0%), 而日线并不陈旧"
              " — 持有成本异常, ..., 下单前核对券商的借券费率")
@@ -7708,6 +7724,17 @@ class TestShortsideSnapshot(unittest.TestCase):
         self.assertIn("2026-10-27,BYND,24.6363,-20.7563,10000,0,2026-10-28 01:18", lines)
 
 
+class TestReportHidden(unittest.TestCase):
+    """12/11 用户: 空头面 / 成交量分布 / 分析师修正暂时不进报告 (数据照常抓、照常存快照)。"""
+
+    def test_default_hides_three_sections(self):
+        self.assertEqual(sc.REPORT_HIDDEN,
+                         frozenset({"shortside", "volprofile", "revisions"}))
+        self.assertEqual(sc._report_section("shortside", ["## 空头面", ""]), [])
+        self.assertEqual(sc._report_section("mnav", ["## mNAV", ""]), ["## mNAV", ""])
+
+
+@mock.patch.object(sc, "REPORT_HIDDEN", frozenset())  # 测段本身: 临时取消隐藏
 class TestShortsideMain(unittest.TestCase):
     """main(): 两个模式都出空头面段; 借券快照只有定时尾盘扫描写; --no-shortside 不拉不出。"""
 
