@@ -5107,9 +5107,9 @@ def _sep_aligns(line: str) -> list[str | None]:
 # 同灭, 不会出现"表出来了样式没了"。逐格内联要 100+ 字节, 10/28 加空头面表后
 # 邮件涨到 102KB, 正好压在 Gmail 截断线上 (test_html_stays_well_under_gmail_clip_limit)
 _WIDE_TABLE_CSS = (
-    ".wl-h{padding:7px 9px;font-weight:600;font-size:12px;color:#475569;"
+    ".wl-h{padding:6px 8px;font-weight:600;font-size:12px;color:#475569;"
     "border-bottom:2px solid #cbd5e1;text-align:left}"
-    ".wl-c{padding:7px 9px;border-bottom:1px solid #e2e8f0}"
+    ".wl-c{padding:6px 8px;border-bottom:1px solid #e2e8f0}"
     ".wl-z{background:#f8fafc}"
     ".wl-r{text-align:right!important}"
     f".wl-n{{font-family:{_MONO}}}")
@@ -5308,9 +5308,10 @@ def md_to_email_html(md: str) -> str:
         ".wl-wide{display:block!important}"
         ".wl-narrow{display:none!important}"
         ".wl-outer{padding:14px!important}"
-        # 大屏放宽到 1200px: 概览表 11 列在 680px 里要横拖 (12/11 用户要 PC
-        # 端宽一点)。只写在媒体查询里, 手机 (≤600px) 和 CSS 被剥掉时仍是 680
-        ".wl-inner{padding:18px 20px!important;max-width:1200px!important}"
+        # 大屏放宽到 1400px: 概览表 13 列 (加了风险灯) 实测要 1117px, 680 里
+        # 要横拖 (12/11 用户要 PC 端少滑动; 1200 余量不够)。只写在媒体查询里,
+        # 手机 (≤600px) 和 CSS 被剥掉时仍是 680
+        ".wl-inner{padding:18px 20px!important;max-width:1400px!important}"
         + _WIDE_TABLE_CSS +
         "}</style>")
     body = (
