@@ -5308,7 +5308,9 @@ def md_to_email_html(md: str) -> str:
         ".wl-wide{display:block!important}"
         ".wl-narrow{display:none!important}"
         ".wl-outer{padding:14px!important}"
-        ".wl-inner{padding:18px 20px!important}"
+        # 大屏放宽到 1200px: 概览表 11 列在 680px 里要横拖 (12/11 用户要 PC
+        # 端宽一点)。只写在媒体查询里, 手机 (≤600px) 和 CSS 被剥掉时仍是 680
+        ".wl-inner{padding:18px 20px!important;max-width:1200px!important}"
         + _WIDE_TABLE_CSS +
         "}</style>")
     body = (

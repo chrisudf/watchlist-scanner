@@ -664,6 +664,14 @@ class TestEmailHtml(unittest.TestCase):
         self.assertIn(".wl-narrow{display:none!important}", h)
         self.assertEqual(h.count("QQQ"), 2)       # 两版各一次
 
+    def test_desktop_is_wider_mobile_keeps_680(self):
+        # PC 大屏放宽到 1200px; 内联仍是 680 —— 手机和 CSS 被剥掉时不变
+        h = sc.md_to_email_html("# 标题\n- 一行")
+        media = h[h.index("@media"):h.index("</style>")]
+        self.assertIn("max-width:1200px!important", media)
+        self.assertIn('class="wl-inner" style="max-width:680px', h)
+        self.assertNotIn("1200px", h[h.index("</style>"):])
+
     def test_html_stays_well_under_gmail_clip_limit(self):
         # Gmail 超过 ~102KB 会截断成 "[Message clipped]" — 报告被静默切掉
         # 一半比不发还糟。20 只标的的概览表 + 每只两行 note 是个偏悲观的
