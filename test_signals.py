@@ -5365,6 +5365,7 @@ class TestInsiderEvening(unittest.TestCase):
 
         # 8-K: 默认没有新申报 (上面那些只测内部人的用例照旧); 8-K 用例改 self.k8_new
         self.k8_new: dict[str, list[dict]] = {}
+        self.sec = _FakeSec({}, {})     # 全文 (fulltext.py) 只经它取; 没有的文档 = 取不到
 
         def fake_k8(symbols, today, **kw):
             return {"enabled": True, "reason": None, "requests": 1, "by_symbol": {
@@ -5381,6 +5382,7 @@ class TestInsiderEvening(unittest.TestCase):
                         mock_attr(sc, "load_state", lambda: {}),
                         mock_attr(sc.insider, "run", fake_run),
                         mock_attr(sc.filings8k, "run", fake_k8),
+                        mock_attr(sc, "sec_client", lambda: self.sec),
                         mock_attr(sc, "send_email_report", fake_send)]
         for p_ in self.patches:
             p_.__enter__()
@@ -5560,6 +5562,39 @@ class TestInsiderEvening(unittest.TestCase):
         t = datetime(2026, 10, 6, 7, 30, tzinfo=sc.ET)
         self.assertEqual(self._fast(self._args(), t), 0)
         self.assertEqual(self.sent[0][1], "[watchlist] ALERT 2026-10-06 盘前 SEC — 增发🟠 SOFI")
+
+    def test_sec_fast_and_evening_attach_full_text(self):
+        self.sec = _FakeSec({}, {"k-1.htm": _doc8k(("1.01", "Entry into an Agreement",
+                                                    "The Company signed a deal."))})
+        self.news = False
+        self.k8_new = {"HOOD": [_k8ev("k-1", "important", ["1.01"])],
+                       "SOFI": [_k8ev("k-3", "headline", ["8.01"])]}
+        import contextlib
+        log = io.StringIO()
+        with mock_attr(ft, "api_key", lambda: ""), contextlib.redirect_stdout(log):
+            self.assertEqual(sc.run_sec_fast(self._args(), self.MON_1645), 0)
+            self.assertEqual(sc.run_insider_check(self._args(force=True), self.MON_2215), 0)
+        # 日志不带全文: FAILED 告警只取最后 50 行 (deploy/run_scan.sh)
+        self.assertEqual(log.getvalue().count("**HOOD** 8-K"), 2)
+        self.assertNotIn("signed a deal", log.getvalue().replace("— The Company signed", ""))
+        for name in ("2026-10-05-sec-1645.md", "2026-10-05-insider-manual.md"):
+            text = (self.reports / name).read_text(encoding="utf-8")
+            self.assertIn("### 🟠 HOOD 8-K 全文", text)
+            self.assertIn("> The Company signed a deal.", text)
+            self.assertNotIn("SOFI", text)
+            self.assertLess(text.index("- 🟠 🆕 **HOOD**"), text.index("## 8-K 全文"))
+
+    def test_full_text_failure_never_blocks_the_alert(self):
+        self.k8_new = {"HOOD": [_k8ev("k-1", "urgent", ["4.02"])]}     # 文档取不到
+        self.assertEqual(self._fast(self._args(), self.MON_1645), 0)
+
+        def boom(*a, **k):
+            raise RuntimeError("bug")
+        with mock_attr(ft, "block", boom):
+            self.assertEqual(self._fast(self._args(), self.MON_1645), 0)
+        self.assertEqual(len(self.sent), 2)
+        text = (self.reports / "2026-10-05-sec-1645.md").read_text(encoding="utf-8")
+        self.assertIn("8-K 全文模块异常: RuntimeError", text)
 
     def test_sec_fast_headline_only_is_silent(self):
         self.k8_new = {"HOOD": [_k8ev("k-3", "headline", ["8.01"])]}
@@ -8549,6 +8584,7 @@ class TestPremarket(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 import filings8k as k8  # noqa: E402
+import fulltext as ft  # noqa: E402
 
 K8_CIK = 1234567
 
@@ -8613,6 +8649,156 @@ RKLB_701 = ("On October 14, 2026, Rocket Lab Corporation (the “Company”) iss
             "the press release is furnished as Exhibit 99.1. The information set forth under "
             "this Item 7.01 and in Exhibit 99.1 is not being filed for purposes of Section 18 "
             "of the Securities Exchange Act of 1934.")
+
+
+class TestFulltext(unittest.TestCase):
+    """8-K 全文 + 翻译 (fulltext.py, 2026-12-15)。"""
+
+    # 照 KO 2026-12-14 那份的结构写: 标题在表格里、段内有源码换行、分页把句子切开
+    DOC = """<html><head><style>p {x:1}</style></head><body><ix:header><p>hidden 123</p></ix:header>
+<p>FORM 8-K</p><table><tr><td>Delaware</td><td>001-1</td></tr></table>
+<table><tr><td><b>Item
+   5.02.</b></td><td><p><b>Departure of
+Directors.</b></p></td></tr></table><p>&nbsp;</p>
+<p>On December 9, 2026, the <b>B</b>oard increased the size of
+the Board to 13 members &amp; approved $2.0 billion under the</p><p>14</p>
+<p>&#8220;Plan&#8221;.</p><p>The terms are:</p><div>&#8226;</div><div>first; and</div>
+<p>(ii)second.</p>
+<table><tr><td>For</td><td>Against</td></tr><tr><td>1,234</td><td>5</td></tr></table>
+<p>Item 9.01 Exhibits</p><p>99.1 Press release</p>
+<p>SIGNATURE</p><p>Pursuant to the requirements</p></body></html>""".encode()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.ev = _k8ev("a-1", "important", ["5.02"], filed="2026-12-14")
+        self.calls: list[str] = []
+
+    @staticmethod
+    def _reply(rows):
+        return {"choices": [{"finish_reason": "stop", "message": {
+            "content": json.dumps({"translations": rows}, ensure_ascii=False)}}]}
+
+    def _echo(self, payload, key, timeout):
+        self.calls.append(payload["model"])
+        rows = json.loads(payload["messages"][1]["content"])
+        return self._reply([{"i": x["i"], "zh": "译: " + x["en"]} for x in rows])
+
+    def _block(self, docs=None, post=None, key="k", evs=None):
+        self.client = _FakeSec({}, docs if docs is not None else {"a-1.htm": self.DOC})
+        with mock_attr(ft, "api_key", lambda: key), \
+                mock_attr(ft, "models", lambda: ["big", "small"]):
+            return "\n".join(ft.block([("KO", e) for e in evs or [self.ev]], self.client,
+                                      self.dir, date(2026, 12, 14), post or self._echo))
+
+    def test_body_paragraphs(self):
+        self.assertEqual(ft.body_paragraphs(ft.paragraphs(self.DOC)), [
+            "Item 5.02. Departure of Directors.",
+            "On December 9, 2026, the Board increased the size of the Board to 13 members & "
+            "approved $2.0 billion under the “Plan”.",
+            "The terms are:", "• first; and", "(ii) second.", "For | Against", "1,234 | 5"])
+
+    def test_introductory_note_is_kept(self):
+        raw = (b"<p>FORM 8-K</p><p>Introductory Note</p><p>The real news.</p><p>Item 1.01 Entry</p>"
+               b"<p>See the Introductory Note.</p><p>SIGNATURES</p>")
+        self.assertEqual(ft.body_paragraphs(ft.paragraphs(raw))[:2],
+                         ["Introductory Note", "The real news."])
+        self.assertEqual(ft.body_paragraphs(["Explanatory Note", "no items at all"]), [])
+        run_in = ["Explanatory Note. On May 23, the merger closed.", "Item 1.01 Entry"]
+        self.assertEqual(ft.body_paragraphs(run_in), run_in)
+
+    def test_layout_table_around_the_whole_page_still_splits(self):
+        long = "Word " * 400
+        raw = f"<table><tr><td><p>Item 8.01 Other</p><p>{long}</p><p>Second.</p></td></tr></table>"
+        self.assertEqual(len(ft.body_paragraphs(ft.paragraphs(raw.encode()))), 3)
+
+    def test_block_interleaves_and_caches(self):
+        text = self._block()
+        self.assertIn("### 🟠 KO 8-K 全文", text)
+        self.assertIn("> **Item 5.02. Departure of Directors.**", text)
+        self.assertIn("> The terms are:\n\n译: The terms are:", text)
+        self.assertNotIn("⚠️", text)
+        self.assertEqual(self.calls, ["big"])
+        self.assertEqual(self._block(), text)           # 重发: 不再取原文、不再付翻译钱
+        self.assertEqual((self.calls, self.client.requests), (["big"], 0))
+
+    def test_no_key_keeps_english(self):
+        text = self._block(key="")
+        self.assertIn("> The terms are:", text)
+        self.assertIn("没配翻译", text)
+        self.assertEqual(self.calls, [])
+
+    def test_fallback_model_then_english_only(self):
+        def first_fails(payload, key, timeout):
+            if payload["model"] == "big":
+                raise _urlerr.URLError("down")
+            return self._echo(payload, key, timeout)
+        self.assertIn("译: The terms are:", self._block(post=first_fails))
+        self.assertEqual(self.calls, ["small"])
+        (self.dir / ft.CACHE_NAME).unlink()
+
+        def all_fail(payload, key, timeout):
+            raise TimeoutError
+        text = self._block(post=all_fail)
+        self.assertIn("翻译没全部完成 (big: TimeoutError; small: TimeoutError)", text)
+        self.assertIn("> The terms are:", text)
+        self.assertEqual(json.loads((self.dir / ft.CACHE_NAME).read_text(encoding="utf-8")), {})
+
+    def test_dropped_connection_or_odd_reply_keeps_english(self):
+        import http.client
+
+        def cut(payload, key, timeout):
+            raise http.client.IncompleteRead(b"")
+        for post in (cut, lambda *a: {"choices": ["?"]}, lambda *a: {"choices": []}):
+            self.assertIn("> The terms are:", self._block(post=post))
+
+    def test_batches_keep_order_and_fail_separately(self):
+        paras = [f"para {i} " + "x" * ft.BATCH_CHARS for i in range(4)]
+
+        def one_bad(payload, key, timeout):
+            if "para 2" in payload["messages"][1]["content"]:
+                raise _urlerr.URLError("down")
+            return self._echo(payload, key, timeout)
+        with mock_attr(ft, "models", lambda: ["big"]):
+            zh, why = ft.translate(paras, "k", ft.time.monotonic() + 60, one_bad)
+        self.assertEqual(zh, [f"译: {p}" if i != 2 else None for i, p in enumerate(paras)])
+        self.assertIn("URLError", why)
+
+    def test_deadline_stops_translating(self):
+        with self.assertRaises(ft.TranslateError):
+            ft.translate_batch(["a"], "k", deadline=0.0, post=self._echo)
+        self.assertEqual(self.calls, [])
+
+    def test_misaligned_reply_is_rejected(self):
+        for rows in ([{"i": 1, "zh": "甲"}], [{"i": 1, "zh": "甲"}, {"i": 1, "zh": "乙"}],
+                     [{"i": 1, "zh": "甲"}, {"i": 2, "zh": " "}],
+                     [{"i": 1, "zh": "甲"}, {"i": 2, "zh": "乙"}, {"i": 2, "zh": "丙"}]):
+            with self.assertRaises(ft.TranslateError):
+                ft.parse_reply(self._reply(rows), 2)
+        self.assertEqual(ft.parse_reply(self._reply([{"i": 2, "zh": "乙"}, {"i": 1, "zh": "甲"}]), 2),
+                         ["甲", "乙"])
+
+    def test_wrong_number_is_flagged(self):
+        self.assertEqual(ft.missing_numbers("$2.0 billion, 1,234 shares, 13 members",
+                                            "20 亿美元 ($2.0 billion)、1234 股、12 名"), ["13"])
+        text = "\n".join(ft.render("KO", self.ev, ["13 members."], ["12 名成员。"]))
+        self.assertIn("译文里没找到原文的数字 13", text)
+
+    def test_limits_and_scope(self):
+        self.assertEqual(ft.clip(["aaa", "bbb", "c"], 6), (["aaa", "bbb"], 1))
+        self.assertIn("还有 2 段没放下", "\n".join(ft.render("KO", self.ev, [], [], 2)))
+        off = dict(self.ev, src="offering", form="424B5")
+        self.assertEqual(self._block(evs=[off, _k8ev("a-2", "headline", ["8.01"])]), "")
+        self.assertIn("全文没取到 (KeyError)", self._block(docs={}))
+        self.assertIn("没认出正文", self._block(docs={"a-1.htm": b"<p>nothing</p>"}))
+
+    def test_foreign_text_cannot_inject_markdown(self):
+        out = sc.md_to_email_html("\n".join(ft.render(
+            "KO", self.ev, ["see [x](https://evil.example) **now** <img src=x>"], ["# 标题 | 表"])))
+        self.assertNotIn('href="https://evil', out)
+        self.assertNotIn("<img", out)
+        self.assertNotIn("<h1", out)
 
 
 class TestFilings8kParse(unittest.TestCase):

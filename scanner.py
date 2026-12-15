@@ -60,6 +60,7 @@ import calendar_events
 import cta_state
 import extras
 import filings8k
+import fulltext
 import insider
 import mnav
 import optflow
@@ -3604,6 +3605,17 @@ def k8_event_lines(results, only_new: bool = False,
     return [filings8k.event_line(sym, e, is_new) for _t, _f, sym, e, is_new in rows]
 
 
+def k8_fulltext_lines(results, client, today: date) -> list[str]:
+    """快查 / 晚间邮件里新的 🔴 / 🟠 8-K 的全文 + 翻译 (fulltext.py)。附加信息: 自己出 bug
+    也只降级成一行 ⚠️, 不能拦住提醒。"""
+    items = [(r["symbol"], e) for r in results for e in (r.get("8k") or {}).get("new", [])]
+    items.sort(key=lambda x: filings8k.TIER_ORDER[x[1]["tier"]])
+    try:
+        return fulltext.block(items, client, DATA, today)
+    except Exception as e:      # noqa: BLE001
+        return [f"- ⚠️ 8-K 全文模块异常: {type(e).__name__}: {e}", ""]
+
+
 K8_TITLE = "重大事件 8-K / 增发 / 13D"
 K8_FOOTER = ("> 🔴 紧急 (破产/减值/退市/换审计/财报不可依赖/控制权变更/CEO·CFO 离任) · "
              "🟠 重要 (重大协议/并购/新增债务/未登记增发/重组/高管董事变动; 增发、ATM 新额度、"
@@ -3875,7 +3887,7 @@ def zone_invalid_for(cfg: dict, hist, prev_state: dict | None) -> str | None:
     return None
 
 
-def render_insider_evening(results, meta, now_et, k8_meta=None) -> str:
+def render_insider_evening(results, meta, now_et, k8_meta=None, full=()) -> str:
     """晚间邮件: 只在有新内部人买入或新的 🔴/🟠 8-K / 增发时才发 —— 正文就是这些
     新申报 (+ 买入那几只的 180 天汇总)。只有内部人的晚上, 版式与加 8-K 前一样。"""
     d = now_et.strftime("%Y-%m-%d")
@@ -3885,7 +3897,7 @@ def render_insider_evening(results, meta, now_et, k8_meta=None) -> str:
     if k8_new and not ins_new:
         lines = [f"# {K8_TITLE} — {d} 晚间 ({now_et:%H:%M} ET)", ""]
         lines += k8_new + k8_status_lines(results, k8_meta)
-        lines += ["", K8_FOOTER]
+        lines += ["", *full, K8_FOOTER]
         return "\n".join(lines)
     if k8_new:
         lines = [f"# 晚间 SEC 申报 — {d} ({now_et:%H:%M} ET)", "",
@@ -3905,7 +3917,7 @@ def render_insider_evening(results, meta, now_et, k8_meta=None) -> str:
               "购股计划和私募/认购)。明早开盘报告不再重复。只做参考, 不影响任何信号和票据。"]
     if k8_new:
         lines += ["", f"## {K8_TITLE}", ""] + k8_new + k8_status_lines(results, k8_meta)
-        lines += ["", K8_FOOTER]
+        lines += ["", *full, K8_FOOTER]
     return "\n".join(lines)
 
 
@@ -4022,10 +4034,11 @@ def run_insider_check(args, now_et: datetime) -> int:
         return SKIP
 
     report_path = REPORTS / f"{d}-insider{'-manual' if manual else ''}.md"
-    report = render_insider_evening(results, meta, now_et, k8_meta)
+    full = k8_fulltext_lines(results, client, now_et.date()) if k8_hits else []
+    report = render_insider_evening(results, meta, now_et, k8_meta, full)
     REPORTS.mkdir(exist_ok=True)
     report_path.write_text(report + "\n", encoding="utf-8")
-    print(report)
+    print(render_insider_evening(results, meta, now_et, k8_meta))   # 日志里不打全文, 同快查
     print(f"\nREPORT {report_path}")
     if not args.email:
         return 0            # 没发信就不算报过, 明早开盘报告照常报
@@ -4134,12 +4147,14 @@ def run_sec_fast(args, now_et: datetime) -> int:
     lines = [f"# {K8_TITLE} — {d} {when} ({now_et:%H:%M} ET)", ""]
     lines += k8_event_lines(results, only_new=True, tiers=("urgent", "important"))
     lines += k8_status_lines(results, k8_meta)
-    lines += ["", f"> {when}快查: 每 15 分钟一次, 报新的 🔴 / 🟠 (⚪ 留给开盘报告)。"
+    full = k8_fulltext_lines(results, client, now_et.date())
+    foot = [f"> {when}快查: 每 15 分钟一次, 报新的 🔴 / 🟠 (⚪ 留给开盘报告)。"
               "这里报过的晚间检查和开盘报告不再重复。", K8_FOOTER]
     report_path = REPORTS / f"{d}-sec-{now_et:%H%M}{'-manual' if manual else ''}.md"
     REPORTS.mkdir(exist_ok=True)
-    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print("\n".join(lines))
+    report_path.write_text("\n".join(lines + [""] + full + foot) + "\n", encoding="utf-8")
+    # 日志里不打全文: 发信失败时告警只带日志最后 50 行, 全文会把 EMAIL FAILED 挤掉
+    print("\n".join(lines + [""] + foot))
     print(f"\nREPORT {report_path}")
     if not args.email:
         return 0
