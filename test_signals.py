@@ -5569,9 +5569,14 @@ class TestInsiderEvening(unittest.TestCase):
         self.news = False
         self.k8_new = {"HOOD": [_k8ev("k-1", "important", ["1.01"])],
                        "SOFI": [_k8ev("k-3", "headline", ["8.01"])]}
-        with mock_attr(ft, "api_key", lambda: ""):
-            self.assertEqual(self._fast(self._args(), self.MON_1645), 0)
-            self.assertEqual(self._check(self._args(force=True), self.MON_2215), 0)
+        import contextlib
+        log = io.StringIO()
+        with mock_attr(ft, "api_key", lambda: ""), contextlib.redirect_stdout(log):
+            self.assertEqual(sc.run_sec_fast(self._args(), self.MON_1645), 0)
+            self.assertEqual(sc.run_insider_check(self._args(force=True), self.MON_2215), 0)
+        # 日志不带全文: FAILED 告警只取最后 50 行 (deploy/run_scan.sh)
+        self.assertEqual(log.getvalue().count("**HOOD** 8-K"), 2)
+        self.assertNotIn("signed a deal", log.getvalue().replace("— The Company signed", ""))
         for name in ("2026-10-05-sec-1645.md", "2026-10-05-insider-manual.md"):
             text = (self.reports / name).read_text(encoding="utf-8")
             self.assertIn("### 🟠 HOOD 8-K 全文", text)
@@ -8700,6 +8705,8 @@ the Board to 13 members &amp; approved $2.0 billion under the</p><p>14</p>
         self.assertEqual(ft.body_paragraphs(ft.paragraphs(raw))[:2],
                          ["Introductory Note", "The real news."])
         self.assertEqual(ft.body_paragraphs(["Explanatory Note", "no items at all"]), [])
+        run_in = ["Explanatory Note. On May 23, the merger closed.", "Item 1.01 Entry"]
+        self.assertEqual(ft.body_paragraphs(run_in), run_in)
 
     def test_layout_table_around_the_whole_page_still_splits(self):
         long = "Word " * 400
@@ -8737,6 +8744,26 @@ the Board to 13 members &amp; approved $2.0 billion under the</p><p>14</p>
         self.assertIn("翻译没全部完成 (big: TimeoutError; small: TimeoutError)", text)
         self.assertIn("> The terms are:", text)
         self.assertEqual(json.loads((self.dir / ft.CACHE_NAME).read_text(encoding="utf-8")), {})
+
+    def test_dropped_connection_or_odd_reply_keeps_english(self):
+        import http.client
+
+        def cut(payload, key, timeout):
+            raise http.client.IncompleteRead(b"")
+        for post in (cut, lambda *a: {"choices": ["?"]}, lambda *a: {"choices": []}):
+            self.assertIn("> The terms are:", self._block(post=post))
+
+    def test_batches_keep_order_and_fail_separately(self):
+        paras = [f"para {i} " + "x" * ft.BATCH_CHARS for i in range(4)]
+
+        def one_bad(payload, key, timeout):
+            if "para 2" in payload["messages"][1]["content"]:
+                raise _urlerr.URLError("down")
+            return self._echo(payload, key, timeout)
+        with mock_attr(ft, "models", lambda: ["big"]):
+            zh, why = ft.translate(paras, "k", ft.time.monotonic() + 60, one_bad)
+        self.assertEqual(zh, [f"译: {p}" if i != 2 else None for i, p in enumerate(paras)])
+        self.assertIn("URLError", why)
 
     def test_deadline_stops_translating(self):
         with self.assertRaises(ft.TranslateError):

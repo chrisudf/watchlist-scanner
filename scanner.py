@@ -4038,7 +4038,7 @@ def run_insider_check(args, now_et: datetime) -> int:
     report = render_insider_evening(results, meta, now_et, k8_meta, full)
     REPORTS.mkdir(exist_ok=True)
     report_path.write_text(report + "\n", encoding="utf-8")
-    print(report)
+    print(render_insider_evening(results, meta, now_et, k8_meta))   # 日志里不打全文, 同快查
     print(f"\nREPORT {report_path}")
     if not args.email:
         return 0            # 没发信就不算报过, 明早开盘报告照常报
@@ -4147,13 +4147,14 @@ def run_sec_fast(args, now_et: datetime) -> int:
     lines = [f"# {K8_TITLE} — {d} {when} ({now_et:%H:%M} ET)", ""]
     lines += k8_event_lines(results, only_new=True, tiers=("urgent", "important"))
     lines += k8_status_lines(results, k8_meta)
-    lines += [""] + k8_fulltext_lines(results, client, now_et.date())
-    lines += [f"> {when}快查: 每 15 分钟一次, 报新的 🔴 / 🟠 (⚪ 留给开盘报告)。"
+    full = k8_fulltext_lines(results, client, now_et.date())
+    foot = [f"> {when}快查: 每 15 分钟一次, 报新的 🔴 / 🟠 (⚪ 留给开盘报告)。"
               "这里报过的晚间检查和开盘报告不再重复。", K8_FOOTER]
     report_path = REPORTS / f"{d}-sec-{now_et:%H%M}{'-manual' if manual else ''}.md"
     REPORTS.mkdir(exist_ok=True)
-    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print("\n".join(lines))
+    report_path.write_text("\n".join(lines + [""] + full + foot) + "\n", encoding="utf-8")
+    # 日志里不打全文: 发信失败时告警只带日志最后 50 行, 全文会把 EMAIL FAILED 挤掉
+    print("\n".join(lines + [""] + foot))
     print(f"\nREPORT {report_path}")
     if not args.email:
         return 0
