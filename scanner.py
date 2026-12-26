@@ -2978,9 +2978,12 @@ def analyze_ticker(sym: str, cfg: dict, hist: pd.DataFrame | None,
                     "行权价<=上沿的硬门失去束缚力, CSP/分批档/左侧状态"
                     "全部停用, 重锚 zone (并更新 zone_asof) 后恢复")
                 zone = None
-        prev = prev_state.get("state", "UPTREND")
+        # 没有历史 (新加的票第一次扫) 就是没有: 算状态时当 UPTREND 起步, 但
+        # 写出去的是 None — 不然读结果的手机动态会报一条没发生过的
+        # "趋势上方 → 回调中"
+        prev = prev_state.get("state")
         state, notes = next_state(
-            prev, close=tech["close"], sma20=tech["sma20"],
+            prev or "UPTREND", close=tech["close"], sma20=tech["sma20"],
             confirmed=tech["signals"]["confirmed"], zone=zone,
             near_pct=s["near_zone_pct"])
         r["state"], r["prev_state"] = state, prev
