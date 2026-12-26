@@ -1996,6 +1996,33 @@ def _ohlcv_downtrend(last_close: float, n: int = 70,
     return df
 
 
+class TestPrevStateWritten(unittest.TestCase):
+    """写进结果 JSON 的 prev_state: 手机动态拿它和 state 比, 不同就报一条状态变化。"""
+
+    def _run(self, prev, hist=None):
+        return sc.analyze_ticker("XX", dict(sc.TICKER_DEFAULTS),
+                                 _ohlcv_downtrend(50.0) if hist is None else hist,
+                                 prev, {"stage": "NORMAL"}, sc.SETTINGS_DEFAULTS,
+                                 "close", fetch_options=False)
+
+    def test_first_scan_has_no_previous_state(self):
+        # 早就在20日线下的票今天才加进名单: 今天没有发生"跌破"
+        r = self._run({})
+        self.assertEqual(r["state"], "PULLBACK")
+        self.assertIsNone(r["prev_state"])
+
+    def test_first_scan_is_classified_as_before(self):
+        # 只改写出去的值: 状态和提示与"上次是 UPTREND"时一样
+        a, b = self._run({}), self._run({"state": "UPTREND"})
+        self.assertEqual((a["state"], a["notes"]), (b["state"], b["notes"]))
+        self.assertEqual(b["prev_state"], "UPTREND")
+
+    def test_known_previous_state_is_passed_through(self):
+        r = self._run({"state": "TREND"})
+        self.assertEqual((r["state"], r["prev_state"]), ("PULLBACK", "TREND"))
+        self.assertTrue(any("右侧止损触发" in n for n in r["notes"]))
+
+
 class TestAnalyzeTickerBelowFloor(unittest.TestCase):
     """below_floor 旗标的生产端接线 (fetch_options=False 纯离线路径)。
     消费端 (action_block) 只用 .get() — 生产端键名/逻辑被挪走时 get 会
