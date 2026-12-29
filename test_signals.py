@@ -12301,6 +12301,13 @@ class TestBigTrades(unittest.TestCase):
         df = bt_.run(None, {"XYZ": _bt_snap(rows + _bt_noise(BT_D0))}, BT_D0, self.S)["pending"]
         self.assertEqual(list(df["strike"]), [112])
 
+    def test_pending_at_the_dte_limit_can_still_be_confirmed(self):
+        exp = "2026-12-27"                                        # 成交日剩 5 天, 确认日剩 4 天
+        day0 = _bt_snap([(110, "C", 40000, 1.0, 100)] + _bt_noise(BT_D0), exp=exp)
+        self.assertEqual(len(bt_.run(None, {"XYZ": day0}, BT_D0, self.S)["pending"]), 1)
+        day1 = _bt_snap([(110, "C", 0, 1.0, 39000)] + _bt_noise(BT_D1), BT_D1, exp=exp)
+        self.assertEqual(len(bt_.run(day0, {"XYZ": day1}, BT_D1, self.S)["confirmed"]), 1)
+
     def test_deep_itm_folded_and_never_a_combo_leg(self):
         rows = [(60, "C", 20000, 40.0, 100), (110, "C", 20000, 2.0, 100)]
         res = bt_.run(None, {"^XYZ": _bt_snap(rows + _bt_noise(BT_D0), sym="^XYZ")},
@@ -12370,6 +12377,25 @@ class TestBigTradesWiring(unittest.TestCase):
         names = sorted(p.name for p in sc.BIGTRADE_SNAPS.iterdir())
         self.assertEqual(len(names), 5)
         self.assertEqual(names[-1], "2026-12-07.csv.gz")
+
+    def test_damaged_files_do_not_blank_the_section(self):
+        self._run(BT_D0)
+        (sc.BIGTRADE_SNAPS / f"{BT_D0}.csv.gz").write_bytes(b"broken")
+        sc.BIGTRADE_LOG.write_bytes(b"")
+        text = self._run(BT_D1)
+        self.assertIn("110C", text)                               # 当天的表照出
+        self.assertTrue((sc.BIGTRADE_SNAPS / f"{BT_D1}.csv.gz").exists())
+
+    def test_extra_list_can_be_overridden_in_toml(self):
+        path = Path(self.tmp.name) / "w.toml"
+        for raw, want in (('["TLT"]', ["TLT"]), ("[]", []), ("[1]", None), ('"TLT"', None)):
+            path.write_text(f'[settings]\nbigtrade_extra = {raw}\n[tickers.QQQ]\nkind = "index"\n',
+                            encoding="utf-8")
+            if want is None:
+                with self.assertRaises(ValueError):
+                    sc.load_config(path)
+            else:
+                self.assertEqual(sc.load_config(path)[0]["bigtrade_extra"], want)
 
     def test_failure_does_not_break_report(self):
         self.assertEqual(self._run(BT_D0, snap=pd.DataFrame({"x": [1]})), "")

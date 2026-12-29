@@ -84,11 +84,16 @@ def oi_usable(snap: pd.DataFrame) -> bool:
 
 
 def _shape(df: pd.DataFrame, today: str) -> pd.DataFrame:
-    """补上金额、剩余天数、距现价、是否深度实值。size / before 由调用方先填好。"""
+    """补上金额、剩余天数、距现价、是否深度实值。size / before 由调用方先填好。
+
+    dte 从今天算 (显示用); dte_trade 从快照那天 = 成交日算 (门槛用): 都按今天算的话,
+    成交那天刚过线的单子第二天就掉出门槛, 列了"待确认"却永远等不到确认。"""
     df = df.copy()
     df["premium"] = df["size"] * df["price"] * 100
     t0 = date.fromisoformat(today)
     df["dte"] = [(date.fromisoformat(e) - t0).days for e in df["exp"]]
+    df["dte_trade"] = [(date.fromisoformat(e) - date.fromisoformat(d)).days
+                       for e, d in zip(df["exp"], df["date"])]
     df["dist"] = df["strike"] / df["spot"] - 1
     itm = df["dist"].where(df["side"] == "P", -df["dist"])
     df["deep"] = itm > DEEP_ITM
@@ -99,7 +104,7 @@ def _legs(df: pd.DataFrame, mult: float, s: dict) -> pd.DataFrame:
     """够资格当"一条腿"的合约: 张数过线, 且相对原 OI 是突增。"""
     return df[(df["size"] >= s["bigtrade_min_contracts"])
               & (df["size"] >= mult * df["before"])
-              & (df["dte"] >= s["bigtrade_min_dte"])]
+              & (df["dte_trade"] >= s["bigtrade_min_dte"])]
 
 
 def _big(df: pd.DataFrame, s: dict) -> pd.Series:

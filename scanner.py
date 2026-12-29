@@ -410,6 +410,10 @@ def load_config(path: Path = CONFIG_FILE) -> tuple[dict, dict]:
             ok = isinstance(v, bool)
         elif isinstance(default, (int, float)):
             ok = _finite_num(v)
+        elif isinstance(default, list) and default and isinstance(default[0], str):
+            # 标的名单 (bigtrade_extra): 长度随意, 空 = 不加
+            ok = (isinstance(v, (list, tuple))
+                  and all(isinstance(x, str) and x for x in v))
         elif isinstance(default, list):
             ok = (isinstance(v, (list, tuple)) and len(v) == len(default)
                   and all(_finite_num(x) for x in v))
@@ -1798,7 +1802,9 @@ def save_bigtrades(snaps: dict, res: dict, d: str, keep: int = 5) -> None:
         if BIGTRADE_LOG.exists():
             log = pd.concat([pd.read_csv(BIGTRADE_LOG), log], ignore_index=True)
             log = log.drop_duplicates(["date", "kind", "contract"], keep="first")
-        log.to_csv(BIGTRADE_LOG, index=False)
+        tmp = BIGTRADE_LOG.with_suffix(".tmp")
+        log.to_csv(tmp, index=False)
+        tmp.replace(BIGTRADE_LOG)
 
 
 def bigtrade_section(results, s: dict, d: str, manual: bool,
@@ -1814,11 +1820,20 @@ def bigtrade_section(results, s: dict, d: str, manual: bool,
                  if r.get("bigtrade_error")]
         if errs:
             print("  bigtrades 取不到: " + ", ".join(errs))
-        res = bigtrades.run(load_prev_bigtrade_snap(d), snaps, d, s, NYSE_HOLIDAYS)
+        # 读写各自兜底: 一个坏文件只该少一天确认 / 少记一天, 不能让整段从此不出
+        try:
+            prev = load_prev_bigtrade_snap(d)
+        except Exception as e:
+            print(f"  bigtrades 快照读不了: {type(e).__name__}: {e}")
+            prev = None
+        res = bigtrades.run(prev, snaps, d, s, NYSE_HOLIDAYS)
         if res["rejected"]:
             print(f"  bigtrades: {res['rejected']} 个 OI 跳升对不上昨天的成交量, 没列")
         if not manual:
-            save_bigtrades(snaps, res, d)
+            try:
+                save_bigtrades(snaps, res, d)
+            except Exception as e:
+                print(f"  bigtrades 没存上: {type(e).__name__}: {e}")
         return bigtrades.block(
             res, s, manual_note=("手工跑: 成交量是运行时刻的盘中累计; 这次不存快照"
                                  if manual else None))
