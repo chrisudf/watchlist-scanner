@@ -1748,12 +1748,16 @@ def load_optflow_history() -> pd.DataFrame:
     return pd.DataFrame(columns=optflow.HISTORY_COLS)
 
 
-def bigtrade_snapshot(cc: ChainCache, spot: float | None, s: dict) -> pd.DataFrame:
+def bigtrade_snapshot(cc: ChainCache, spot: float | None, s: dict,
+                      exps: list[str] | None = None) -> pd.DataFrame:
     """一个标的的逐合约快照 (bigtrades.py)。到期日范围和期权异动相同, 链已在缓存里。
 
-    spot=None (只拉期权链的指数 / 宏观标的): 用链自带的标的现价。"""
+    spot=None (只拉期权链的指数 / 宏观标的): 用链自带的标的现价。
+    exps = 只拉这些到期日 (开盘确认)。"""
     frames = []
-    for exp in cc.all_expiries()[:int(s["optflow_max_expiries"])]:
+    if exps is None:
+        exps = cc.all_expiries()[:int(s["optflow_max_expiries"])]
+    for exp in exps:
         ch = cc.chain(exp)
         frames.append((exp, ch.calls, ch.puts))
         if spot is None:
@@ -1765,12 +1769,16 @@ def bigtrade_snapshot(cc: ChainCache, spot: float | None, s: dict) -> pd.DataFra
 
 
 def fetch_bigtrade_extras(symbols, s: dict, workers: int = 4) -> tuple[dict, list[str]]:
-    """→ ({symbol: 快照}, 取不到的说明)。单个标的失败不影响其他。"""
+    """→ ({symbol: 快照}, 取不到的说明)。单个标的失败不影响其他。
+
+    symbols 是 {symbol: [到期日]} 时只拉列出来的到期日。"""
+    exps = symbols if isinstance(symbols, dict) else {}
     snaps, errs = {}, []
     if not symbols:
         return snaps, errs
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = {pool.submit(lambda x: bigtrade_snapshot(ChainCache(x), None, s), sym): sym
+        futs = {pool.submit(lambda x: bigtrade_snapshot(ChainCache(x), None, s, exps.get(x)),
+                            sym): sym
                 for sym in symbols}
         for fut in as_completed(futs):
             try:
@@ -1837,6 +1845,40 @@ def bigtrade_section(results, s: dict, d: str, manual: bool,
         return bigtrades.block(
             res, s, manual_note=("手工跑: 成交量是运行时刻的盘中累计; 这次不存快照"
                                  if manual else None))
+    except Exception as e:
+        print(f"  bigtrades 失败: {type(e).__name__}: {e}")
+        return []
+
+
+def bigtrade_open_section(s: dict, d: str, manual: bool, only=None,
+                          workers: int = 4) -> list[str]:
+    """开盘报告的期权大单确认: 昨天尾盘的快照对今天的 OI。没有快照 = 整段不出。
+    only = --tickers 指定的标的。只记流水, 不写快照 (那是尾盘的事)。"""
+    try:
+        prev = load_prev_bigtrade_snap(d)
+        if prev is None or prev.empty:
+            return []
+        targets = {}
+        want = bigtrades.prev_trading_day(date.fromisoformat(d), NYSE_HOLIDAYS).isoformat()
+        if str(prev["date"].iloc[0]) == want:       # 漏扫过就不用拉了, 反正不能比
+            targets = {k: v for k, v in bigtrades.confirm_targets(prev, s).items()
+                       if only is None or k in only}
+            if not targets:
+                return []
+        snaps, errs = fetch_bigtrade_extras(targets, s, workers)
+        if errs:
+            print("  bigtrades 取不到: " + ", ".join(errs))
+        if targets and not snaps:
+            return []                               # 全取不到: 日志有原因, 尾盘会再确认
+        res = bigtrades.run(prev, snaps, d, s, NYSE_HOLIDAYS, confirm_only=True)
+        if res["rejected"]:
+            print(f"  bigtrades: {res['rejected']} 个 OI 跳升对不上昨天的成交量, 没列")
+        if not manual:
+            try:
+                save_bigtrades({}, res, d)
+            except Exception as e:
+                print(f"  bigtrades 没存上: {type(e).__name__}: {e}")
+        return bigtrades.open_block(res, s)
     except Exception as e:
         print(f"  bigtrades 失败: {type(e).__name__}: {e}")
         return []
@@ -5115,7 +5157,8 @@ def open_alerts(results, now_et, s: dict) -> list[tuple[str, str, str]]:
 
 def render_open(results, regime, now_et, s: dict, insider_meta=None,
                 revisions_meta=None, mnav_meta=None, shortside_meta=None,
-                btcratio_meta=None, k8_meta=None, why_lines=None) -> str:
+                btcratio_meta=None, k8_meta=None, why_lines=None,
+                bigtrade_lines=None) -> str:
     d = now_et.strftime("%Y-%m-%d")
     lines = [f"# 开盘异动 — {d} ({now_et:%H:%M} ET)", ""]
     lines += cta_block(regime)
@@ -5136,6 +5179,8 @@ def render_open(results, regime, now_et, s: dict, insider_meta=None,
     k8 = k8_block(results, k8_meta)
     if k8:
         lines += [""] + k8[:-1]
+    if bigtrade_lines:
+        lines += [""] + bigtrade_lines[:-1]
     # 空头面紧跟市场状态 (这里市场状态下面就是异动列表, 不能插在两者之间, 否则异动会
     # 落进空头面的标题下)。和修正段一样单独成节、不进异动列表
     ss = _report_section(
@@ -5995,6 +6040,9 @@ def main() -> int:
     bigtrade_lines = None
     if mode == "close" and fetch_options and settings["bigtrade_enabled"]:
         bigtrade_lines = bigtrade_section(results, settings, d, manual, args.workers)
+    elif mode == "open" and not args.no_options and settings["bigtrade_enabled"]:
+        bigtrade_lines = bigtrade_open_section(
+            settings, d, manual, set(symbols) if args.tickers else None, args.workers)
     if mode == "close":
         if manual:
             for r in results:
@@ -6038,7 +6086,7 @@ def main() -> int:
     else:
         report = render_open(results, regime, now_et, settings, insider_meta,
                              revisions_meta, mnav_meta, shortside_meta, btcratio_meta,
-                             k8_meta, why_lines)
+                             k8_meta, why_lines, bigtrade_lines)
 
     REPORTS.mkdir(exist_ok=True)
     report_path.write_text(report + "\n", encoding="utf-8")

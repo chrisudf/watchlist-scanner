@@ -12378,6 +12378,52 @@ class TestBigTradesWiring(unittest.TestCase):
         self.assertEqual(len(names), 5)
         self.assertEqual(names[-1], "2026-12-07.csv.gz")
 
+    def _open(self, oi_after, only=None, manual=False, day=BT_D1):
+        import contextlib
+        asked = {}
+
+        def fake(targets, s, workers=4):
+            asked.update(targets)
+            return {k: _bt_snap([(110, "C", 0, 1.0, oi_after)] + _bt_noise(BT_D1), day)
+                    for k in targets}, []
+        with mock_attr(sc, "fetch_bigtrade_extras", fake), \
+                contextlib.redirect_stdout(io.StringIO()):
+            lines = sc.bigtrade_open_section(sc.SETTINGS_DEFAULTS, day, manual, only)
+        return "\n".join(lines), asked
+
+    def test_open_confirms_yesterday_and_close_repeats_without_double_log(self):
+        self.assertEqual(self._open(35100), ("", {}))             # 还没有快照: 整段不出, 不联网
+        self._run(BT_D0)
+        text, asked = self._open(35100)
+        self.assertEqual(asked, {"XYZ": [BT_EXP]})
+        self.assertIn(f"已确认 — {BT_D0} 成交", text)
+        self.assertIn("110C", text)
+        self.assertNotIn("待下一个交易日", text)
+        self.assertEqual(len(list(sc.BIGTRADE_SNAPS.iterdir())), 1)   # 开盘不写快照
+        self._run(BT_D1, snap=_bt_snap([(110, "C", 0, 1.0, 35100)] + _bt_noise(BT_D1), BT_D1))
+        self.assertEqual(list(pd.read_csv(sc.BIGTRADE_LOG)["kind"]), ["pending", "confirmed"])
+
+    def test_open_zeroed_or_filtered_or_gap(self):
+        self._run(BT_D0)
+        self.assertEqual(self._open(35100, only={"ABC"}), ("", {}))
+        text, asked = self._open(35100, day="2026-12-28")
+        self.assertIn("漏扫", text)
+        self.assertEqual(asked, {})
+        self._open(35100, manual=True)
+        self.assertEqual(list(pd.read_csv(sc.BIGTRADE_LOG)["kind"]), ["pending"])
+        # 今天的 OI 被清零: 说没法确认, 不能说"没有"
+        day0 = _bt_snap([(110, "C", 40000, 1.0, 100)] + _bt_noise(BT_D0))
+        zero = _bt_snap([(110, "C", 5, 1.0, 0)], BT_D1)
+        res = bt_.run(day0, {"XYZ": zero}, BT_D1, sc.SETTINGS_DEFAULTS, confirm_only=True)
+        self.assertIsNone(res["confirmed"])
+        self.assertIn("没法确认", "\n".join(bt_.open_block(res, sc.SETTINGS_DEFAULTS)))
+
+    def test_render_open_places_section(self):
+        now = datetime(2026, 12, 23, 9, 45, tzinfo=sc.ET)
+        text = sc.render_open([], dict(TestRenderOpenZoneAlert.REGIME), now,
+                              dict(sc.SETTINGS_DEFAULTS), bigtrade_lines=["## 期权大单 X", ""])
+        self.assertLess(text.index("无异动"), text.index("## 期权大单 X"))
+
     def test_damaged_files_do_not_blank_the_section(self):
         self._run(BT_D0)
         (sc.BIGTRADE_SNAPS / f"{BT_D0}.csv.gz").write_bytes(b"broken")

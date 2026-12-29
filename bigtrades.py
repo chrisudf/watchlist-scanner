@@ -7,7 +7,8 @@
 1. **当天** (待确认): 成交量远大于昨日 OI, 且金额或张数够大。这时还分不清是新开仓
    还是日内进出。
 2. **下一个交易日** (已确认): OI 是收盘后清算的数, 第二天才看得到。新 OI 比昨天的
-   快照真的多出来, 才算留成了持仓。
+   快照真的多出来, 才算留成了持仓。开盘扫描 (09:45) 先确认一次, 只拉昨天有大成交的
+   到期日; 尾盘再列一次, 开盘时 Yahoo 还没换 OI 的由尾盘补上。
 
 组合单识别: 同一标的同一到期日里, 张数接近 1:2:1 的三条腿 → 疑似蝶式 (两翼可以不等宽);
 接近 1:1 的两条腿 → 疑似价差 / 跨式类。识别出来的同侧结构按**买方**算最大盈亏和
@@ -123,12 +124,17 @@ def confirmed(prev: pd.DataFrame, snap: pd.DataFrame, today: str,
               s: dict) -> tuple[pd.DataFrame | None, int]:
     """昨天的快照 vs 今天的 OI → (留成持仓的合约, 被成交量闸挡掉的条数)。
 
-    第一项 None = 这个标的今天的 OI 还没更新, 没法确认。"""
-    m = prev.merge(snap[["contract", "oi", "spot"]], on="contract", suffixes=("", "_now"))
+    第一项 None = 这个标的今天的 OI 还没更新或被清零, 没法确认。"""
+    prev = prev[prev["exp"].isin(set(snap["exp"]))]      # 开盘确认只拉了部分到期日
+    m = prev.merge(snap[["contract", "oi"]], on="contract", how="left", suffixes=("", "_now"))
+    m["oi_now"] = m["oi_now"].fillna(0.0)               # 快照不存成交和 OI 都是 0 的合约
     traded = m[m["volume"] > 0]
     if len(traded) == 0 or (traded["oi_now"] == traded["oi"]).mean() >= STALE_OI:
         return None, 0
-    m = m.assign(size=m["oi_now"] - m["oi"], before=m["oi"], spot=m["spot_now"])
+    had = traded[traded["oi"] > 0]
+    if len(had) and (had["oi_now"] <= 0).mean() > 0.5:
+        return None, 0                                   # 今天的 OI 被清零了, 同样没法比
+    m = m.assign(size=m["oi_now"] - m["oi"], before=m["oi"], spot=snap["spot"].iloc[0])
     df = _legs(_shape(m, today), s["bigtrade_oi_jump"], s)
     ok = df["volume"] >= OI_VOL_COVER * df["size"]
     return df[ok], int((~ok & _big(df, s)).sum())
@@ -223,14 +229,28 @@ def pick(legs: pd.DataFrame, s: dict) -> tuple[pd.DataFrame, list[dict]]:
     return df.sort_values(["deep", "premium"], ascending=[True, False]), combos
 
 
+def confirm_targets(prev: pd.DataFrame, s: dict) -> dict[str, list[str]]:
+    """开盘确认要拉的 {symbol: [到期日]}: 只有昨天成交量够撑起一笔大单的合约才可能
+    被确认 (见 OI_VOL_COVER), 其余到期日不用拉。"""
+    days = [(date.fromisoformat(e) - date.fromisoformat(d)).days
+            for e, d in zip(prev["exp"], prev["date"])]
+    hit = prev[(prev["volume"] >= OI_VOL_COVER * s["bigtrade_min_contracts"])
+               & (pd.Series(days, index=prev.index) >= s["bigtrade_min_dte"])]
+    return {sym: sorted(set(g["exp"])) for sym, g in hit.groupby("symbol", sort=False)}
+
+
 def run(prev: pd.DataFrame | None, snaps: dict[str, pd.DataFrame], today: str,
-        s: dict, holidays=frozenset()) -> dict:
-    """snaps: {symbol: 今天的快照}。→ 报告和流水要的全部东西。"""
+        s: dict, holidays=frozenset(), confirm_only: bool = False) -> dict:
+    """snaps: {symbol: 今天的快照}。→ 报告和流水要的全部东西。
+
+    confirm_only = 开盘确认: 当天才成交了一刻钟, 不找新的大单。"""
     out = {"today": today, "prev_day": None, "why_no_confirm": None, "rejected": 0,
            "stale": [], "bad_oi": [], "confirmed": None, "pending": None,
            "confirmed_combos": [], "pending_combos": []}
-    good = {k: v for k, v in snaps.items() if len(v) and oi_usable(v)}
-    out["bad_oi"] = sorted(k for k in snaps if k not in good)
+    good = {}
+    if not confirm_only:
+        good = {k: v for k, v in snaps.items() if len(v) and oi_usable(v)}
+        out["bad_oi"] = sorted(k for k in snaps if k not in good)
     if good:
         legs = pd.concat([candidates(v, today, s) for v in good.values()])
         out["pending"], out["pending_combos"] = pick(legs, s)
@@ -244,9 +264,9 @@ def run(prev: pd.DataFrame | None, snaps: dict[str, pd.DataFrame], today: str,
         return out
     out["prev_day"] = have
     parts = []
-    for sym, snap in good.items():
+    for sym, snap in snaps.items():
         p = prev[prev["symbol"] == sym]
-        if p.empty or not oi_usable(p):
+        if snap.empty or p.empty or not oi_usable(p):
             continue
         df, rej = confirmed(p, snap, today, s)
         out["rejected"] += rej
@@ -324,10 +344,8 @@ def combo_line(c: dict) -> str:
     return text
 
 
-def block(res: dict, s: dict, manual_note: str | None = None) -> list[str]:
-    n = int(s["bigtrade_max_rows"])
-    lines = ["## 期权大单 (逐合约)", ""]
-    conf, pend = res["confirmed"], res["pending"]
+def _confirmed_lines(res: dict, n: int) -> list[str]:
+    conf, lines = res["confirmed"], []
     if res["why_no_confirm"]:
         lines += [f"**已确认**: {res['why_no_confirm']}。", ""]
     else:
@@ -338,6 +356,24 @@ def block(res: dict, s: dict, manual_note: str | None = None) -> list[str]:
             lines += _table(conf, "新增持仓", "原 OI", n) + [""]
             if res["confirmed_combos"]:
                 lines += [combo_line(c) for c in res["confirmed_combos"][:n]] + [""]
+    return lines
+
+
+def open_block(res: dict, s: dict) -> list[str]:
+    """开盘报告的确认段。"""
+    lines = ["## 期权大单 (昨天的成交, 今天确认)", ""]
+    lines += _confirmed_lines(res, int(s["bigtrade_max_rows"]))
+    if res["stale"] and not res["why_no_confirm"]:
+        lines.append(f"> OI 还没更新, 等尾盘再确认: {'、'.join(map(_name, res['stale']))}。")
+    lines += ["> 新增 OI = 昨天的成交真的留成了持仓。不知道买卖方向, 大单也常常是对冲, "
+              "不是买卖信号。尾盘报告会再列一次。", ""]
+    return lines
+
+
+def block(res: dict, s: dict, manual_note: str | None = None) -> list[str]:
+    n = int(s["bigtrade_max_rows"])
+    pend = res["pending"]
+    lines = ["## 期权大单 (逐合约)", ""] + _confirmed_lines(res, n)
     lines += ["**今天的大单 — 待下一个交易日用 OI 确认**", ""]
     if pend is None or pend.empty:
         lines += ["没有。", ""]
