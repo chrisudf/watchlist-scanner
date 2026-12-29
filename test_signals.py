@@ -12194,5 +12194,186 @@ class TestRiskLights(unittest.TestCase):
         self.assertIsNone(r["risk"])
 
 
+# --------------------------------------------------------------------------
+# 期权大单 (bigtrades.py)
+# --------------------------------------------------------------------------
+
+import bigtrades as bt_
+
+BT_EXP = "2027-01-22"
+BT_D0, BT_D1 = "2026-12-22", "2026-12-23"
+
+
+def _bt_snap(rows, day=BT_D0, sym="XYZ", spot=100.0, exp=BT_EXP):
+    """rows: (strike, side, volume, price, oi)"""
+    return pd.DataFrame([(day, sym, f"{sym}|{exp}|{sd}|{k:g}", exp, k, sd, v, p, oi, spot)
+                         for k, sd, v, p, oi in rows], columns=bt_.SNAP_COLS)
+
+
+# 垫底的普通合约: 有成交、OI 每天小幅变, 让"OI 有没有更新"的判断有样本
+def _bt_noise(day):
+    bump = 7 if day == BT_D1 else 0
+    return [(90 + i, "C", 100, 1.0, 5000 + bump) for i in range(5)]
+
+
+class TestBigTrades(unittest.TestCase):
+    S = sc.SETTINGS_DEFAULTS
+
+    def test_snapshot_ignores_other_day_volume_and_empty_rows(self):
+        ts = pd.to_datetime(["2026-12-22 20:00Z", "2026-12-21 20:00Z", "2026-12-22 20:00Z"])
+        df = pd.DataFrame({"contractSymbol": ["A", "B", "C"], "strike": [100, 101, 102],
+                           "lastPrice": [1, 1, 1], "volume": [10, 20, np.nan],
+                           "openInterest": [5, 6, 0], "lastTradeDate": ts})
+        sn = bt_.snapshot("XYZ", [(BT_EXP, df, None)], 100.0, BT_D0, sc.ET)
+        self.assertEqual(sn.set_index("contract")["volume"].to_dict(), {"A": 10.0, "B": 0.0})
+
+    def test_payoff_matches_the_treasury_butterfly(self):
+        # 起因那笔: 111 / 113x2 / 114, 每组净成本 0.01562 点
+        p = bt_.payoff([(111, "C", 1, 0.03562), (113, "C", -2, 0.0125), (114, "C", 1, 0.005)])
+        self.assertAlmostEqual(p["cost"], 0.01562)
+        self.assertAlmostEqual(p["max_gain"], 2 - 0.01562)
+        self.assertAlmostEqual(p["max_loss"], 0.01562)
+        self.assertEqual([round(x, 5) for x in p["breakeven"]], [111.01562])   # 右侧一直赚
+
+    def test_payoff_put_spread_and_bad_prices(self):
+        p = bt_.payoff([(79.5, "P", 1, 1.02), (78, "P", -1, 0.45)])
+        self.assertAlmostEqual(p["breakeven"][0], 78.93)
+        self.assertAlmostEqual(p["max_gain"], 0.93)
+        self.assertIsNone(bt_.payoff([(79.5, "P", 1, 0.4), (78, "P", -1, 0.45)]))
+        self.assertIsNone(bt_.payoff([(79.5, "P", 1, 3.0), (78, "P", -1, 0.45)]))
+
+    def test_pending_then_confirmed_butterfly(self):
+        fly = [(111, "C", 30000, 0.40, 100), (113, "C", 60500, 0.15, 200),
+               (114, "C", 30200, 0.10, 50)]
+        day0 = _bt_snap(fly + _bt_noise(BT_D0))
+        res = bt_.run(None, {"XYZ": day0}, BT_D0, self.S)
+        self.assertEqual(len(res["pending"]), 3)
+        self.assertEqual([c["name"] for c in res["pending_combos"]], ["蝶式 1:2:1"])
+        self.assertIn("还没有上一个交易日的快照", res["why_no_confirm"])
+
+        day1 = _bt_snap([(k, sd, 0, p, oi + v) for k, sd, v, p, oi in fly]
+                        + _bt_noise(BT_D1), BT_D1)
+        res = bt_.run(day0, {"XYZ": day1}, BT_D1, self.S)
+        self.assertEqual(sorted(res["confirmed"]["size"]), [30000, 30200, 60500])
+        self.assertEqual(res["confirmed_combos"][0]["name"], "蝶式 1:2:1")
+        text = "\n".join(bt_.block(res, self.S))
+        self.assertIn("111/113/114C: 疑似蝶式 1:2:1, 约 30,000 组", text)
+        self.assertIn("盈亏平衡", text)
+        log = bt_.log_rows(res)
+        self.assertEqual(set(zip(log["date"], log["kind"])), {(BT_D0, "confirmed")})
+
+    def test_intraday_churn_is_not_confirmed(self):
+        day0 = _bt_snap([(110, "C", 40000, 1.0, 100)] + _bt_noise(BT_D0))
+        self.assertEqual(len(bt_.run(None, {"XYZ": day0}, BT_D0, self.S)["pending"]), 1)
+        day1 = _bt_snap([(110, "C", 0, 1.0, 900)] + _bt_noise(BT_D1), BT_D1)
+        res = bt_.run(day0, {"XYZ": day1}, BT_D1, self.S)
+        self.assertTrue(res["confirmed"].empty)
+        self.assertIn("没有。", bt_.block(res, self.S))
+
+    def test_oi_jump_without_volume_is_rejected(self):
+        # Yahoo 前一天把 OI 误填成 0, 第二天恢复: 不是新开仓
+        day0 = _bt_snap([(110, "C", 10, 2.0, 0)] + _bt_noise(BT_D0))
+        day1 = _bt_snap([(110, "C", 0, 2.0, 50000)] + _bt_noise(BT_D1), BT_D1)
+        res = bt_.run(day0, {"XYZ": day1}, BT_D1, self.S)
+        self.assertTrue(res["confirmed"].empty)
+        self.assertEqual(res["rejected"], 1)
+
+    def test_no_confirm_when_oi_stale_or_day_missing(self):
+        day0 = _bt_snap(_bt_noise(BT_D0))
+        same = _bt_snap(_bt_noise(BT_D0), BT_D1)
+        res = bt_.run(day0, {"XYZ": same}, BT_D1, self.S)
+        self.assertEqual(res["stale"], ["XYZ"])
+        self.assertIn("OI 还没更新", res["why_no_confirm"])
+        late = _bt_snap(_bt_noise(BT_D1), "2026-12-28")
+        res = bt_.run(day0, {"XYZ": late}, "2026-12-28", self.S, sc.NYSE_HOLIDAYS)
+        self.assertIn("漏扫", res["why_no_confirm"])
+
+    def test_prev_trading_day_skips_weekend_and_holiday(self):
+        self.assertEqual(bt_.prev_trading_day(date(2026, 12, 28), sc.NYSE_HOLIDAYS),
+                         date(2026, 12, 24))
+
+    def test_thresholds(self):
+        near = _bt_snap([(110, "C", 90000, 5.0, 0)] + _bt_noise(BT_D0), exp="2026-12-24")
+        self.assertTrue(bt_.run(None, {"XYZ": near}, BT_D0, self.S)["pending"].empty)
+        rows = [(110, "C", 6000, 1.0, 100),       # $0.6M: 金额张数都不够
+                (111, "C", 6000, 6.0, 5900),      # 金额够, 但不到 2x OI
+                (112, "P", 6000, 6.0, 100)]       # 入选
+        df = bt_.run(None, {"XYZ": _bt_snap(rows + _bt_noise(BT_D0))}, BT_D0, self.S)["pending"]
+        self.assertEqual(list(df["strike"]), [112])
+
+    def test_deep_itm_folded_and_never_a_combo_leg(self):
+        rows = [(60, "C", 20000, 40.0, 100), (110, "C", 20000, 2.0, 100)]
+        res = bt_.run(None, {"^XYZ": _bt_snap(rows + _bt_noise(BT_D0), sym="^XYZ")},
+                      BT_D0, self.S)
+        self.assertEqual(res["pending_combos"], [])
+        text = "\n".join(bt_.block(res, self.S))
+        self.assertIn("XYZ 1 个", text)
+        self.assertNotIn("60C", text)
+        self.assertNotIn("^XYZ", text)
+
+    def test_zeroed_oi_symbol_is_skipped(self):
+        rows = [(100 + i, "C", 9000, 5.0, 0) for i in range(6)]
+        res = bt_.run(None, {"XYZ": _bt_snap(rows + _bt_noise(BT_D0))}, BT_D0, self.S)
+        self.assertEqual(res["bad_oi"], ["XYZ"])
+        self.assertIsNone(res["pending"])
+
+    def test_huge_trade_on_a_new_strike_keeps_the_symbol(self):
+        # 原 OI=0 的一笔占掉几乎全天张数, 不能当成"OI 被清零"把标的跳过
+        res = bt_.run(None, {"XYZ": _bt_snap([(110, "C", 90000, 5.0, 0)] + _bt_noise(BT_D0))},
+                      BT_D0, self.S)
+        self.assertEqual(list(res["pending"]["strike"]), [110])
+
+
+class TestBigTradesWiring(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        data = Path(self.tmp.name)
+        self.patches = [
+            mock_attr(sc, "BIGTRADE_SNAPS", data / "optchain"),
+            mock_attr(sc, "BIGTRADE_LOG", data / "bigtrades.csv"),
+            mock_attr(sc, "fetch_bigtrade_extras", lambda syms, s, workers=4: ({}, []))]
+        for p in self.patches:
+            p.__enter__()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.__exit__()
+        self.tmp.cleanup()
+
+    def _run(self, day, manual=False, snap=None):
+        import contextlib
+        snap = _bt_snap([(110, "C", 40000, 1.0, 100)] + _bt_noise(day), day) \
+            if snap is None else snap
+        rs = [{"symbol": "XYZ", "bigtrade_snap": snap}]
+        with contextlib.redirect_stdout(io.StringIO()):
+            lines = sc.bigtrade_section(rs, sc.SETTINGS_DEFAULTS, day, manual)
+        self.assertNotIn("bigtrade_snap", rs[0])      # 几千行的表不能留在 results 里
+        return "\n".join(lines)
+
+    def test_manual_run_writes_nothing(self):
+        self.assertIn("手工跑", self._run(BT_D0, manual=True))
+        self.assertFalse(sc.BIGTRADE_SNAPS.exists())
+        self.assertFalse(sc.BIGTRADE_LOG.exists())
+
+    def test_two_scheduled_days_confirm_and_rerun_is_idempotent(self):
+        self._run(BT_D0)
+        day1 = _bt_snap([(110, "C", 0, 1.0, 35100)] + _bt_noise(BT_D1), BT_D1)
+        for _ in range(2):
+            self.assertIn(f"已确认 — {BT_D0} 成交", self._run(BT_D1, snap=day1))
+        log = pd.read_csv(sc.BIGTRADE_LOG)
+        self.assertEqual(list(log["kind"]), ["pending", "confirmed"])
+        self.assertEqual(log["contracts"].tolist(), [40000, 35000])
+
+    def test_old_snapshots_are_pruned(self):
+        for i in range(1, 8):
+            self._run(f"2026-12-{i:02d}")
+        names = sorted(p.name for p in sc.BIGTRADE_SNAPS.iterdir())
+        self.assertEqual(len(names), 5)
+        self.assertEqual(names[-1], "2026-12-07.csv.gz")
+
+    def test_failure_does_not_break_report(self):
+        self.assertEqual(self._run(BT_D0, snap=pd.DataFrame({"x": [1]})), "")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
