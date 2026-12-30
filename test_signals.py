@@ -12227,6 +12227,34 @@ class TestBigTrades(unittest.TestCase):
         sn = bt_.snapshot("XYZ", [(BT_EXP, df, None)], 100.0, BT_D0, sc.ET)
         self.assertEqual(sn.set_index("contract")["volume"].to_dict(), {"A": 10.0, "B": 0.0})
 
+    OCC = ("Series Search Results for BRKB\r\n\r\n\t\tSeries/contract\t\tStrike\t\t\tOpen Interest\r\n"
+           "ProductSymbol\tyear\tMonth\tDay\tInteger\tDec\tC/P\tCall\tPut\tPosition Limit\t\r\n"
+           "BRKB  \t\t2027\t02\t05\t79\t500\tC P \t1\t26338\t50000000\t\r\n"
+           "BRKB  \t\t2027\t02\t05\t1200\t000\tC P \t7\t0\t50000000\t\r\n")
+
+    def test_parse_occ(self):
+        self.assertEqual(bt_.parse_occ(self.OCC), {
+            "BRKB270205C00079500": 1, "BRKB270205P00079500": 26338,
+            "BRKB270205C01200000": 7, "BRKB270205P01200000": 0})
+        self.assertEqual([bt_.occ_symbol(x) for x in ("^SPX", "BRK-B", "TLT")],
+                         ["SPX", "BRKB", "TLT"])
+        with self.assertRaises(ValueError):          # 代码不存在也回 200, 不能当成 OI 全 0
+            bt_.parse_occ("No data exists for FB symbol\r\n")
+
+    def test_snapshot_uses_occ_oi_not_yahoo(self):
+        # 2026-12-30 实测: Yahoo 过了两个交易日还停在 42 张
+        df = pd.DataFrame({"contractSymbol": ["A", "GHOST"], "strike": [78, 60],
+                           "lastPrice": [1, 1], "volume": [10, 0], "openInterest": [42, 900]})
+        sn = bt_.snapshot("XYZ", [(BT_EXP, None, df)], 80.0, BT_D0, sc.ET, {"A": 25661})
+        self.assertEqual(dict(zip(sn["contract"], sn["oi"])), {"A": 25661.0})
+
+    def test_failed_symbols_are_named(self):
+        res = bt_.run(None, {}, BT_D0, self.S, failed=["TLT", "^SPX"])
+        text = "\n".join(bt_.block(res, self.S))
+        self.assertIn("没取到, 没算: TLT、SPX", text)
+        self.assertIn("今天没算成", text)
+        self.assertNotIn("没有。", text)
+
     def test_payoff_matches_the_treasury_butterfly(self):
         # 起因那笔: 111 / 113x2 / 114, 每组净成本 0.01562 点
         p = bt_.payoff([(111, "C", 1, 0.03562), (113, "C", -2, 0.0125), (114, "C", 1, 0.005)])
@@ -12271,7 +12299,7 @@ class TestBigTrades(unittest.TestCase):
         self.assertIn("没有。", bt_.block(res, self.S))
 
     def test_oi_jump_without_volume_is_rejected(self):
-        # Yahoo 前一天把 OI 误填成 0, 第二天恢复: 不是新开仓
+        # OI 多出来却没有成交撑着 (合约调整 / 补录): 不是新开仓
         day0 = _bt_snap([(110, "C", 10, 2.0, 0)] + _bt_noise(BT_D0))
         day1 = _bt_snap([(110, "C", 0, 2.0, 50000)] + _bt_noise(BT_D1), BT_D1)
         res = bt_.run(day0, {"XYZ": day1}, BT_D1, self.S)
@@ -12338,7 +12366,7 @@ class TestBigTradesWiring(unittest.TestCase):
         self.patches = [
             mock_attr(sc, "BIGTRADE_SNAPS", data / "optchain"),
             mock_attr(sc, "BIGTRADE_LOG", data / "bigtrades.csv"),
-            mock_attr(sc, "fetch_bigtrade_extras", lambda syms, s, workers=4: ({}, []))]
+            mock_attr(sc, "fetch_bigtrade_extras", lambda syms, s, workers=4: ({}, {}))]
         for p in self.patches:
             p.__enter__()
 
@@ -12378,24 +12406,25 @@ class TestBigTradesWiring(unittest.TestCase):
         self.assertEqual(len(names), 5)
         self.assertEqual(names[-1], "2026-12-07.csv.gz")
 
-    def _open(self, oi_after, only=None, manual=False, day=BT_D1):
+    def _open(self, oi_after, only=None, manual=False, day=BT_D1, fail=None):
         import contextlib
-        asked = {}
+        asked = []
 
-        def fake(targets, s, workers=4):
-            asked.update(targets)
-            return {k: _bt_snap([(110, "C", 0, 1.0, oi_after)] + _bt_noise(BT_D1), day)
-                    for k in targets}, []
-        with mock_attr(sc, "fetch_bigtrade_extras", fake), \
+        def fake(targets, workers=4):
+            asked.extend(targets)
+            now = _bt_snap([(110, "C", 0, 1.0, oi_after)] + _bt_noise(BT_D1), day)
+            return ({k: dict(zip(now["contract"], now["oi"])) for k in targets if k != fail},
+                    {k: "URLError: x" for k in targets if k == fail})
+        with mock_attr(sc, "fetch_bigtrade_oi", fake), \
                 contextlib.redirect_stdout(io.StringIO()):
             lines = sc.bigtrade_open_section(sc.SETTINGS_DEFAULTS, day, manual, only)
         return "\n".join(lines), asked
 
     def test_open_confirms_yesterday_and_close_repeats_without_double_log(self):
-        self.assertEqual(self._open(35100), ("", {}))             # 还没有快照: 整段不出, 不联网
+        self.assertEqual(self._open(35100), ("", []))             # 还没有快照: 整段不出, 不联网
         self._run(BT_D0)
         text, asked = self._open(35100)
-        self.assertEqual(asked, {"XYZ": [BT_EXP]})
+        self.assertEqual(asked, ["XYZ"])
         self.assertIn(f"已确认 — {BT_D0} 成交", text)
         self.assertIn("110C", text)
         self.assertNotIn("待下一个交易日", text)
@@ -12403,12 +12432,46 @@ class TestBigTradesWiring(unittest.TestCase):
         self._run(BT_D1, snap=_bt_snap([(110, "C", 0, 1.0, 35100)] + _bt_noise(BT_D1), BT_D1))
         self.assertEqual(list(pd.read_csv(sc.BIGTRADE_LOG)["kind"]), ["pending", "confirmed"])
 
+    def test_open_names_symbols_whose_oi_failed(self):
+        two = pd.concat([_bt_snap([(110, "C", 40000, 1.0, 100)] + _bt_noise(BT_D0), sym=x)
+                         for x in ("XYZ", "ABC")])
+        self._run(BT_D0, snap=two)
+        text, asked = self._open(35100, fail="ABC")
+        self.assertEqual(asked, ["XYZ", "ABC"])
+        self.assertIn("110C", text)
+        self.assertIn("OI 没取到, 等尾盘再确认: ABC", text)
+        self.assertEqual(self._open(35100, fail="XYZ", only={"XYZ"})[0], "")   # 全失败: 整段不出
+
+    def test_fetch_occ_oi_retries_network_errors_only(self):
+        calls = []
+
+        def fake(replies):
+            def urlopen(req, timeout=0):
+                calls.append(req.full_url)
+                r = replies.pop(0)
+                if isinstance(r, Exception):
+                    raise r
+                return io.BytesIO(r.encode())
+            return urlopen
+        ok = TestBigTrades.OCC
+        with mock_attr(sc.time, "sleep", lambda _s: None):
+            with mock_attr(sc.urllib.request, "urlopen", fake([OSError("x"), ok])):
+                self.assertEqual(sc.fetch_occ_oi("BRK-B")["BRKB270205P00079500"], 26338)
+            self.assertTrue(calls[0].endswith("symbolType=U&symbol=BRKB"))
+            self.assertEqual(len(calls), 2)
+            with mock_attr(sc.urllib.request, "urlopen", fake([OSError("x"), OSError("y")])), \
+                    self.assertRaises(OSError):
+                sc.fetch_occ_oi("TLT")
+            with mock_attr(sc.urllib.request, "urlopen", fake(["No data exists", ok])), \
+                    self.assertRaises(ValueError):
+                sc.fetch_occ_oi("TLT")
+
     def test_open_zeroed_or_filtered_or_gap(self):
         self._run(BT_D0)
-        self.assertEqual(self._open(35100, only={"ABC"}), ("", {}))
+        self.assertEqual(self._open(35100, only={"ABC"}), ("", []))
         text, asked = self._open(35100, day="2026-12-28")
         self.assertIn("漏扫", text)
-        self.assertEqual(asked, {})
+        self.assertEqual(asked, [])
         self._open(35100, manual=True)
         self.assertEqual(list(pd.read_csv(sc.BIGTRADE_LOG)["kind"]), ["pending"])
         # 今天的 OI 被清零: 说没法确认, 不能说"没有"

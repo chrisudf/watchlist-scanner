@@ -44,6 +44,7 @@ import math
 import os
 import re
 import sys
+import time
 import tomllib
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1748,16 +1749,31 @@ def load_optflow_history() -> pd.DataFrame:
     return pd.DataFrame(columns=optflow.HISTORY_COLS)
 
 
-def bigtrade_snapshot(cc: ChainCache, spot: float | None, s: dict,
-                      exps: list[str] | None = None) -> pd.DataFrame:
+def fetch_occ_oi(symbol: str, timeout: int = 30, tries: int = 2) -> dict[str, int]:
+    """{合约代码: OI}, 截至上一个交易日收盘。一个标的一次请求 (SPX 约 1.4MB, 其余 <0.5MB)。
+
+    Series Search 是 OCC 列在 Batch Processing 页上、给脚本用的报表; 数据限非商业用途。"""
+    url = ("https://marketdata.theocc.com/series-search?symbolType=U&symbol="
+           + bigtrades.occ_symbol(symbol))
+    req = urllib.request.Request(url, headers={"User-Agent": "watchlist-scanner"})
+    for i in range(tries):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as f:
+                return bigtrades.parse_occ(f.read().decode("latin-1"))
+        except OSError:                     # 网络错误重试一次; 没有数据 (ValueError) 不重试
+            if i + 1 == tries:
+                raise
+            time.sleep(2)
+
+
+def bigtrade_snapshot(cc: ChainCache, spot: float | None, s: dict) -> pd.DataFrame:
     """一个标的的逐合约快照 (bigtrades.py)。到期日范围和期权异动相同, 链已在缓存里。
 
-    spot=None (只拉期权链的指数 / 宏观标的): 用链自带的标的现价。
-    exps = 只拉这些到期日 (开盘确认)。"""
+    成交量和价格来自 Yahoo 的链, OI 来自 OCC; OCC 取不到就抛错, 这个标的今天不算
+    (不退回 Yahoo 的 OI, 它会整个合约停在几天前)。
+    spot=None (只拉期权链的指数 / 宏观标的): 用链自带的标的现价。"""
     frames = []
-    if exps is None:
-        exps = cc.all_expiries()[:int(s["optflow_max_expiries"])]
-    for exp in exps:
+    for exp in cc.all_expiries()[:int(s["optflow_max_expiries"])]:
         ch = cc.chain(exp)
         frames.append((exp, ch.calls, ch.puts))
         if spot is None:
@@ -1765,27 +1781,36 @@ def bigtrade_snapshot(cc: ChainCache, spot: float | None, s: dict,
     if not spot:
         raise ValueError("没有标的现价")
     return bigtrades.snapshot(cc.symbol, frames, float(spot),
-                              datetime.now(ET).date().isoformat(), ET)
+                              datetime.now(ET).date().isoformat(), ET,
+                              fetch_occ_oi(cc.symbol))
 
 
-def fetch_bigtrade_extras(symbols, s: dict, workers: int = 4) -> tuple[dict, list[str]]:
-    """→ ({symbol: 快照}, 取不到的说明)。单个标的失败不影响其他。
-
-    symbols 是 {symbol: [到期日]} 时只拉列出来的到期日。"""
-    exps = symbols if isinstance(symbols, dict) else {}
-    snaps, errs = {}, []
+def _bigtrade_pool(symbols, job, workers: int) -> tuple[dict, dict[str, str]]:
+    """→ ({symbol: job(symbol)}, {取不到的 symbol: 原因})。单个标的失败不影响其他。"""
+    snaps, errs = {}, {}
     if not symbols:
         return snaps, errs
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = {pool.submit(lambda x: bigtrade_snapshot(ChainCache(x), None, s, exps.get(x)),
-                            sym): sym
-                for sym in symbols}
+        futs = {pool.submit(job, sym): sym for sym in symbols}
         for fut in as_completed(futs):
             try:
                 snaps[futs[fut]] = fut.result()
             except Exception as e:
-                errs.append(f"{futs[fut]}({type(e).__name__}: {e})")
+                errs[futs[fut]] = f"{type(e).__name__}: {e}"
     return snaps, errs
+
+
+def fetch_bigtrade_extras(symbols, s: dict, workers: int = 4) -> tuple[dict, dict[str, str]]:
+    return _bigtrade_pool(symbols, lambda x: bigtrade_snapshot(ChainCache(x), None, s), workers)
+
+
+def fetch_bigtrade_oi(symbols, workers: int = 4) -> tuple[dict, dict[str, str]]:
+    return _bigtrade_pool(symbols, fetch_occ_oi, workers)
+
+
+def _print_bigtrade_errs(errs: dict[str, str]) -> None:
+    if errs:
+        print("  bigtrades 取不到: " + ", ".join(f"{k}({v})" for k, v in errs.items()))
 
 
 def load_prev_bigtrade_snap(d: str) -> pd.DataFrame | None:
@@ -1824,17 +1849,15 @@ def bigtrade_section(results, s: dict, d: str, manual: bool,
         extra = [x for x in s["bigtrade_extra"] if x not in {r["symbol"] for r in results}]
         more, errs = fetch_bigtrade_extras(extra, s, workers)
         snaps.update(more)
-        errs += [f"{r['symbol']}({r['bigtrade_error']})" for r in results
-                 if r.get("bigtrade_error")]
-        if errs:
-            print("  bigtrades 取不到: " + ", ".join(errs))
+        errs |= {r["symbol"]: r["bigtrade_error"] for r in results if r.get("bigtrade_error")}
+        _print_bigtrade_errs(errs)
         # 读写各自兜底: 一个坏文件只该少一天确认 / 少记一天, 不能让整段从此不出
         try:
             prev = load_prev_bigtrade_snap(d)
         except Exception as e:
             print(f"  bigtrades 快照读不了: {type(e).__name__}: {e}")
             prev = None
-        res = bigtrades.run(prev, snaps, d, s, NYSE_HOLIDAYS)
+        res = bigtrades.run(prev, snaps, d, s, NYSE_HOLIDAYS, failed=errs)
         if res["rejected"]:
             print(f"  bigtrades: {res['rejected']} 个 OI 跳升对不上昨天的成交量, 没列")
         if not manual:
@@ -1858,19 +1881,20 @@ def bigtrade_open_section(s: dict, d: str, manual: bool, only=None,
         prev = load_prev_bigtrade_snap(d)
         if prev is None or prev.empty:
             return []
-        targets = {}
+        targets = []
         want = bigtrades.prev_trading_day(date.fromisoformat(d), NYSE_HOLIDAYS).isoformat()
         if str(prev["date"].iloc[0]) == want:       # 漏扫过就不用拉了, 反正不能比
-            targets = {k: v for k, v in bigtrades.confirm_targets(prev, s).items()
-                       if only is None or k in only}
+            targets = [x for x in bigtrades.confirm_targets(prev, s)
+                       if only is None or x in only]
             if not targets:
                 return []
-        snaps, errs = fetch_bigtrade_extras(targets, s, workers)
-        if errs:
-            print("  bigtrades 取不到: " + ", ".join(errs))
+        oi, errs = fetch_bigtrade_oi(targets, workers)
+        _print_bigtrade_errs(errs)
+        snaps = {x: bigtrades.with_oi(prev[prev["symbol"] == x], v, d) for x, v in oi.items()}
         if targets and not snaps:
             return []                               # 全取不到: 日志有原因, 尾盘会再确认
-        res = bigtrades.run(prev, snaps, d, s, NYSE_HOLIDAYS, confirm_only=True)
+        res = bigtrades.run(prev, snaps, d, s, NYSE_HOLIDAYS, confirm_only=True,
+                            failed=errs)
         if res["rejected"]:
             print(f"  bigtrades: {res['rejected']} 个 OI 跳升对不上昨天的成交量, 没列")
         if not manual:

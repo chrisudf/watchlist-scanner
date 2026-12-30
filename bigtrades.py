@@ -7,8 +7,12 @@
 1. **当天** (待确认): 成交量远大于昨日 OI, 且金额或张数够大。这时还分不清是新开仓
    还是日内进出。
 2. **下一个交易日** (已确认): OI 是收盘后清算的数, 第二天才看得到。新 OI 比昨天的
-   快照真的多出来, 才算留成了持仓。开盘扫描 (09:45) 先确认一次, 只拉昨天有大成交的
-   到期日; 尾盘再列一次, 开盘时 Yahoo 还没换 OI 的由尾盘补上。
+   快照真的多出来, 才算留成了持仓。开盘扫描 (09:45) 先确认一次; 尾盘再列一次, 开盘时
+   OI 还没更新的由尾盘补上。
+
+OI 来自 OCC (清算公司) 的 Series Search, 不用 Yahoo 的 openInterest: 2026-12-29/30 实测,
+Yahoo 是**逐个合约**漏更新 —— 12/28 开仓的 TLT 2/5 78P, 过了两个交易日还写 42 张, OCC 和
+CBOE 都是 2.5 万张; 28 个标的里和 OCC 对不上的合约占 12%–57%。成交量和价格仍用 Yahoo。
 
 组合单识别: 同一标的同一到期日里, 张数接近 1:2:1 的三条腿 → 疑似蝶式 (两翼可以不等宽);
 接近 1:1 的两条腿 → 疑似价差 / 跨式类。识别出来的同侧结构按**买方**算最大盈亏和
@@ -17,11 +21,11 @@
 数据边界 (写进报告, 别读过头):
 - Yahoo 没有逐笔: 看不到是一笔还是一万笔, 不知道买卖方向, 组合单是按张数比例猜的。
 - 快照在 15:45 拍, 最后半小时的成交没算进去; 这段时间才进场的大单, 当天成交量对不上
-  第二天的 OI 增量, 会被 `OI_VOL_COVER` 挡掉 (挡掉的条数打进日志)。这道闸要挡的是 Yahoo
-  前一天把某个合约的 OI 误填成 0、第二天恢复时的假跳升。
+  第二天的 OI 增量, 会被 `OI_VOL_COVER` 挡掉 (挡掉的条数打进日志)。这道闸挡的是不靠
+  成交得来的 OI 变化 (合约调整、数据源补录)。
 - 只和**上一个交易日**的快照比。中间漏扫一天 (提前收盘日 15:45 不跑) 时, OI 变化
   对不上单日成交量, 那天不出确认表, 直接写明原因。
-- 期货期权 (国债 / ES / NQ) 不在 Yahoo 的链上, 这里看不到; TLT 只能算近似。
+- 期货期权 (国债 / ES / NQ) 不在这两个源里, 这里看不到; TLT 只能算近似。
 
 本模块不联网、不读写文件: 函数吃 DataFrame, 读写和 manual 闸在 scanner.py。
 """
@@ -40,7 +44,7 @@ LOG_COLS = ["date", "kind", "symbol", "contract", "exp", "strike", "side",
             "contracts", "oi_before", "price", "premium", "spot", "combo"]
 
 OI_VOL_COVER = 0.5      # 快照里的成交量至少要有 OI 增量的这么多, 否则不认
-STALE_OI = 0.9          # 昨天有成交的合约里 OI 没变的占比到这里 = Yahoo 还没更新 OI
+STALE_OI = 0.9          # 昨天有成交的合约里 OI 没变的占比到这里 = 今天的 OI 还没出
 DEEP_ITM = 0.10         # 实值超过 10% 单独标注: 多半是融资 / 股息 / 提前行权套利
 FLY_TOL = 0.05          # 1:2:1 的张数误差
 PAIR_TOL = 0.03         # 1:1 的张数误差 (两条腿更容易碰巧相等, 收紧)
@@ -53,18 +57,53 @@ def prev_trading_day(d: date, holidays=frozenset()) -> date:
     return d
 
 
-def snapshot(symbol: str, frames, spot: float, scan_day: str, tz) -> pd.DataFrame:
+def occ_symbol(symbol: str) -> str:
+    """Yahoo 代码 → OCC 代码 (^SPX → SPX, BRK-B → BRKB)。"""
+    return symbol.lstrip("^").replace("-", "").replace(".", "")
+
+
+def parse_occ(text: str) -> dict[str, int]:
+    """OCC Series Search 的文本 → {OCC 合约代码: OI}, 代码格式和 Yahoo 的一致。
+
+    每行一个行权价, 制表符分隔: 代码, 空, 年, 月, 日, 行权价整数, 小数, C/P, Call OI, Put OI。
+    代码不存在时 OCC 也回 200 (正文是一句说明), 这里按没有数据抛错, 不能当成 OI 全是 0。"""
+    out = {}
+    for line in text.splitlines():
+        p = [x.strip() for x in line.split("\t")]
+        if len(p) < 10 or not p[2].isdigit():
+            continue
+        root = f"{p[0]}{p[2][2:]}{p[3]:0>2}{p[4]:0>2}"
+        strike = f"{int(p[5].replace(',', '')):05d}{p[6]:0<3}"
+        for side, oi in (("C", p[8]), ("P", p[9])):
+            out[f"{root}{side}{strike}"] = int(oi.replace(",", "") or 0)
+    if not out:
+        raise ValueError("OCC 没有数据: " + " ".join(text.split())[:80])
+    return out
+
+
+def with_oi(prev: pd.DataFrame, oi: dict[str, int], today: str) -> pd.DataFrame:
+    """开盘确认用: 昨天的快照换上今天的 OI。确认只需要 OI, 不用再拉一遍期权链;
+    现价沿用昨天尾盘的。"""
+    return prev.assign(date=today, volume=0.0,
+                       oi=[float(oi.get(c, 0)) for c in prev["contract"]])
+
+
+def snapshot(symbol: str, frames, spot: float, scan_day: str, tz,
+             oi_by_contract: dict[str, int] | None = None) -> pd.DataFrame:
     """frames: [(exp, calls_df, puts_df), ...] → 每个合约一行。
 
     volume 只认 scan_day 当天的成交: 当天没成交的合约, Yahoo 照样带着它最后成交
-    那天的 volume (见 optflow.py), 记 0。没有 lastTradeDate 的行 (测试) 视为当天。"""
+    那天的 volume (见 optflow.py), 记 0。没有 lastTradeDate 的行 (测试) 视为当天。
+    oi_by_contract = OCC 的 OI; 里面没有的合约记 0 (当天新挂的, 或 Yahoo 残留的旧合约)。"""
     rows = []
     for exp, calls, puts in frames:
         for df, side in ((calls, "C"), (puts, "P")):
             if df is None or len(df) == 0:
                 continue
             for row in df.to_dict("records"):
-                strike, oi = _num(row.get("strike")), _num(row.get("openInterest"))
+                strike = _num(row.get("strike"))
+                oi = (_num(row.get("openInterest")) if oi_by_contract is None
+                      else float(oi_by_contract.get(row.get("contractSymbol"), 0)))
                 td = _trade_day(row.get("lastTradeDate"), tz)
                 vol = _num(row.get("volume")) if td in (None, scan_day) else 0.0
                 if vol <= 0 and oi <= 0:
@@ -76,7 +115,7 @@ def snapshot(symbol: str, frames, spot: float, scan_day: str, tz) -> pd.DataFram
 
 
 def oi_usable(snap: pd.DataFrame) -> bool:
-    """有成交的合约里过半数 OI=0 = Yahoo 盘后把 OI 清零了。
+    """有成交的合约里过半数 OI=0 = 这个标的的 OI 不可用。
 
     按合约**个数**算, 不像 optflow 按张数: 新挂的行权价原 OI 就是 0, 一笔大单
     砸在上面会占掉全天大半张数 —— 按张数会把正要找的那种单子连整个标的一起跳过。"""
@@ -229,23 +268,25 @@ def pick(legs: pd.DataFrame, s: dict) -> tuple[pd.DataFrame, list[dict]]:
     return df.sort_values(["deep", "premium"], ascending=[True, False]), combos
 
 
-def confirm_targets(prev: pd.DataFrame, s: dict) -> dict[str, list[str]]:
-    """开盘确认要拉的 {symbol: [到期日]}: 只有昨天成交量够撑起一笔大单的合约才可能
-    被确认 (见 OI_VOL_COVER), 其余到期日不用拉。"""
+def confirm_targets(prev: pd.DataFrame, s: dict) -> list[str]:
+    """开盘确认要查 OI 的标的: 只有昨天成交量够撑起一笔大单的合约才可能被确认
+    (见 OI_VOL_COVER), 一个都没有的标的不用查。"""
     days = [(date.fromisoformat(e) - date.fromisoformat(d)).days
             for e, d in zip(prev["exp"], prev["date"])]
     hit = prev[(prev["volume"] >= OI_VOL_COVER * s["bigtrade_min_contracts"])
                & (pd.Series(days, index=prev.index) >= s["bigtrade_min_dte"])]
-    return {sym: sorted(set(g["exp"])) for sym, g in hit.groupby("symbol", sort=False)}
+    return list(dict.fromkeys(hit["symbol"]))
 
 
 def run(prev: pd.DataFrame | None, snaps: dict[str, pd.DataFrame], today: str,
-        s: dict, holidays=frozenset(), confirm_only: bool = False) -> dict:
+        s: dict, holidays=frozenset(), confirm_only: bool = False,
+        failed=()) -> dict:
     """snaps: {symbol: 今天的快照}。→ 报告和流水要的全部东西。
 
-    confirm_only = 开盘确认: 当天才成交了一刻钟, 不找新的大单。"""
+    confirm_only = 开盘确认: 当天才成交了一刻钟, 不找新的大单。
+    failed = 数据没取到的标的, 报告里点名, 免得读成"没有大单"。"""
     out = {"today": today, "prev_day": None, "why_no_confirm": None, "rejected": 0,
-           "stale": [], "bad_oi": [], "confirmed": None, "pending": None,
+           "stale": [], "bad_oi": [], "failed": sorted(failed), "confirmed": None, "pending": None,
            "confirmed_combos": [], "pending_combos": []}
     good = {}
     if not confirm_only:
@@ -277,7 +318,7 @@ def run(prev: pd.DataFrame | None, snaps: dict[str, pd.DataFrame], today: str,
     if parts:
         out["confirmed"], out["confirmed_combos"] = pick(pd.concat(parts), s)
     else:
-        out["why_no_confirm"] = "今天的 OI 还没更新 (Yahoo 开盘后才换成新的), 没法确认"
+        out["why_no_confirm"] = "今天的 OI 还没更新, 没法确认"
     return out
 
 
@@ -365,8 +406,10 @@ def open_block(res: dict, s: dict) -> list[str]:
     lines += _confirmed_lines(res, int(s["bigtrade_max_rows"]))
     if res["stale"] and not res["why_no_confirm"]:
         lines.append(f"> OI 还没更新, 等尾盘再确认: {'、'.join(map(_name, res['stale']))}。")
+    if res["failed"]:
+        lines.append(f"> OI 没取到, 等尾盘再确认: {'、'.join(map(_name, res['failed']))}。")
     lines += ["> 新增 OI = 昨天的成交真的留成了持仓。不知道买卖方向, 大单也常常是对冲, "
-              "不是买卖信号。尾盘报告会再列一次。", ""]
+              "不是买卖信号。距现价按昨天尾盘算。尾盘报告会再列一次。", ""]
     return lines
 
 
@@ -375,13 +418,16 @@ def block(res: dict, s: dict, manual_note: str | None = None) -> list[str]:
     pend = res["pending"]
     lines = ["## 期权大单 (逐合约)", ""] + _confirmed_lines(res, n)
     lines += ["**今天的大单 — 待下一个交易日用 OI 确认**", ""]
-    if pend is None or pend.empty:
+    if pend is None:
+        lines += ["数据没取到, 今天没算成。", ""]
+    elif pend.empty:
         lines += ["没有。", ""]
     else:
         lines += _table(pend, "成交量", "昨日 OI", n) + [""]
         if res["pending_combos"]:
             lines += [combo_line(c) for c in res["pending_combos"][:n]] + [""]
-    for key, why in (("bad_oi", "没有当天成交或 OI 不可用, 没算"),
+    for key, why in (("failed", "期权链或 OI 没取到, 没算"),
+                     ("bad_oi", "没有当天成交或 OI 不可用, 没算"),
                      ("stale", "OI 还没更新, 没法确认")):
         if res[key]:
             lines.append(f"> {why}: {'、'.join(map(_name, res[key]))}。")
