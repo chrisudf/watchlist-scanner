@@ -21,8 +21,8 @@ CBOE 都是 2.5 万张; 28 个标的里和 OCC 对不上的合约占 12%–57%�
 数据边界 (写进报告, 别读过头):
 - Yahoo 没有逐笔: 看不到是一笔还是一万笔, 不知道买卖方向, 组合单是按张数比例猜的。
 - 快照在 15:45 拍, 最后半小时的成交没算进去; 这段时间才进场的大单, 当天成交量对不上
-  第二天的 OI 增量, 会被 `OI_VOL_COVER` 挡掉 (挡掉的条数打进日志)。这道闸挡的是不靠
-  成交得来的 OI 变化 (合约调整、数据源补录)。
+  第二天的 OI 增量, 过不了 `OI_VOL_COVER`, 不算"已确认", 单独列成一行 (`late`):
+  分不清是收盘前后才成交, 还是不靠成交的 OI 变化 (合约调整、数据源补录)。
 - 只和**上一个交易日**的快照比。中间漏扫一天 (提前收盘日 15:45 不跑) 时, OI 变化
   对不上单日成交量, 那天不出确认表, 直接写明原因。
 - 期货期权 (国债 / ES / NQ) 不在这两个源里, 这里看不到; TLT 只能算近似。
@@ -160,8 +160,8 @@ def candidates(snap: pd.DataFrame, today: str, s: dict) -> pd.DataFrame:
 
 
 def confirmed(prev: pd.DataFrame, snap: pd.DataFrame, today: str,
-              s: dict) -> tuple[pd.DataFrame | None, int]:
-    """昨天的快照 vs 今天的 OI → (留成持仓的合约, 被成交量闸挡掉的条数)。
+              s: dict) -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
+    """昨天的快照 vs 今天的 OI → (留成持仓的合约, OI 够大但快照里成交不够的合约)。
 
     第一项 None = 这个标的今天的 OI 还没更新或被清零, 没法确认。"""
     prev = prev[prev["exp"].isin(set(snap["exp"]))]      # 开盘确认只拉了部分到期日
@@ -169,14 +169,14 @@ def confirmed(prev: pd.DataFrame, snap: pd.DataFrame, today: str,
     m["oi_now"] = m["oi_now"].fillna(0.0)               # 快照不存成交和 OI 都是 0 的合约
     traded = m[m["volume"] > 0]
     if len(traded) == 0 or (traded["oi_now"] == traded["oi"]).mean() >= STALE_OI:
-        return None, 0
+        return None, None
     had = traded[traded["oi"] > 0]
     if len(had) and (had["oi_now"] <= 0).mean() > 0.5:
-        return None, 0                                   # 今天的 OI 被清零了, 同样没法比
+        return None, None                                # 今天的 OI 被清零了, 同样没法比
     m = m.assign(size=m["oi_now"] - m["oi"], before=m["oi"], spot=snap["spot"].iloc[0])
     df = _legs(_shape(m, today), s["bigtrade_oi_jump"], s)
     ok = df["volume"] >= OI_VOL_COVER * df["size"]
-    return df[ok], int((~ok & _big(df, s)).sum())
+    return df[ok], df[~ok & _big(df, s)]
 
 
 # --------------------------------------------------------------------------
@@ -285,7 +285,7 @@ def run(prev: pd.DataFrame | None, snaps: dict[str, pd.DataFrame], today: str,
 
     confirm_only = 开盘确认: 当天才成交了一刻钟, 不找新的大单。
     failed = 数据没取到的标的, 报告里点名, 免得读成"没有大单"。"""
-    out = {"today": today, "prev_day": None, "why_no_confirm": None, "rejected": 0,
+    out = {"today": today, "prev_day": None, "why_no_confirm": None, "late": None,
            "stale": [], "bad_oi": [], "failed": sorted(failed), "confirmed": None, "pending": None,
            "confirmed_combos": [], "pending_combos": []}
     good = {}
@@ -304,19 +304,20 @@ def run(prev: pd.DataFrame | None, snaps: dict[str, pd.DataFrame], today: str,
                                  "(中间漏扫), OI 变化对不上单日成交, 今天不确认")
         return out
     out["prev_day"] = have
-    parts = []
+    parts, late = [], []
     for sym, snap in snaps.items():
         p = prev[prev["symbol"] == sym]
         if snap.empty or p.empty or not oi_usable(p):
             continue
-        df, rej = confirmed(p, snap, today, s)
-        out["rejected"] += rej
+        df, unseen = confirmed(p, snap, today, s)
         if df is None:
             out["stale"].append(sym)
         else:
             parts.append(df)
+            late.append(unseen)
     if parts:
         out["confirmed"], out["confirmed_combos"] = pick(pd.concat(parts), s)
+        out["late"] = pd.concat(late).sort_values("premium", ascending=False)
     else:
         out["why_no_confirm"] = "今天的 OI 还没更新, 没法确认"
     return out
@@ -385,6 +386,18 @@ def combo_line(c: dict) -> str:
     return text
 
 
+def _late_line(df: pd.DataFrame | None, n: int) -> list[str]:
+    """OI 大增、但尾盘快照里没看到足够成交的合约。深度实值的照例不列。"""
+    if df is None or df["deep"].all():
+        return []
+    df = df[~df["deep"]]
+    items = [f"{_name(r['symbol'])} {r['exp']} {r['strike']:g}{r['side']} +{r['size']:,.0f} 张"
+             f" (快照里成交 {r['volume']:,.0f})" for r in df.head(n).to_dict("records")]
+    more = f"; 另有 {len(df) - n} 个" if len(df) > n else ""
+    return [f"> OI 大增, 但昨天尾盘快照里没看到足够成交 (多半是拍快照之后才成交, 也可能是合约调整): "
+            f"{'; '.join(items)}{more}。", ""]
+
+
 def _confirmed_lines(res: dict, n: int) -> list[str]:
     conf, lines = res["confirmed"], []
     if res["why_no_confirm"]:
@@ -397,6 +410,7 @@ def _confirmed_lines(res: dict, n: int) -> list[str]:
             lines += _table(conf, "新增持仓", "原 OI", n) + [""]
             if res["confirmed_combos"]:
                 lines += [combo_line(c) for c in res["confirmed_combos"][:n]] + [""]
+        lines += _late_line(res["late"], n)
     return lines
 
 

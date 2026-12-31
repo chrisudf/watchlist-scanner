@@ -12304,7 +12304,24 @@ class TestBigTrades(unittest.TestCase):
         day1 = _bt_snap([(110, "C", 0, 2.0, 50000)] + _bt_noise(BT_D1), BT_D1)
         res = bt_.run(day0, {"XYZ": day1}, BT_D1, self.S)
         self.assertTrue(res["confirmed"].empty)
-        self.assertEqual(res["rejected"], 1)
+        self.assertEqual(list(res["late"]["strike"]), [110])
+        for text in ("\n".join(bt_.block(res, self.S)), "\n".join(bt_.open_block(res, self.S))):
+            self.assertIn("110C +50,000 张 (快照里成交 10)", text)
+
+    def test_late_line_only_for_big_and_not_deep(self):
+        rows = [(110, "C", 10, 2.0, 0), (111, "C", 10, 1.0, 0), (50, "C", 10, 60.0, 0)]
+        day0 = _bt_snap(rows + _bt_noise(BT_D0))
+        now = [(110, "C", 0, 2.0, 50000),       # 列
+               (111, "C", 0, 1.0, 6000),        # 金额张数都不够
+               (50, "C", 0, 60.0, 9000)]        # 深度实值
+        res = bt_.run(day0, {"XYZ": _bt_snap(now + _bt_noise(BT_D1), BT_D1)}, BT_D1, self.S)
+        line, = [x for x in bt_.block(res, self.S) if "没看到足够成交" in x]
+        self.assertIn("110C", line)
+        self.assertNotIn("111C", line)
+        self.assertNotIn(" 50C", line)
+        res["late"] = res["late"][res["late"]["deep"]]      # 只剩深度实值: 整行不出
+        self.assertNotIn("没看到足够成交", "\n".join(bt_.block(res, self.S)))
+        self.assertTrue(bt_.log_rows(res).empty)            # 不进流水
 
     def test_no_confirm_when_oi_stale_or_day_missing(self):
         day0 = _bt_snap(_bt_noise(BT_D0))

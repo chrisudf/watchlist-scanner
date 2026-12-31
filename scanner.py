@@ -1858,8 +1858,6 @@ def bigtrade_section(results, s: dict, d: str, manual: bool,
             print(f"  bigtrades 快照读不了: {type(e).__name__}: {e}")
             prev = None
         res = bigtrades.run(prev, snaps, d, s, NYSE_HOLIDAYS, failed=errs)
-        if res["rejected"]:
-            print(f"  bigtrades: {res['rejected']} 个 OI 跳升对不上昨天的成交量, 没列")
         if not manual:
             try:
                 save_bigtrades(snaps, res, d)
@@ -1895,8 +1893,6 @@ def bigtrade_open_section(s: dict, d: str, manual: bool, only=None,
             return []                               # 全取不到: 日志有原因, 尾盘会再确认
         res = bigtrades.run(prev, snaps, d, s, NYSE_HOLIDAYS, confirm_only=True,
                             failed=errs)
-        if res["rejected"]:
-            print(f"  bigtrades: {res['rejected']} 个 OI 跳升对不上昨天的成交量, 没列")
         if not manual:
             try:
                 save_bigtrades({}, res, d)
