@@ -5,11 +5,14 @@ Run:  .venv/bin/python test_signals.py
 No network access needed — everything here is synthetic data.
 """
 
+import base64
 import io
 import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -12199,6 +12202,7 @@ class TestRiskLights(unittest.TestCase):
 # --------------------------------------------------------------------------
 
 import bigtrades as bt_
+import tradeflow as tf_
 
 BT_EXP = "2027-01-22"
 BT_D0, BT_D1 = "2026-12-22", "2026-12-23"
@@ -12374,6 +12378,290 @@ class TestBigTrades(unittest.TestCase):
         res = bt_.run(None, {"XYZ": _bt_snap([(110, "C", 90000, 5.0, 0)] + _bt_noise(BT_D0))},
                       BT_D0, self.S)
         self.assertEqual(list(res["pending"]["strike"]), [110])
+
+
+
+def _ev(option, side, size, price, bid, ask, t="10:47:20", day="2026-12-30", spot=733.6, dte=169):
+    ts = datetime.fromisoformat(f"{day}T{t}").replace(tzinfo=sc.ET).timestamp()
+    return {"option": option, "ticker_type": side, "volume": str(size), "price": str(price),
+            "bid_price": str(bid), "ask_price": str(ask), "underlying_price": str(spot),
+            "dte": dte, "fill_timestamp": int(ts * 1e6)}
+
+
+class TestTradeFlow(unittest.TestCase):
+    """tradeflow.py: 大单的方向、配对、开平仓和 AI 解读 (不联网)"""
+    S = sc.SETTINGS_DEFAULTS
+    DAY = "2026-12-30"
+    ROLL = [("US.SPY270617P670000", "BUY", 119520, 12.72, 12.66, 12.73),
+            ("US.SPY270319P700000", "SELL", 119520, 9.36, 9.36, 9.42)]
+
+    def rows(self, evs, symbol="SPY"):
+        return tf_.parse([_ev(*e) for e in evs], symbol, self.DAY, sc.ET)
+
+    def one(self, evs, before=None, after=None):
+        p = tf_.packages(self.rows(evs))
+        if before is not None:
+            tf_.mark_effect(p, lambda x: before.get(x["contract"]),
+                            lambda x: after.get(x["contract"]))
+        self.assertEqual(len(p), 1)
+        return p[0]
+
+    def test_codes(self):
+        self.assertEqual(tf_.contract_code("US.SPY270617P670000"), "SPY270617P00670000")
+        self.assertEqual(tf_.contract_code("US.HYG270115P75500"), "HYG270115P00075500")
+        self.assertIsNone(tf_.contract_code("HK.00700"))
+        self.assertEqual(tf_.moomoo_code("^SPX"), ("US_INDEX", "US..SPX"))
+        self.assertEqual(tf_.moomoo_code("BRK-B"), ("US_SECURITY", "US.BRK.B"))
+
+    def test_aggressor_needs_label_and_price_to_agree(self):
+        self.assertEqual(tf_.aggressor("BUY", 12.72, 12.66, 12.73), 1)
+        self.assertEqual(tf_.aggressor("SELL", 9.36, 9.36, 9.42), -1)
+        self.assertEqual(tf_.aggressor("SELL", 7.96, 7.88, 8.05), 0)     # 中间价, 标签不可信
+        self.assertEqual(tf_.aggressor("BUY", 9.36, 9.36, 9.42), 0)      # 标签和价格相反
+        self.assertEqual(tf_.aggressor("BUY", 1.0, 0, 1.0), 0)           # 没有买价
+
+    def test_parse_keeps_only_that_day(self):
+        ev = [_ev(*self.ROLL[0]), _ev(*self.ROLL[0], day="2026-12-29"), {"option": "x"}]
+        r, = tf_.parse(ev, "SPY", self.DAY, sc.ET)
+        self.assertEqual((r["exp"], r["cp"], r["strike"]), ("2027-06-17", "P", 670.0))
+
+    def test_roll(self):
+        a, b = "SPY270617P00670000", "SPY270319P00700000"
+        p = self.one(self.ROLL, {a: 10764, b: 155736}, {a: 130320, b: 37473})
+        self.assertEqual(tf_.structure(p), "移仓")
+        self.assertEqual({x["contract"]: x["effect"] for x in p["legs"]}, {a: "开仓", b: "平仓"})
+        self.assertAlmostEqual(p["net"] / 1e6, 40.16, places=1)
+        text = "\n".join(tf_.lines([p], self.DAY))
+        self.assertIn("**SPY** 10:47 移仓, 119,520 组", text)
+        self.assertIn("净付 $40.2M", text)
+        # 两条腿都是买: 平空头 + 新买, 不是移仓
+        both = [self.ROLL[0], ("US.SPY270319P700000", "BUY", 119520, 9.42, 9.36, 9.42)]
+        p = self.one(both, {a: 10764, b: 155736}, {a: 130320, b: 37473})
+        self.assertEqual(tf_.structure(p), "一条腿平仓、一条腿开仓")
+
+    def test_effect_unknown_without_both_sides(self):
+        p = self.one(self.ROLL, {}, {"SPY270617P00670000": 130320})
+        self.assertEqual([x["effect"] for x in p["legs"]], ["", ""])
+        self.assertIn("要等下一个交易日的 OI", "\n".join(tf_.lines([p], self.DAY)))
+
+    def test_structures(self):
+        def name(*legs):
+            evs = [(f"US.SPY270129{k}000", s, q, 5.0 if s == "SELL" else 5.1, 5.0, 5.1)
+                   for k, s, q in legs]
+            return tf_.structure(self.one(evs))
+        n = 10000
+        self.assertEqual(name(("P655", "BUY", n), ("C695", "SELL", n)), "领口 / 偏空风险反转")
+        self.assertEqual(name(("P655", "SELL", n), ("C695", "BUY", n)), "偏多风险反转")
+        self.assertEqual(name(("P655", "BUY", n), ("C695", "BUY", n)), "买宽跨式")
+        self.assertEqual(name(("P800", "BUY", n), ("C700", "BUY", n)),
+                         "两腿都实值的宽跨 (多半是融资或套利)")
+        self.assertEqual(name(("C700", "BUY", n), ("C720", "SELL", n)), "看涨 call 价差")
+        self.assertEqual(name(("P700", "SELL", n), ("P720", "BUY", n)), "看跌 put 价差")
+        self.assertEqual(name(("C700", "BUY", n), ("C710", "SELL", 2 * n), ("C720", "BUY", n)),
+                         "买蝶式")
+        self.assertEqual(name(("P578", "SELL", n), ("P685", "BUY", n), ("C758", "SELL", n)),
+                         "put 价差 + 卖 call (领口)")
+        self.assertEqual(name(("P700", "SELL", n), ("P720", "BUY", 2 * n)), "1:2 比例组合")
+
+    def test_uneven_roll_in_the_same_second(self):
+        # 2026-12-31 12:45:17 QQQ: 卖 3 月 670P、买 6 月 620P (分两笔), 张数 1 : 1.37
+        evs = [("US.QQQ270319P670000", "SELL", 155300, 30.56, 30.55, 30.80),
+               ("US.QQQ270617P620000", "BUY", 99200, 25.07, 24.88, 25.09),
+               ("US.QQQ270617P620000", "BUY", 112800, 25.08, 24.88, 25.09)]
+        p = self.one(evs)
+        self.assertEqual(tf_.structure(p), "日历 / 对角价差, 也可能是移仓 (张数不等)")
+        text = "\n".join(tf_.lines([p], self.DAY))
+        self.assertIn("卖 2027-03-19 670P 155,300 张 @30.56 + 买 2027-06-17 620P 212,000 张", text)
+        self.assertNotIn(" 组: ", text)
+        a, b = "QQQ270319P00670000", "QQQ270617P00620000"
+        p = self.one(evs, {a: 173251, b: 16541}, {a: 20000, b: 228000})
+        self.assertEqual(tf_.structure(p), "移仓 (张数不等)")
+        # 同方向、相差太多、太小的不硬配
+        for size, side in ((155300, "BUY"), (40000, "SELL"), (4000, "SELL")):
+            px = (30.79 if side == "BUY" else 30.56)
+            r = self.rows([("US.QQQ270319P670000", side, size, px, 30.55, 30.80), *evs[1:]])
+            self.assertEqual(len(tf_.packages(r)), 2, (size, side))
+
+    def test_index_am_pm_series_are_told_apart(self):
+        p, = tf_.packages(self.rows([
+            ("US.SPXW270521P7050000", "SELL", 3700, 199.38, 199.3, 200.7),
+            ("US.SPX270521P7050000", "BUY", 3700, 199.83, 199, 200.1)], "^SPX"))
+        self.assertEqual(tf_.structure(p), "SPX / SPXW 互换 (只差上午还是下午结算)")
+        self.assertIn("卖 SPXW 2027-05-21 7050P", "\n".join(tf_.lines([p], self.DAY)))
+
+    def test_other_trades_in_the_same_second_are_shown(self):
+        p = max(tf_.packages(self.rows([
+            ("US.SPX270219C7380000", "SELL", 5675, 105, 105, 109.7),
+            ("US.SPX270219C7465000", "SELL", 5675, 67.5, 67.5, 71.1),
+            ("US.SPX270115C7500000", "BUY", 3405, 6.9, 6.6, 7),
+            ("US.SPX270115C7600000", "BUY", 500, 1.6, 1.4, 1.65)], "^SPX")),
+            key=lambda x: x["gross"])
+        text = "\n".join(tf_.lines([p], self.DAY))
+        self.assertIn("同一秒还有: 买 SPX 2027-01-15 7500C 3,405 张 @6.90", text)
+        self.assertNotIn("7600C", text)                  # 太小的不列
+        self.assertEqual(len(tf_.facts([p])[0]["same_second_other_trades"]), 1)
+
+    def test_closing_is_named_by_the_old_position(self):
+        a, b = "SPY270108C00750000", "SPY270108C00765000"
+        p = self.one([("US.SPY270108C750000", "SELL", 27890, 2.40, 2.40, 2.45),
+                      ("US.SPY270108C765000", "BUY", 27890, 0.30, 0.29, 0.30)],
+                     {a: 50000, b: 50000}, {a: 20000, b: 21000})
+        self.assertEqual(tf_.structure(p), "平掉原来的看涨 call 价差")
+
+    def test_unrelated_sizes_and_split_prints(self):
+        evs = [("US.SPY270129P655000", "BUY", 6000, 5.1, 5.0, 5.1),
+               ("US.SPY270129P655000", "BUY", 4000, 5.1, 5.0, 5.1),     # 同一条腿分两笔
+               ("US.SPY270129C695000", "SELL", 10000, 5.0, 5.0, 5.1),
+               ("US.SPY270129C720000", "BUY", 3100, 1.1, 1.0, 1.1)]     # 张数不搭: 单独一组
+        p = tf_.packages(self.rows(evs))
+        self.assertEqual(sorted((len(x["legs"]), x["units"]) for x in p), [(1, 3100), (2, 10000)])
+
+    def test_repeated_package_is_merged(self):
+        evs = [(*e, t) for t in ("10:00:00", "11:00:00") for e in self.ROLL]
+        p = self.one(evs)
+        self.assertEqual((p["units"], p["times"]), (239040, 2))
+        self.assertIn("当天做了 2 次", "\n".join(tf_.lines([p], self.DAY)))
+
+    def test_select(self):
+        small = ("US.SPY270129P655000", "BUY", 3000, 5.1, 5.0, 5.1)
+        deep = ("US.SPY270129P900000", "BUY", 9000, 170, 160, 170)
+        blind = ("US.SPY270129P655000", "SELL", 30000, 5.05, 5.0, 5.1)
+        self.assertEqual(tf_.select(tf_.packages(self.rows([blind])), self.S), [])
+        self.assertEqual(tf_.select(tf_.packages(self.rows([small])), self.S), [])
+        self.assertEqual(tf_.select(tf_.packages(self.rows([deep])), self.S), [])
+        self.assertEqual(len(tf_.select(tf_.packages(self.rows(self.ROLL)), self.S)), 1)
+
+    def test_flow_label(self):
+        r = self.rows(self.ROLL)
+        c = "SPY270617P00670000"
+        self.assertEqual(tf_.flow_label(r, c, 120739), "偏主动买")
+        self.assertEqual(tf_.flow_label(r, c, 400000), "")          # 大单只占一小半, 不代表全天
+        self.assertEqual(tf_.flow_label(r, "SPY270319P00700000", 119520), "偏主动卖")
+
+    def test_notes_are_checked(self):
+        pk = [self.one(self.ROLL)] * 5
+
+        def reply(*rows):
+            return json.dumps({"notes": [dict(zip(("id", "use", "alt", "confidence"), r))
+                                         for r in rows]})
+        got = tf_.parse_notes(reply(
+            ("g1", "把保护换到更远的到期日", "单纯调整仓位", "中"),
+            ("g2", "花了 40 万", "别的", "中"),                # 有数字
+            ("g3", "可考虑加仓", "别的", "高"),                # 买卖建议
+            ("g4", "对冲", "", "低"),                          # 缺一半
+            ("g9", "对冲", "别的", "低")), pk)                 # 没有这一组
+        self.assertEqual(list(got), [0])
+        for bad in ("买入该合约", "买了十张", "涨两倍", "三个月后到期", "百分之几"):
+            self.assertEqual(tf_.parse_notes(reply(("g1", bad, "别的", "中")), pk), {}, bad)
+        for good in ("买入下方 put、卖出上方 call, 像是保护持仓", "这是策略的一环, 另一种说法也成立"):
+            self.assertEqual(len(tf_.parse_notes(reply(("g1", good, "别的", "中")), pk)), 1, good)
+        with self.assertRaises(ValueError):
+            tf_.parse_notes("不是 JSON", pk)
+        text = "\n".join(tf_.lines(pk[:1], self.DAY, {0: {
+            "use": "<b>换保护</b>", "alt": "a|b", "confidence": "中"}}))
+        self.assertIn("AI 推测 (把握中): b换保护/b。另一种可能: ab。", text)
+        self.assertIn("只供参考", text)
+
+    def test_facts_have_no_holdings_and_mark_unknown(self):
+        p = self.one([("US.SPY270617P670000", "SELL", 10000, 12.70, 12.66, 12.73)])
+        f, = tf_.facts([p])
+        self.assertEqual(f["legs"][0]["side"], "不明")
+        self.assertIsNone(f["net_premium_usd"])
+
+    def run_flow(self, env, get=None, post=None):
+        prev = _bt_snap([(670, "P", 120739, 12.7, 10764)], self.DAY, spot=733.6,
+                        exp="2027-06-17")
+        prev = prev.assign(symbol="SPY", contract="SPY270617P00670000")
+        row = bt_._shape(prev.assign(size=119556.0, before=prev["oi"]),
+                         "2026-12-31").assign(combo="")
+        res = {"prev_day": self.DAY, "confirmed": row, "late": None, "pending": None}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env), \
+                mock.patch.object(sc, "moomoo_get", get or mock.Mock(side_effect=AssertionError)), \
+                mock.patch.object(sc.fulltext, "_post", post or mock.Mock(side_effect=AssertionError)), \
+                mock.patch.object(sc, "BIGTRADE_NOTES", Path(tmp) / "n.json"):
+            for _ in range(2):
+                sc.add_trade_flow(res, prev, lambda x: 130320.0, "2026-12-31", self.S, False)
+        return res
+
+    KEYS = {"SCAN_MOOMOO_APP_KEY": "k", "SCAN_MOOMOO_KEY_FILE": "f",
+            "SCAN_BIGTRADE_LLM_API_KEY": ""}
+
+    def test_scanner_without_key_changes_nothing(self):
+        res = self.run_flow({"SCAN_MOOMOO_APP_KEY": "", "SCAN_MOOMOO_KEY_FILE": ""})
+        self.assertNotIn("flow_prev", res)
+
+    def test_scanner_adds_flow_and_asks_model_once(self):
+        get = mock.Mock(return_value={"data": {"events": [_ev(*e) for e in self.ROLL]},
+                                      "pagination": {"completed": True}})
+        post = mock.Mock(return_value={"choices": [{"message": {"content": json.dumps({"notes": [
+            {"id": "g1", "use": "把保护往后移", "alt": "调整仓位", "confidence": "中"}]})}}]})
+        res = self.run_flow({**self.KEYS, "SCAN_BIGTRADE_LLM_API_KEY": "x"}, get, post)
+        self.assertEqual(list(res["confirmed"]["flow"]), ["偏主动买"])
+        text = "\n".join(res["flow_prev"])
+        self.assertIn("670P @12.72 (开仓)", text)
+        self.assertIn("700P @9.36 +", text)             # 3 月那个到期日没拉过: 不判断开平
+        self.assertIn("把保护往后移", text)
+        self.assertIn("也可能是移仓", text)
+        full = {"why_no_confirm": None, "stale": [], "failed": [], "confirmed_combos": [], **res}
+        self.assertIn("没标买卖方向的就是不知道", "\n".join(bt_.open_block(full, self.S)))
+        self.assertIn("| 偏主动买 |", "\n".join(bt_.open_block(full, self.S)))
+        self.assertEqual(post.call_count, 1)            # 第二次用缓存
+
+    def test_rejected_note_is_not_asked_again(self):
+        get = mock.Mock(return_value={"data": {"events": [_ev(*e) for e in self.ROLL]},
+                                      "pagination": {"completed": True}})
+        post = mock.Mock(return_value={"choices": [{"message": {"content": json.dumps({"notes": [
+            {"id": "g1", "use": "建议买入", "alt": "别的", "confidence": "高"}]})}}]})
+        res = self.run_flow({**self.KEYS, "SCAN_BIGTRADE_LLM_API_KEY": "x"}, get, post)
+        self.assertEqual(post.call_count, 1)
+        self.assertNotIn("AI 推测", "\n".join(res["flow_prev"]))
+
+    def test_legs_keep_their_own_size(self):
+        p = self.one([("US.SPY270129P655000", "BUY", 10000, 5.1, 5.0, 5.1),
+                      ("US.SPY270129C695000", "SELL", 10400, 5.0, 5.0, 5.1)])
+        self.assertEqual(p["units"], 10000)
+        self.assertEqual([(x["size"], round(x["price"], 2)) for x in p["legs"]],
+                         [(10000, 5.1), (10400, 5.0)])
+
+    def test_scanner_flow_errors_do_not_break_report(self):
+        res = self.run_flow(self.KEYS, mock.Mock(side_effect=OSError("x")))
+        self.assertEqual(res["flow_prev"], [])
+        get = mock.Mock(return_value={"data": {"events": [_ev(*e) for e in self.ROLL]},
+                                      "pagination": {"completed": True}})
+        res = self.run_flow({**self.KEYS, "SCAN_BIGTRADE_LLM_API_KEY": "x"}, get,
+                            mock.Mock(side_effect=OSError("x")))
+        self.assertNotIn("AI 推测", "\n".join(res["flow_prev"]))
+        self.assertIn("SPY", "\n".join(res["flow_prev"]))
+
+    def test_paging_stops_at_day_start_and_refuses_half_a_day(self):
+        new, old = _ev(*self.ROLL[0]), _ev(*self.ROLL[0], day="2026-12-29")
+        page = {"pagination": {"completed": False, "page_flag": "p"}}
+        get = mock.Mock(side_effect=[{"data": {"events": [new]}, **page},
+                                     {"data": {"events": [new, old]}, **page}])
+        with mock.patch.object(sc, "moomoo_get", get):
+            self.assertEqual(len(sc.fetch_option_events("SPY", self.DAY)), 2)
+        self.assertEqual(get.call_args[0][1]["page_flag"], "p")
+        with mock.patch.object(sc, "moomoo_get",
+                               return_value={"data": {"events": [new]}, **page}):
+            with self.assertRaises(ValueError):
+                sc.fetch_option_events("SPY", self.DAY, max_pages=3)
+
+    @unittest.skipUnless(shutil.which("openssl"), "没有 openssl")
+    def test_signature_verifies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            k, pub, m, sig = (str(Path(tmp) / n) for n in ("k", "pub", "m", "sig"))
+            subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", k], check=True,
+                           capture_output=True)
+            subprocess.run(["openssl", "pkey", "-in", k, "-pubout", "-out", pub], check=True,
+                           capture_output=True)
+            text = "1782357937000\nGET\n/api/v1.0/quote/trading-days\nmarket=HK\n"
+            Path(m).write_bytes(text.encode())
+            Path(sig).write_bytes(base64.b64decode(sc.moomoo_sign(text, k)))
+            r = subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", pub,
+                                "-sigfile", sig, "-in", m], capture_output=True)
+            self.assertEqual(r.returncode, 0)
+            with self.assertRaises(OSError):
+                sc.moomoo_sign(text, str(Path(tmp) / "没有"))
 
 
 class TestBigTradesWiring(unittest.TestCase):

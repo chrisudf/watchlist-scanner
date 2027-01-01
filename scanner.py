@@ -38,14 +38,19 @@ duplicate run, market not live), 1 = error.
 from __future__ import annotations
 
 import argparse
+import base64
 import io
 import json
 import math
 import os
 import re
+import secrets
+import subprocess
 import sys
+import tempfile
 import time
 import tomllib
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
@@ -65,6 +70,7 @@ import fulltext
 import insider
 import mnav
 import bigtrades
+import tradeflow
 import optflow
 import revisions
 import shortside
@@ -84,6 +90,7 @@ IV_HISTORY = DATA / "iv_history.csv"
 OPTFLOW_HISTORY = DATA / "optflow_history.csv"   # 期权异动的自建基线 (optflow.py)
 BIGTRADE_SNAPS = DATA / "optchain"               # 逐合约快照, 每个尾盘一份 (bigtrades.py)
 BIGTRADE_LOG = DATA / "bigtrades.csv"            # 列出过的期权大单流水
+BIGTRADE_NOTES = DATA / "bigtrade_notes.json"    # 大单的 AI 解读, 同一组不问第二次
 # iv_history.csv 里 iv30 的算法版本 (2026-09-28, lesson.md "30 天平值 IV 换算法")。
 # 自建 IVP 只拿同一版本的行排位, 旧版本的行留在文件里备查、不参与 —— 换算法
 # 等于重置 IVP 历史, 但不删数据。以后再换口径: 改这个值, 旧行自动退出排位。
@@ -322,6 +329,7 @@ SETTINGS_DEFAULTS = {
     "bigtrade_vol_oi": 2.0,          # 待确认: 当天成交 >= N x 昨日 OI
     "bigtrade_oi_jump": 1.0,         # 已确认: 新增 OI >= N x 原 OI
     "bigtrade_max_rows": 12,         # 每张表最多列几行
+    "bigtrade_flow_rows": 5,         # 方向 / 配对 (tradeflow.py) 每天最多列几组
     # 空头面 (shortside.py, 2026-10-28; 2026-11-14 按回测改): FINRA 空头股数 + IBKR
     # 借券费, 只做提示。占比档位出自 research/shortside_backtest.py (S&P 1500,
     # 2022-06~2026-05 入场, 满 6 个月约 13 万个样本): 占比越高之后波动越大、涨跌两头
@@ -1840,6 +1848,136 @@ def save_bigtrades(snaps: dict, res: dict, d: str, keep: int = 5) -> None:
         tmp.replace(BIGTRADE_LOG)
 
 
+def moomoo_ready() -> bool:
+    return bool(os.environ.get("SCAN_MOOMOO_APP_KEY", "").strip()
+                and os.environ.get("SCAN_MOOMOO_KEY_FILE", "").strip())
+
+
+def moomoo_sign(text: str, key_file: str) -> str:
+    """Ed25519 签名 (base64)。用系统的 openssl, 不为它多装一个包。"""
+    with tempfile.TemporaryDirectory() as tmp:          # openssl 签 Ed25519 不认标准输入
+        f = Path(tmp) / "m"
+        f.write_bytes(text.encode())
+        r = subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key_file,
+                            "-in", str(f)], capture_output=True, timeout=15)
+    if r.returncode or not r.stdout:
+        raise OSError("moomoo 签名失败 (看 SCAN_MOOMOO_KEY_FILE 和 openssl 版本)")
+    return base64.b64encode(r.stdout).decode()
+
+
+def moomoo_get(path: str, params: dict, tries: int = 2) -> dict:
+    """moomoo OpenAPI 的 GET, AppKey 签名。业务限频回的是 HTTP 200 + ret_code -11。"""
+    query = urllib.parse.urlencode(params)
+    for i in range(tries):
+        ts = str(int(time.time() * 1000))
+        req = urllib.request.Request(f"https://webapi.moomoo.com{path}?{query}", headers={
+            "X-Api-Key": os.environ["SCAN_MOOMOO_APP_KEY"].strip(), "X-Timestamp": ts,
+            "X-Nonce": secrets.token_hex(16), "User-Agent": "watchlist-scanner",
+            "Authorization": moomoo_sign(f"{ts}\nGET\n{path}\n{query}\n",
+                                         os.environ["SCAN_MOOMOO_KEY_FILE"].strip())})
+        with urllib.request.urlopen(req, timeout=20) as f:
+            j = json.loads(f.read())
+        code = j.get("ret_code", j.get("code"))
+        if code == 0:
+            return j
+        if code not in (-11, -13) or i + 1 == tries:
+            raise ValueError(f"moomoo 返回 {code}")     # 只写错误码, 不带请求内容
+        time.sleep(3)
+
+
+def fetch_option_events(symbol: str, day: str, max_pages: int = 12) -> list[dict]:
+    """一个标的某天的全部大单。接口按时间从新到旧翻页, 翻到这天之前为止。"""
+    market, code = tradeflow.moomoo_code(symbol)
+    start = int(datetime.fromisoformat(day).replace(tzinfo=ET).timestamp() * 1e6)
+    out, flag = [], ""
+    for _ in range(max_pages):
+        j = moomoo_get("/api/v1.0/quote/option-event",
+                       {"option_market": market, "code": code, "page_size": 300,
+                        **({"page_flag": flag} if flag else {})})
+        ev, page = (j.get("data") or {}).get("events") or [], j.get("pagination") or {}
+        out += ev
+        flag = page.get("page_flag") or ""
+        if (not ev or page.get("completed") or not flag
+                or int(ev[-1]["fill_timestamp"]) < start):
+            return tradeflow.parse(out, symbol, day, ET)
+    raise ValueError(f"{max_pages} 页还没翻到 {day}")       # 只有半天的数据会配错, 不用
+
+
+def _snap_oi(snaps: dict):
+    """逐合约快照 → 查一条腿的 OI。快照不存成交和 OI 都是 0 的合约: 到期日在里面 = 0,
+    不在 = 没拉过, 不知道。"""
+    oi = {k: dict(zip(v["contract"], v["oi"])) for k, v in snaps.items() if len(v)}
+    exps = {k: set(v["exp"]) for k, v in snaps.items() if len(v)}
+
+    def look(x):
+        if x["exp"] not in exps.get(x["symbol"], ()):
+            return None
+        return oi[x["symbol"]].get(x["contract"], 0.0)
+    return look
+
+
+def bigtrade_notes(pkgs: list[dict], day: str, manual: bool) -> dict[int, dict]:
+    """AI 解读。没设 key = 没有; 两个模型都失败 = 只少这几句。同一组只问一次。"""
+    key = os.environ.get("SCAN_BIGTRADE_LLM_API_KEY", "").strip()
+    if not key or not pkgs:
+        return {}
+    cache = insider._load_json(BIGTRADE_NOTES, {})
+    cache = cache if isinstance(cache, dict) else {}
+    keys = [tradeflow.note_key(p, day) for p in pkgs]
+    todo = [i for i, k in enumerate(keys) if k not in cache]
+    for model in fulltext.models() if todo else []:
+        try:
+            resp = fulltext._post(tradeflow.payload([pkgs[i] for i in todo], model), key, 60)
+            got = tradeflow.parse_notes(resp["choices"][0]["message"]["content"],
+                                        [pkgs[i] for i in todo])
+        except Exception as e:                          # 错误正文可能带 key, 只记类型
+            print(f"  bigtrades AI 解读失败: {model} {type(e).__name__}"
+                  f" {getattr(e, 'code', '')}".rstrip())
+            continue
+        if len(got) < len(todo):
+            print(f"  bigtrades AI 解读: {len(todo) - len(got)} 组不合规, 没用")
+        # 不合规的记 None: 同一组事实再问一遍多半还是不合规, 不为它再付一次钱
+        cache.update({keys[i]: got.get(j) for j, i in enumerate(todo)})
+        if not manual:
+            insider._save_json(BIGTRADE_NOTES, dict(list(cache.items())[-60:]))
+        break
+    return {i: cache[k] for i, k in enumerate(keys) if cache.get(k)}
+
+
+def add_trade_flow(res: dict, prev, after, d: str, s: dict, manual: bool) -> None:
+    """给期权大单补上方向、配对、开平仓和 AI 解读 (tradeflow.py)。没配 moomoo 的 key =
+    原样不动; 出错只记日志, 大单表照出。"""
+    if not moomoo_ready():
+        return
+    for day, tables, slot in ((res["prev_day"], ("confirmed", "late"), "flow_prev"),
+                              (d, ("pending",), "flow_today")):
+        try:
+            dfs = [res[t] for t in tables if res.get(t) is not None and len(res[t])]
+            if not day or not dfs:
+                continue
+            syms = list(dict.fromkeys(x for df in dfs for x in df["symbol"]))
+            got, errs = _bigtrade_pool(syms, lambda x: fetch_option_events(x, day), 4)
+            if errs:
+                print("  moomoo 取不到: " + ", ".join(f"{k}({v})" for k, v in errs.items()))
+            rows = [r for v in got.values() for r in v]
+            if slot == "flow_prev":
+                traded = dict(zip(prev["contract"], prev["volume"]))
+            for df in dfs:
+                df["flow"] = [tradeflow.flow_label(
+                    [r for r in rows if r["symbol"] == y], c,
+                    size if slot == "flow_today" else max(size, traded.get(c, 0)))
+                    for y, c, size in zip(df["symbol"], df["contract"], df["size"])]
+            pkgs = tradeflow.packages(rows)
+            if slot == "flow_prev":
+                tradeflow.mark_effect(
+                    pkgs, _snap_oi({y: g for y, g in prev.groupby("symbol")}), after)
+            pkgs = tradeflow.select(pkgs, s)
+            notes = bigtrade_notes(pkgs, day, manual) if slot == "flow_prev" else {}
+            res[slot] = tradeflow.lines(pkgs, day, notes)
+        except Exception as e:
+            print(f"  bigtrades 方向失败: {type(e).__name__}: {e}")
+
+
 def bigtrade_section(results, s: dict, d: str, manual: bool,
                      workers: int = 4) -> list[str]:
     """期权大单段。附加信息, 出错只记日志, 不能拖垮整份报告。"""
@@ -1858,6 +1996,7 @@ def bigtrade_section(results, s: dict, d: str, manual: bool,
             print(f"  bigtrades 快照读不了: {type(e).__name__}: {e}")
             prev = None
         res = bigtrades.run(prev, snaps, d, s, NYSE_HOLIDAYS, failed=errs)
+        add_trade_flow(res, prev, _snap_oi(snaps), d, s, manual)
         if not manual:
             try:
                 save_bigtrades(snaps, res, d)
@@ -1893,6 +2032,9 @@ def bigtrade_open_section(s: dict, d: str, manual: bool, only=None,
             return []                               # 全取不到: 日志有原因, 尾盘会再确认
         res = bigtrades.run(prev, snaps, d, s, NYSE_HOLIDAYS, confirm_only=True,
                             failed=errs)
+        add_trade_flow(res, prev,
+                       lambda x: oi[x["symbol"]].get(x["contract"], 0) if x["symbol"] in oi else None,
+                       d, s, manual)
         if not manual:
             try:
                 save_bigtrades({}, res, d)
