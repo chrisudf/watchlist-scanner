@@ -46,6 +46,8 @@
   只统计 lastTradeDate (美东) 等于链上最近成交日的合约; 盘中跑时最近成交日就是
   今天, 盘后/盘前手工跑时是上一个交易日。被剔掉的张数记在 stale_contracts。
   v1 → v2 就是这一改, v1 的历史行不进基线。
+- 尾盘表里不印 OI (2027-01-01 起): 它说的是昨天, 和今天的成交并排会读成今天的变化;
+  昨天的结果看「期权大单」的留仓率 (bigtrades.kept)。合计 OI 仍进历史, 给月度复盘用。
 - OI 是上一交易日收盘后的数。成交是否变成持仓, 要看**下一次**扫描的 OI 变化 ——
   `oi_chg_pct` 就是这个: 今天的 OI 对上一行历史的 OI, 反映的是上一交易日的成交。
 - 基线只能自己攒 (Yahoo 没有历史期权成交量): 满 `optflow_min_days` 个尾盘样本
@@ -338,11 +340,8 @@ def table_row(sym: str, of: dict) -> str:
     rs = cmp_["ratios"] or {}
     cp_d = sm["call_delta_sh"] + sm["put_delta_sh"]
     call_share = f"{sm['call_delta_sh'] / cp_d * 100:.0f}%" if cp_d > 0 else "—"
-    vol_oi = f"{sm['contracts'] / sm['oi']:.2f}" if sm["oi"] else "—"
     cheap = (f"{sm['cheap_contracts'] / sm['contracts'] * 100:.0f}%"
              if sm["contracts"] else "—")
-    oi_chg = (f"{cmp_['oi_chg_pct']:+.1f}%" if cmp_["oi_chg_pct"] is not None
-              else "—")
     if cmp_["ratios"] is None:
         verdict = f"基线积累中 {cmp_['n']}/{cmp_['need']}"
     else:
@@ -353,7 +352,7 @@ def table_row(sym: str, of: dict) -> str:
             f"| ${_short(sm['premium'])}{_x(rs.get('premium'))} "
             f"| {_short(sm['delta_sh'])}股 ≈ ${_short(sm['delta_sh'] * sm['spot'])}"
             f"{_x(rs.get('delta_sh'))} "
-            f"| {call_share} | {vol_oi} | {oi_chg} | {cheap} | {verdict} |")
+            f"| {call_share} | {cheap} | {verdict} |")
 
 
 def top_line(sym: str, of: dict) -> str | None:
@@ -386,9 +385,8 @@ def block(results, s: dict, manual_note: str | None = None) -> list[str]:
     if not rows:
         return []
     lines = ["## 期权异动 (当天成交, 对比自身尾盘基线)", "",
-             "| 标的 | 张数 | 权利金 | Δ 敞口 | Call 占 Δ | 成交/OI "
-             "| OI 较上次 | <$0.10 占比 | 判断 |",
-             "|---|---|---|---|---|---|---|---|---|"]
+             "| 标的 | 张数 | 权利金 | Δ 敞口 | Call 占 Δ | <$0.10 占比 | 判断 |",
+             "|---|---|---|---|---|---|---|"]
     lines += [table_row(sym, of) for sym, of in rows]
     notes = []
     for sym, of in rows:
@@ -416,9 +414,7 @@ def block(results, s: dict, manual_note: str | None = None) -> list[str]:
         f"≥{s['optflow_hot']:g}x 算高, <{s['optflow_normal']:g}x 算平常: "
         "① 张高额平 = 便宜合约换手 · ② 张平额高 = 贵合约/IV 抬升 · "
         "③ 张高Δ低 = 低 Delta 合约, 方向意义小。Yahoo 没有逐笔: 不知道笔数和"
-        "买卖方向, Call 占 Δ 只说成交在哪一侧。成交/OI 用的是 OCC 的昨日 OI; "
-        "\"OI 较上次\" 反映上一交易日的成交有多少留成了持仓 (到期作废的也会让它变小)。"
-        "这两列是 — = OI 没取到, 或没有同来源的上一次可比。",
+        "买卖方向, Call 占 Δ 只说成交在哪一侧。昨天的成交有多少留成了持仓, 看「期权大单」。",
     ]
     if manual_note:
         lines.append(f"> {manual_note}")

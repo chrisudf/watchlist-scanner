@@ -10558,6 +10558,9 @@ class TestOptflowRender(unittest.TestCase):
         text = "\n".join(of_.block(rs, self.S))
         self.assertIn("## 期权异动", text)
         self.assertIn("| XYZ | 3.0K (3.0x) |", text)
+        self.assertNotIn("OI 较上次", text)
+        table = [x for x in text.splitlines() if x.startswith("|")]
+        self.assertEqual({x.count("|") for x in table}, {8})        # 表头和每行列数一致
         self.assertIn("①张高额平", text)
         self.assertIn("基线积累中 2/10", text)
         self.assertNotIn("| DEF |", text)
@@ -12758,6 +12761,7 @@ class TestBigTradesWiring(unittest.TestCase):
         self.patches = [
             mock_attr(sc, "BIGTRADE_SNAPS", data / "optchain"),
             mock_attr(sc, "BIGTRADE_LOG", data / "bigtrades.csv"),
+            mock_attr(sc, "BIGTRADE_KEPT", data / "oi_kept.csv"),
             mock_attr(sc, "BIGTRADE_FLOW_LOG", data / "bigtrade_flow.csv"),
             mock_attr(sc, "fetch_bigtrade_extras", lambda syms, s, workers=4: ({}, {}))]
         for p in self.patches:
@@ -12860,6 +12864,38 @@ class TestBigTradesWiring(unittest.TestCase):
         main = pd.read_csv(sc.BIGTRADE_LOG)
         self.assertEqual(len(main), 2)
         self.assertEqual(main.query("kind == 'confirmed'")["flow"].tolist(), ["偏主动买"])
+
+    def test_kept_ignores_expired_and_nets_open_and_close(self):
+        alive = _bt_snap([(110, "C", 1000, 1.0, 100), (90, "P", 1000, 1.0, 900)])
+        dead = _bt_snap([(100, "C", 50000, 1.0, 80000)], exp=BT_D0)          # 昨天到期
+        now = _bt_snap([(110, "C", 0, 1.0, 700), (90, "P", 0, 1.0, 800)], BT_D1)
+        k = bt_.kept(pd.concat([alive, dead]), now)
+        self.assertEqual(k, {"volume": 2000.0, "net": 500.0, "call": 600.0, "put": -100.0})
+        self.assertIsNone(bt_.kept(dead, now))                               # 没有活着的成交
+        text = "\n".join(bt_._kept_lines({"prev_day": BT_D0, "kept": {"^XYZ": k}}))
+        self.assertIn("| XYZ | 25% | 2.0K | +500 | +600 | -100 |", text)
+        self.assertNotIn("其余", text)
+        many = {f"S{i}": {**k, "net": 100.0 * i} for i in range(7)}
+        text = "\n".join(bt_._kept_lines({"prev_day": BT_D0, "kept": many}))
+        self.assertIn("其余: S1 5% · S0 0%", text)
+
+    def test_kept_is_logged_once_per_symbol_and_day(self):
+        self._run(BT_D0)
+        text, _ = self._open(35100, manual=True)
+        self.assertIn(f"留仓率 — {BT_D0}", text)
+        self.assertFalse(sc.BIGTRADE_KEPT.exists())                          # 手工跑不记
+        self._open(35100)
+        self._run(BT_D1, snap=_bt_snap([(110, "C", 0, 1.0, 20000)] + _bt_noise(BT_D1), BT_D1))
+        log = pd.read_csv(sc.BIGTRADE_KEPT)
+        self.assertEqual(log[["date", "symbol"]].values.tolist(), [[BT_D0, "XYZ"]])
+        self.assertGreater(log["net"][0], 34000)                             # 留的是开盘那次
+        self.assertEqual(list(log.columns), bt_.KEPT_COLS)
+
+    def test_open_checks_big_trade_symbols_first_then_the_rest(self):
+        self._run(BT_D0, snap=pd.concat([
+            _bt_snap(_bt_noise(BT_D0), sym="ABC"),
+            _bt_snap([(110, "C", 40000, 1.0, 100)] + _bt_noise(BT_D0))]))
+        self.assertEqual(self._open(35100)[1], ["XYZ", "ABC"])
 
     def test_old_snapshots_are_pruned(self):
         for i in range(1, 8):
