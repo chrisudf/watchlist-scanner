@@ -3420,9 +3420,12 @@ def analyze_ticker(sym: str, cfg: dict, hist: pd.DataFrame | None,
                                                        r["iv30"])
             except Exception as e:
                 r["optflow_error"] = f"{type(e).__name__}: {e}"
-        if s["bigtrade_enabled"] and not stale_msg:
+        # 大单只用现价算"距现价"和深度实值: 日线陈旧就换成链自带的现价, 不整个丢掉
+        # (丢掉时报告里什么都不写, 会读成"没有大单")
+        if s["bigtrade_enabled"]:
             try:
-                r["bigtrade_snap"] = bigtrade_snapshot(cc, tech["close"], s)
+                r["bigtrade_snap"] = bigtrade_snapshot(
+                    cc, None if stale_msg else tech["close"], s)
             except Exception as e:
                 r["bigtrade_error"] = f"{type(e).__name__}: {e}"
         rr = r["rr25"]
