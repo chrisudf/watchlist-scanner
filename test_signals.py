@@ -8366,6 +8366,27 @@ class TestBtcratioReport(unittest.TestCase):
             self.assertEqual(got[0]["ratio"], "")
 
 
+class TestBtcratioLadderEvidence(unittest.TestCase):
+    """2027-01-01: 阶梯那行写明哪几档历史上从没到过, 不再把历史最差值写成"接受 −25% 回撤"。"""
+
+    def _ladder(self, rs, r):
+        cfg = _br_cfg()
+        a = br.assess(_br_df(ratios=rs), cfg, today=_BR_TODAY, live_px=_br_px(r))
+        return next(x for x in br.symbol_lines("COIN", a, cfg) if x.startswith("  - 阶梯"))
+
+    def test_untouched_tiers_say_no_evidence(self):
+        line = self._ladder([2.5] * 300, 1.9)
+        self.assertEqual(line.count("收盘从没到过, 没有回测依据"), 2)
+        self.assertNotIn("接受", line)
+
+    def test_touched_tier_in_history_or_today(self):
+        past = self._ladder([2.5] * 298 + [1.6, 1.9], 1.9)
+        today = self._ladder([2.5] * 300, 1.6)
+        for line in (past, today):
+            self.assertIn("(历史上到过) · T3", line)
+            self.assertEqual(line.count("收盘从没到过, 没有回测依据"), 1)
+
+
 class TestBtcratioScanner(unittest.TestCase):
     """接线: [btcratio.*] 随 settings 走; attach 降级; 两份报告都有这一段; --no-btcratio;
     历史只在定时尾盘扫描写。"""
