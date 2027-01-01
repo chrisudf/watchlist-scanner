@@ -12509,10 +12509,14 @@ class TestTradeFlow(unittest.TestCase):
         got = tf_.parse_notes(reply(
             ("g1", "把保护换到更远的到期日", "单纯调整仓位", "中"),
             ("g2", "花了 40 万", "别的", "中"),                # 有数字
-            ("g3", "建议买入", "别的", "高"),                  # 买卖建议
+            ("g3", "可考虑加仓", "别的", "高"),                # 买卖建议
             ("g4", "对冲", "", "低"),                          # 缺一半
             ("g9", "对冲", "别的", "低")), pk)                 # 没有这一组
         self.assertEqual(list(got), [0])
+        for bad in ("买入该合约", "买了十张", "涨两倍", "三个月后到期", "百分之几"):
+            self.assertEqual(tf_.parse_notes(reply(("g1", bad, "别的", "中")), pk), {}, bad)
+        for good in ("买入下方 put、卖出上方 call, 像是保护持仓", "这是策略的一环, 另一种说法也成立"):
+            self.assertEqual(len(tf_.parse_notes(reply(("g1", good, "别的", "中")), pk)), 1, good)
         with self.assertRaises(ValueError):
             tf_.parse_notes("不是 JSON", pk)
         text = "\n".join(tf_.lines(pk[:1], self.DAY, {0: {
@@ -12561,9 +12565,25 @@ class TestTradeFlow(unittest.TestCase):
         self.assertIn("把保护往后移", text)
         self.assertIn("也可能是移仓", text)
         full = {"why_no_confirm": None, "stale": [], "failed": [], "confirmed_combos": [], **res}
-        self.assertNotIn("不知道买卖方向", "\n".join(bt_.open_block(full, self.S)))
+        self.assertIn("没标买卖方向的就是不知道", "\n".join(bt_.open_block(full, self.S)))
         self.assertIn("| 偏主动买 |", "\n".join(bt_.open_block(full, self.S)))
         self.assertEqual(post.call_count, 1)            # 第二次用缓存
+
+    def test_rejected_note_is_not_asked_again(self):
+        get = mock.Mock(return_value={"data": {"events": [_ev(*e) for e in self.ROLL]},
+                                      "pagination": {"completed": True}})
+        post = mock.Mock(return_value={"choices": [{"message": {"content": json.dumps({"notes": [
+            {"id": "g1", "use": "建议买入", "alt": "别的", "confidence": "高"}]})}}]})
+        res = self.run_flow({**self.KEYS, "SCAN_BIGTRADE_LLM_API_KEY": "x"}, get, post)
+        self.assertEqual(post.call_count, 1)
+        self.assertNotIn("AI 推测", "\n".join(res["flow_prev"]))
+
+    def test_legs_keep_their_own_size(self):
+        p = self.one([("US.SPY270129P655000", "BUY", 10000, 5.1, 5.0, 5.1),
+                      ("US.SPY270129C695000", "SELL", 10400, 5.0, 5.0, 5.1)])
+        self.assertEqual(p["units"], 10000)
+        self.assertEqual([(x["size"], round(x["price"], 2)) for x in p["legs"]],
+                         [(10000, 5.1), (10400, 5.0)])
 
     def test_scanner_flow_errors_do_not_break_report(self):
         res = self.run_flow(self.KEYS, mock.Mock(side_effect=OSError("x")))

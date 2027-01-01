@@ -416,8 +416,9 @@ def _confirmed_lines(res: dict, n: int) -> list[str]:
 
 
 def _side_caveat(res: dict) -> str:
-    """接上了 tradeflow 的那份报告有主动方, 就不再说不知道方向。"""
-    return "" if res.get("flow_prev") or res.get("flow_today") else "不知道买卖方向, "
+    """接上了 tradeflow 的报告, 一部分合约有主动方; 没标的照样是不知道。"""
+    return ("没标买卖方向的就是不知道, " if res.get("flow_prev") or res.get("flow_today")
+            else "不知道买卖方向, ")
 
 
 def open_block(res: dict, s: dict) -> list[str]:

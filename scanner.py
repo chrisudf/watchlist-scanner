@@ -1936,11 +1936,12 @@ def bigtrade_notes(pkgs: list[dict], day: str, manual: bool) -> dict[int, dict]:
             continue
         if len(got) < len(todo):
             print(f"  bigtrades AI 解读: {len(todo) - len(got)} 组不合规, 没用")
-        cache.update({keys[todo[j]]: n for j, n in got.items()})
-        if not manual and got:
+        # 不合规的记 None: 同一组事实再问一遍多半还是不合规, 不为它再付一次钱
+        cache.update({keys[i]: got.get(j) for j, i in enumerate(todo)})
+        if not manual:
             insider._save_json(BIGTRADE_NOTES, dict(list(cache.items())[-60:]))
         break
-    return {i: cache[k] for i, k in enumerate(keys) if k in cache}
+    return {i: cache[k] for i, k in enumerate(keys) if cache.get(k)}
 
 
 def add_trade_flow(res: dict, prev, after, d: str, s: dict, manual: bool) -> None:

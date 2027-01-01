@@ -137,17 +137,19 @@ def packages(rows: list[dict]) -> list[dict]:
             key = (symbol,) + tuple((x["contract"], x["side"], x["qty"]) for x in legs)
             if key not in found:
                 found[key] = {"symbol": symbol, "t": t, "units": 0.0, "times": 0, "legs": legs,
-                              "spot": legs[0]["spot"], "value": [0.0] * len(legs)}
+                              "spot": legs[0]["spot"], "value": [0.0] * len(legs),
+                              "sizes": [0.0] * len(legs)}
             p = found[key]
             p["units"] += unit
             p["times"] += 1
             p["value"] = [v + x["price"] * x["size"] * 100 for v, x in zip(p["value"], legs)]
+            p["sizes"] = [n + x["size"] for n, x in zip(p["sizes"], legs)]
     for p in found.values():
         p["gross"] = sum(p["value"])
         p["net"] = (sum(x["side"] * v for x, v in zip(p["legs"], p["value"]))
                     if all(x["side"] for x in p["legs"]) else None)
-        for x, v in zip(p["legs"], p["value"]):
-            x["size"] = p["units"] * x["qty"]
+        for x, v, n in zip(p["legs"], p["value"], p["sizes"]):
+            x["size"] = n               # 各腿实际张数: 配对允许差几个百分点, 别拿组数反推
             x["price"] = v / x["size"] / 100
             x["effect"] = UNKNOWN
     return list(found.values())
@@ -272,7 +274,14 @@ SCHEMA = {
                        "alt": {"type": "string"},
                        "confidence": {"type": "string", "enum": ["低", "中", "高"]}}}}}}
 
-_ADVICE_RE = re.compile(r"建议|推荐|跟单|跟进|值得买|可以买|可以卖|应该买|应该卖|适合买|适合卖")
+# 像在叫人动手的话。描述成交的 "买入 / 卖出 put" 要放行, 所以按语气拦, 宁可多丢
+_ADVICE_RE = re.compile(
+    r"建议|推荐|跟单|跟进|跟随|值得|可以|可考虑|考虑|不妨|应该|应当|适合|适宜|机会|抄底|逢低|逢高"
+    r"|加仓|减仓|止损|止盈|目标价|看好|(?:买入|卖出|买|卖)(?:该|这个|这只|此)")
+# 汉字写的数量也是数字: "十张"、"两倍"、"三个月"; "一种"、"一环" 这类不算
+_ZH_NUM_RE = re.compile(r"[一二三四五六七八九十百千万亿两半几数][一二三四五六七八九十百千万亿]*"
+                        r"(?:多|余)?(?:张|手|倍|成|份|组|次|点|元|美元|块|天|日|周|个月|月|年|季|个百分点)"
+                        r"|百分之|[十百千万亿]{2,}|[二三四五六七八九两]成")
 NOTE_CHARS = 90
 _SIDE = {1: "主动买", -1: "主动卖", 0: "不明"}
 
@@ -323,7 +332,8 @@ def parse_notes(text: str, pkgs: list[dict]) -> dict[int, dict]:
         words = use + alt
         if (gid not in ids or ids[gid] in out or not use or not alt
                 or conf not in ("低", "中", "高") or max(len(use), len(alt)) > NOTE_CHARS
-                or any(ch.isdigit() for ch in words) or _ADVICE_RE.search(words)):
+                or any(ch.isdigit() for ch in words) or _ZH_NUM_RE.search(words)
+                or _ADVICE_RE.search(words)):
             continue
         out[ids[gid]] = {"use": use, "alt": alt, "confidence": conf}
     return out
