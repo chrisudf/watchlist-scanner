@@ -352,7 +352,8 @@ def _table(df: pd.DataFrame, size_head: str, before_head: str, n: int) -> list[s
     if df.empty:
         lines = []
     for r in df.head(n).to_dict("records"):
-        note = f"疑似{r['combo']}" if r["combo"] else ""
+        note = ", ".join(x for x in (f"疑似{r['combo']}" if r["combo"] else "",
+                                     r.get("flow") or "") if x)
         lines.append(
             f"| {_name(r['symbol'])} | {r['exp']} {r['strike']:g}{r['side']} "
             f"| {r['dte']}天 | {r['size']:,.0f} | {r['before']:,.0f} "
@@ -410,8 +411,13 @@ def _confirmed_lines(res: dict, n: int) -> list[str]:
             lines += _table(conf, "新增持仓", "原 OI", n) + [""]
             if res["confirmed_combos"]:
                 lines += [combo_line(c) for c in res["confirmed_combos"][:n]] + [""]
-        lines += _late_line(res["late"], n)
+        lines += _late_line(res["late"], n) + (res.get("flow_prev") or [])
     return lines
+
+
+def _side_caveat(res: dict) -> str:
+    """接上了 tradeflow 的那份报告有主动方, 就不再说不知道方向。"""
+    return "" if res.get("flow_prev") or res.get("flow_today") else "不知道买卖方向, "
 
 
 def open_block(res: dict, s: dict) -> list[str]:
@@ -422,7 +428,7 @@ def open_block(res: dict, s: dict) -> list[str]:
         lines.append(f"> OI 还没更新, 等尾盘再确认: {'、'.join(map(_name, res['stale']))}。")
     if res["failed"]:
         lines.append(f"> OI 没取到, 等尾盘再确认: {'、'.join(map(_name, res['failed']))}。")
-    lines += ["> 新增 OI = 昨天的成交真的留成了持仓。不知道买卖方向, 大单也常常是对冲, "
+    lines += [f"> 新增 OI = 昨天的成交真的留成了持仓。{_side_caveat(res)}大单也常常是对冲, "
               "不是买卖信号。距现价按昨天尾盘算。尾盘报告会再列一次。", ""]
     return lines
 
@@ -440,6 +446,7 @@ def block(res: dict, s: dict, manual_note: str | None = None) -> list[str]:
         lines += _table(pend, "成交量", "昨日 OI", n) + [""]
         if res["pending_combos"]:
             lines += [combo_line(c) for c in res["pending_combos"][:n]] + [""]
+        lines += res.get("flow_today") or []
     for key, why in (("failed", "期权链或 OI 没取到, 没算"),
                      ("bad_oi", "没有当天成交或 OI 不可用, 没算"),
                      ("stale", "OI 还没更新, 没法确认")):
@@ -450,7 +457,7 @@ def block(res: dict, s: dict, manual_note: str | None = None) -> list[str]:
         f"且 (权利金 ≥${_short(s['bigtrade_min_premium'])} 或 ≥{s['bigtrade_min_lots']:,} 张); "
         f"待确认要求成交 ≥{s['bigtrade_vol_oi']:g}x 昨日 OI, "
         f"已确认要求新增 ≥{s['bigtrade_oi_jump']:g}x 原 OI。"
-        "只说明有人在这个价位和日期下了重注: 不知道买卖方向, 大单也常常是对冲, "
+        f"只说明有人在这个价位和日期下了重注: {_side_caveat(res)}大单也常常是对冲, "
         "不是买卖信号。组合是按张数比例猜的。期货期权看不到, 国债用 TLT 近似。"]
     if manual_note:
         lines.append(f"> {manual_note}")
