@@ -44,6 +44,7 @@ import math
 import os
 import re
 import sys
+import time
 import tomllib
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -63,6 +64,7 @@ import filings8k
 import fulltext
 import insider
 import mnav
+import bigtrades
 import optflow
 import revisions
 import shortside
@@ -80,6 +82,8 @@ DATA = BASE / "data"
 STATE_FILE = DATA / "state.json"
 IV_HISTORY = DATA / "iv_history.csv"
 OPTFLOW_HISTORY = DATA / "optflow_history.csv"   # 期权异动的自建基线 (optflow.py)
+BIGTRADE_SNAPS = DATA / "optchain"               # 逐合约快照, 每个尾盘一份 (bigtrades.py)
+BIGTRADE_LOG = DATA / "bigtrades.csv"            # 列出过的期权大单流水
 # iv_history.csv 里 iv30 的算法版本 (2026-09-28, lesson.md "30 天平值 IV 换算法")。
 # 自建 IVP 只拿同一版本的行排位, 旧版本的行留在文件里备查、不参与 —— 换算法
 # 等于重置 IVP 历史, 但不删数据。以后再换口径: 改这个值, 旧行自动退出排位。
@@ -305,6 +309,19 @@ SETTINGS_DEFAULTS = {
     "optflow_cheap_px": 0.10,        # 成交价低于此 = "几美分合约", 单列占比
     "optflow_min_delta_cov": 0.6,    # 有可用 IV 的成交张数占比低于此, Δ 口径不下结论
     "optflow_exdiv_days": 5,         # 除息在 N 天内 + 深度实值 call 占金额过半 = 股息套利提示
+    # 期权大单 (bigtrades.py, 2026-12-29): 逐合约看, 今天成交远大于昨日 OI = 待确认,
+    # 下一个交易日 OI 真的增加 = 已确认。门槛用 2026-12-28 的 28 个标的校过: 约 15 个
+    # 非深度实值的合约入选
+    "bigtrade_enabled": True,
+    # 不在 watchlist 里、只拉期权链的指数 / 宏观标的 (不出技术面, 不进概览)
+    "bigtrade_extra": ["^SPX", "SPY", "IWM", "TLT", "HYG"],
+    "bigtrade_min_dte": 5,           # 剩余天数少于此不看 (末日轮当天进出, OI 确认不了)
+    "bigtrade_min_contracts": 5000,  # 一条腿至少这么多张
+    "bigtrade_min_premium": 3_000_000,   # 单腿权利金到这里算大, 或者
+    "bigtrade_min_lots": 25_000,     # 张数到这里 (便宜的虚值合约堆量, 金额不起眼)
+    "bigtrade_vol_oi": 2.0,          # 待确认: 当天成交 >= N x 昨日 OI
+    "bigtrade_oi_jump": 1.0,         # 已确认: 新增 OI >= N x 原 OI
+    "bigtrade_max_rows": 12,         # 每张表最多列几行
     # 空头面 (shortside.py, 2026-10-28; 2026-11-14 按回测改): FINRA 空头股数 + IBKR
     # 借券费, 只做提示。占比档位出自 research/shortside_backtest.py (S&P 1500,
     # 2022-06~2026-05 入场, 满 6 个月约 13 万个样本): 占比越高之后波动越大、涨跌两头
@@ -394,6 +411,10 @@ def load_config(path: Path = CONFIG_FILE) -> tuple[dict, dict]:
             ok = isinstance(v, bool)
         elif isinstance(default, (int, float)):
             ok = _finite_num(v)
+        elif isinstance(default, list) and default and isinstance(default[0], str):
+            # 标的名单 (bigtrade_extra): 长度随意, 空 = 不加
+            ok = (isinstance(v, (list, tuple))
+                  and all(isinstance(x, str) and x for x in v))
         elif isinstance(default, list):
             ok = (isinstance(v, (list, tuple)) and len(v) == len(default)
                   and all(_finite_num(x) for x in v))
@@ -1726,6 +1747,161 @@ def load_optflow_history() -> pd.DataFrame:
     if OPTFLOW_HISTORY.exists():
         return pd.read_csv(OPTFLOW_HISTORY)
     return pd.DataFrame(columns=optflow.HISTORY_COLS)
+
+
+def fetch_occ_oi(symbol: str, timeout: int = 30, tries: int = 2) -> dict[str, int]:
+    """{合约代码: OI}, 截至上一个交易日收盘。一个标的一次请求 (SPX 约 1.4MB, 其余 <0.5MB)。
+
+    Series Search 是 OCC 列在 Batch Processing 页上、给脚本用的报表; 数据限非商业用途。"""
+    url = ("https://marketdata.theocc.com/series-search?symbolType=U&symbol="
+           + bigtrades.occ_symbol(symbol))
+    req = urllib.request.Request(url, headers={"User-Agent": "watchlist-scanner"})
+    for i in range(tries):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as f:
+                return bigtrades.parse_occ(f.read().decode("latin-1"))
+        except OSError:                     # 网络错误重试一次; 没有数据 (ValueError) 不重试
+            if i + 1 == tries:
+                raise
+            time.sleep(2)
+
+
+def bigtrade_snapshot(cc: ChainCache, spot: float | None, s: dict) -> pd.DataFrame:
+    """一个标的的逐合约快照 (bigtrades.py)。到期日范围和期权异动相同, 链已在缓存里。
+
+    成交量和价格来自 Yahoo 的链, OI 来自 OCC; OCC 取不到就抛错, 这个标的今天不算
+    (不退回 Yahoo 的 OI, 它会整个合约停在几天前)。
+    spot=None (只拉期权链的指数 / 宏观标的): 用链自带的标的现价。"""
+    frames = []
+    for exp in cc.all_expiries()[:int(s["optflow_max_expiries"])]:
+        ch = cc.chain(exp)
+        frames.append((exp, ch.calls, ch.puts))
+        if spot is None:
+            spot = (ch.underlying or {}).get("regularMarketPrice")
+    if not spot:
+        raise ValueError("没有标的现价")
+    return bigtrades.snapshot(cc.symbol, frames, float(spot),
+                              datetime.now(ET).date().isoformat(), ET,
+                              fetch_occ_oi(cc.symbol))
+
+
+def _bigtrade_pool(symbols, job, workers: int) -> tuple[dict, dict[str, str]]:
+    """→ ({symbol: job(symbol)}, {取不到的 symbol: 原因})。单个标的失败不影响其他。"""
+    snaps, errs = {}, {}
+    if not symbols:
+        return snaps, errs
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {pool.submit(job, sym): sym for sym in symbols}
+        for fut in as_completed(futs):
+            try:
+                snaps[futs[fut]] = fut.result()
+            except Exception as e:
+                errs[futs[fut]] = f"{type(e).__name__}: {e}"
+    return snaps, errs
+
+
+def fetch_bigtrade_extras(symbols, s: dict, workers: int = 4) -> tuple[dict, dict[str, str]]:
+    return _bigtrade_pool(symbols, lambda x: bigtrade_snapshot(ChainCache(x), None, s), workers)
+
+
+def fetch_bigtrade_oi(symbols, workers: int = 4) -> tuple[dict, dict[str, str]]:
+    return _bigtrade_pool(symbols, fetch_occ_oi, workers)
+
+
+def _print_bigtrade_errs(errs: dict[str, str]) -> None:
+    if errs:
+        print("  bigtrades 取不到: " + ", ".join(f"{k}({v})" for k, v in errs.items()))
+
+
+def load_prev_bigtrade_snap(d: str) -> pd.DataFrame | None:
+    """早于 d 的最近一份快照 (同一天重跑时不会拿自己当昨天)。"""
+    old = sorted(p for p in BIGTRADE_SNAPS.glob("*.csv.gz") if p.name[:10] < d)
+    return pd.read_csv(old[-1]) if old else None
+
+
+def save_bigtrades(snaps: dict, res: dict, d: str, keep: int = 5) -> None:
+    """落盘今天的快照 (只留最近 keep 份) 和流水。只有定时尾盘调用。"""
+    frames = [v for v in snaps.values() if len(v)]
+    if frames:
+        BIGTRADE_SNAPS.mkdir(parents=True, exist_ok=True)
+        path = BIGTRADE_SNAPS / f"{d}.csv.gz"
+        tmp = path.with_suffix(".tmp")       # 写一半被杀不能留下半份快照
+        pd.concat(frames, ignore_index=True).to_csv(tmp, index=False, compression="gzip")
+        tmp.replace(path)
+        for p in sorted(BIGTRADE_SNAPS.glob("*.csv.gz"))[:-keep]:
+            p.unlink()
+    log = bigtrades.log_rows(res)
+    if len(log):
+        if BIGTRADE_LOG.exists():
+            log = pd.concat([pd.read_csv(BIGTRADE_LOG), log], ignore_index=True)
+            log = log.drop_duplicates(["date", "kind", "contract"], keep="first")
+        tmp = BIGTRADE_LOG.with_suffix(".tmp")
+        log.to_csv(tmp, index=False)
+        tmp.replace(BIGTRADE_LOG)
+
+
+def bigtrade_section(results, s: dict, d: str, manual: bool,
+                     workers: int = 4) -> list[str]:
+    """期权大单段。附加信息, 出错只记日志, 不能拖垮整份报告。"""
+    try:
+        snaps = {r["symbol"]: r.pop("bigtrade_snap") for r in results
+                 if r.get("bigtrade_snap") is not None}
+        extra = [x for x in s["bigtrade_extra"] if x not in {r["symbol"] for r in results}]
+        more, errs = fetch_bigtrade_extras(extra, s, workers)
+        snaps.update(more)
+        errs |= {r["symbol"]: r["bigtrade_error"] for r in results if r.get("bigtrade_error")}
+        _print_bigtrade_errs(errs)
+        # 读写各自兜底: 一个坏文件只该少一天确认 / 少记一天, 不能让整段从此不出
+        try:
+            prev = load_prev_bigtrade_snap(d)
+        except Exception as e:
+            print(f"  bigtrades 快照读不了: {type(e).__name__}: {e}")
+            prev = None
+        res = bigtrades.run(prev, snaps, d, s, NYSE_HOLIDAYS, failed=errs)
+        if not manual:
+            try:
+                save_bigtrades(snaps, res, d)
+            except Exception as e:
+                print(f"  bigtrades 没存上: {type(e).__name__}: {e}")
+        return bigtrades.block(
+            res, s, manual_note=("手工跑: 成交量是运行时刻的盘中累计; 这次不存快照"
+                                 if manual else None))
+    except Exception as e:
+        print(f"  bigtrades 失败: {type(e).__name__}: {e}")
+        return []
+
+
+def bigtrade_open_section(s: dict, d: str, manual: bool, only=None,
+                          workers: int = 4) -> list[str]:
+    """开盘报告的期权大单确认: 昨天尾盘的快照对今天的 OI。没有快照 = 整段不出。
+    only = --tickers 指定的标的。只记流水, 不写快照 (那是尾盘的事)。"""
+    try:
+        prev = load_prev_bigtrade_snap(d)
+        if prev is None or prev.empty:
+            return []
+        targets = []
+        want = bigtrades.prev_trading_day(date.fromisoformat(d), NYSE_HOLIDAYS).isoformat()
+        if str(prev["date"].iloc[0]) == want:       # 漏扫过就不用拉了, 反正不能比
+            targets = [x for x in bigtrades.confirm_targets(prev, s)
+                       if only is None or x in only]
+            if not targets:
+                return []
+        oi, errs = fetch_bigtrade_oi(targets, workers)
+        _print_bigtrade_errs(errs)
+        snaps = {x: bigtrades.with_oi(prev[prev["symbol"] == x], v, d) for x, v in oi.items()}
+        if targets and not snaps:
+            return []                               # 全取不到: 日志有原因, 尾盘会再确认
+        res = bigtrades.run(prev, snaps, d, s, NYSE_HOLIDAYS, confirm_only=True,
+                            failed=errs)
+        if not manual:
+            try:
+                save_bigtrades({}, res, d)
+            except Exception as e:
+                print(f"  bigtrades 没存上: {type(e).__name__}: {e}")
+        return bigtrades.open_block(res, s)
+    except Exception as e:
+        print(f"  bigtrades 失败: {type(e).__name__}: {e}")
+        return []
 
 
 def atm_iv30(cc: ChainCache, spot: float, legacy: bool = False) -> float | None:
@@ -3102,6 +3278,11 @@ def analyze_ticker(sym: str, cfg: dict, hist: pd.DataFrame | None,
                                                        r["iv30"])
             except Exception as e:
                 r["optflow_error"] = f"{type(e).__name__}: {e}"
+        if s["bigtrade_enabled"] and not stale_msg:
+            try:
+                r["bigtrade_snap"] = bigtrade_snapshot(cc, tech["close"], s)
+            except Exception as e:
+                r["bigtrade_error"] = f"{type(e).__name__}: {e}"
         rr = r["rr25"]
         gap = (rr or {}).get("spot_gap_pct")
         # 日线**不**陈旧 (日期对得上) 却仍有大幅 forward/现货背离 = 持有成本
@@ -4740,7 +4921,7 @@ def _report_section(name: str, lines: list[str]) -> list[str]:
 def render_close(results, regime, ivdf, now_et, insider_meta=None,
                  revisions_meta=None, mnav_meta=None, shortside_meta=None,
                  btcratio_meta=None, k8_meta=None, events_lines=None,
-                 optflow_lines=None, why_lines=None) -> str:
+                 optflow_lines=None, why_lines=None, bigtrade_lines=None) -> str:
     d = now_et.strftime("%Y-%m-%d")
     lines = [f"# 左右侧 watchlist 扫描 — {d} 尾盘 "
              f"({now_et:%H:%M} ET)", ""]
@@ -4800,6 +4981,7 @@ def render_close(results, regime, ivdf, now_et, insider_meta=None,
     lines += why_lines or []
     lines += _report_section("volprofile", volprofile.block(ordered))
     lines += optflow_lines or []
+    lines += bigtrade_lines or []
     lines += events_lines or []
     lines += insider_block(results, insider_meta)
     lines += k8_block(results, k8_meta)
@@ -4995,7 +5177,8 @@ def open_alerts(results, now_et, s: dict) -> list[tuple[str, str, str]]:
 
 def render_open(results, regime, now_et, s: dict, insider_meta=None,
                 revisions_meta=None, mnav_meta=None, shortside_meta=None,
-                btcratio_meta=None, k8_meta=None, why_lines=None) -> str:
+                btcratio_meta=None, k8_meta=None, why_lines=None,
+                bigtrade_lines=None) -> str:
     d = now_et.strftime("%Y-%m-%d")
     lines = [f"# 开盘异动 — {d} ({now_et:%H:%M} ET)", ""]
     lines += cta_block(regime)
@@ -5016,6 +5199,8 @@ def render_open(results, regime, now_et, s: dict, insider_meta=None,
     k8 = k8_block(results, k8_meta)
     if k8:
         lines += [""] + k8[:-1]
+    if bigtrade_lines:
+        lines += [""] + bigtrade_lines[:-1]
     # 空头面紧跟市场状态 (这里市场状态下面就是异动列表, 不能插在两者之间, 否则异动会
     # 落进空头面的标题下)。和修正段一样单独成节、不进异动列表
     ss = _report_section(
@@ -5680,6 +5865,8 @@ def main() -> int:
                     help="skip 为什么在动 (whymove.py: β 拆解 + 申报/评级/新闻线索)")
     ap.add_argument("--no-optflow", action="store_true",
                     help="skip per-ticker option-flow summary (all expiries' volume; optflow.py)")
+    ap.add_argument("--no-bigtrades", action="store_true",
+                    help="skip per-contract big option trades (volume vs OI; bigtrades.py)")
     ap.add_argument("--no-events", action="store_true",
                     help="skip the next-10-trading-days event table in the close report "
                          "(calendar_events.py)")
@@ -5724,6 +5911,8 @@ def main() -> int:
     settings, tickers = load_config()
     if args.no_optflow:
         settings["optflow_enabled"] = False
+    if args.no_bigtrades:
+        settings["bigtrade_enabled"] = False
     if args.tickers:
         keep = {t.strip().upper() for t in args.tickers.split(",")}
         tickers = {k: v for k, v in tickers.items() if k in keep}
@@ -5868,6 +6057,12 @@ def main() -> int:
                 if r.get("optflow_error")]
         if errs:
             print("  optflow 取不到: " + ", ".join(errs))
+    bigtrade_lines = None
+    if mode == "close" and fetch_options and settings["bigtrade_enabled"]:
+        bigtrade_lines = bigtrade_section(results, settings, d, manual, args.workers)
+    elif mode == "open" and not args.no_options and settings["bigtrade_enabled"]:
+        bigtrade_lines = bigtrade_open_section(
+            settings, d, manual, set(symbols) if args.tickers else None, args.workers)
     if mode == "close":
         if manual:
             for r in results:
@@ -5906,11 +6101,12 @@ def main() -> int:
                         else events_block(results, tickers, now_et.date()))
         report = render_close(results, regime, ivdf, now_et, insider_meta,
                               revisions_meta, mnav_meta, shortside_meta, btcratio_meta,
-                              k8_meta, events_lines, optflow_lines, why_lines)
+                              k8_meta, events_lines, optflow_lines, why_lines,
+                              bigtrade_lines)
     else:
         report = render_open(results, regime, now_et, settings, insider_meta,
                              revisions_meta, mnav_meta, shortside_meta, btcratio_meta,
-                             k8_meta, why_lines)
+                             k8_meta, why_lines, bigtrade_lines)
 
     REPORTS.mkdir(exist_ok=True)
     report_path.write_text(report + "\n", encoding="utf-8")
