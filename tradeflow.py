@@ -10,7 +10,7 @@
 开平仓靠 OCC 的 OI 前后两天对比, 所以只有下一个交易日才知道。
 
 口径:
-- 主动方: 照 moomoo 的标签写, 括号里是我们的判断 —— 成交价在买卖报价之间的位置和标签对得上
+- 主动方: 照 moomoo 的标签写, 行尾是我们的判断 —— 成交价在买卖报价之间的位置和标签对得上
   (靠卖价 = 主动买, 靠买价 = 主动卖) 就不多写; 落在中间 20% 写"把握低", 相反写"存疑"。
   moomoo 自己标中性的才是"不明"。
 - 一组: 同一标的、同一秒、张数接近 1:1 或 1:2 的几条腿。是推断, 不是交易所给的组合标记。
@@ -444,45 +444,62 @@ def _safe(t: str) -> str:
     return re.sub(r"[`*|<>\[\]#]", "", " ".join(t.split()))
 
 
-def _leg_text(x: dict, lots: bool = False) -> str:
-    """lots = 写这条腿自己的张数 (不成组的时候)。"""
+def _leg_text(x: dict, lots: bool = False, exp: bool = True) -> str:
+    """lots = 写这条腿自己的张数 (不成组的时候); exp = 写到期日 (各腿不同的时候)。"""
     verb = {1: "买", -1: "卖", 0: "成交"}[x["side"]]
     root = f"{_root(x)} " if x["symbol"].startswith("^") else ""
+    when = f"{x['exp']} " if exp else ""
     qty = (f" {x['size']:,.0f} 张" if lots
            else f" ×{x['qty']}" if x["qty"] > 1 else "")
-    doubt = {MID: f"成交在中间价, {verb}的把握低", NO_QUOTE: f"没有报价可对, {verb}的把握低",
-             AGAINST: f"价格更像{'卖' if x['side'] > 0 else '买'}, 存疑"}.get(x["doubt"])
-    note = "; ".join(t for t in (x.get("effect"), doubt) if t)
-    return (f"{verb} {root}{x['exp']} {x['strike']:g}{x['cp']}{qty} @{x['price']:.2f}"
-            + (f" ({note})" if note else ""))
+    return f"**{verb}** {root}{when}**{x['strike']:g}{x['cp']}**{qty} @{x['price']:.2f}"
+
+
+def _leg_line(x: dict, lots: bool, exp: bool) -> str:
+    return " · ".join(t for t in (_leg_text(x, lots, exp), x.get("effect"),
+                                  _DOUBT_SHORT.get(x["doubt"])) if t)
+
+
+def _legend(pkgs: list[dict], notes: bool) -> list[str]:
+    """段末的说明, 只解释这次真的出现了的词。"""
+    legs = [x for p in pkgs for x in p["legs"]]
+    seen = {x["doubt"] for x in legs}
+    out = ["买 / 卖是 moomoo 标的主动方"
+           + (", \"成交\" = 它标的中性" if any(not x["side"] for x in legs) else "") + "。"]
+    if seen & {MID, NO_QUOTE}:
+        out.append("把握低 = 成交价在买卖价正中附近, 或没有报价可对。")
+    if AGAINST in seen:
+        out.append("存疑 = 成交价偏向另一边。")
+    if not any(x["effect"] for x in legs):
+        out.append("是开仓还是平仓, 要等下一个交易日的 OI。")
+    out.append("同一秒成交的腿是推断成一组的; 看不到对方原有的持仓, 分不清对冲还是投机"
+               + (", AI 推测只供参考。" if notes else "。"))
+    return ["> " + "".join(out)]
 
 
 def lines(pkgs: list[dict], day: str, notes: dict[int, dict] | None = None) -> list[str]:
-    """报告里的一段。没有够大的 = 整段不出。"""
+    """报告里的一段: 一组一条, 每条腿各占一行。没有够大的 = 整段不出。"""
     if not pkgs:
         return []
     notes = notes or {}
-    out = [f"**谁在主动、怎么配的 — {day} 最大的 {len(pkgs)} 组**", ""]
+    out = [f"### 谁在主动、怎么配的 — {day} 最大的 {len(pkgs)} 组", ""]
     for i, p in enumerate(pkgs):
-        about = "约 " if any(x["doubt"] for x in p["legs"]) else " "
-        net = ("" if p["net"] is None
-               else f", 净{'付' if p['net'] >= 0 else '收'}{about}{_money(abs(p['net']))}")
-        again = f", 当天做了 {p['times']} 次" if p["times"] > 1 else ""
-        size = ("" if p["odd"] else
-                f", {p['units']:,.0f} {'张' if len(p['legs']) == 1 else '组'}")
-        legs = " + ".join(_leg_text(x, p["odd"]) for x in p["legs"])
-        also = ("; 同一秒还有: " + "、".join(_leg_text(x, True) for x in p["also"])
-                if p["also"] else "")
-        out.append(f"- **{p['symbol'].lstrip('^')}** {p['t'][:5]} {structure(p)}{size}: "
-                   f"{legs}{net}{again}{also}")
+        legs = p["legs"]
+        exps = {x["exp"] for x in legs}
+        about = "约 " if any(x["doubt"] for x in legs) else " "
+        head = [f"**{p['symbol'].lstrip('^')}: {structure(p)}**"]
+        if p["net"] is not None:
+            head.append(f"净{'付' if p['net'] >= 0 else '收'}{about}**{_money(abs(p['net']))}**")
+        if not p["odd"]:
+            head.append(f"{p['units']:,.0f} {'张' if len(legs) == 1 else '组'}")
+        if len(exps) == 1:
+            head.append(f"{legs[0]['exp']} 到期")
+        head.append(p["t"][:5] + (f" 起共 {p['times']} 次" if p["times"] > 1 else ""))
+        out.append("- " + " · ".join(head))
+        out += ["  - " + _leg_line(x, p["odd"], len(exps) > 1) for x in legs]
+        if p["also"]:
+            out.append("  - 同一秒还有: " + "、".join(_leg_text(x, True) for x in p["also"]))
         n = notes.get(i)
         if n:
             out.append(f"> AI 推测 (把握{n['confidence']}): {_safe(n['use']).rstrip('。')}。"
                        f"另一种可能: {_safe(n['alt']).rstrip('。')}。")
-    out += ["", "> 买 / 卖照 moomoo 标的写, 它标中性的写\"成交\"; 括号里是程序按成交价位置的判断, "
-                "没提方向 = 和 moomoo 一致。同一秒成交的腿是推断成一组的。"
-                + ("" if any(x["effect"] for p in pkgs for x in p["legs"])
-                   else "是开仓还是平仓, 要等下一个交易日的 OI。")
-                + "对方原有的持仓看不到, 所以分不清对冲还是投机"
-                + (", AI 推测只供参考。" if notes else "。"), ""]
-    return out
+    return out + [""] + _legend(pkgs, bool(notes)) + [""]
