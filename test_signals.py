@@ -12381,11 +12381,13 @@ class TestBigTrades(unittest.TestCase):
 
 
 
-def _ev(option, side, size, price, bid, ask, t="10:47:20", day="2026-12-30", spot=733.6, dte=169):
+def _ev(option, side, size, price, bid, ask, t="10:47:20", day="2026-12-30", spot=733.6, dte=169,
+        oi=None):
     ts = datetime.fromisoformat(f"{day}T{t}").replace(tzinfo=sc.ET).timestamp()
     return {"option": option, "ticker_type": side, "volume": str(size), "price": str(price),
             "bid_price": str(bid), "ask_price": str(ask), "underlying_price": str(spot),
-            "dte": dte, "fill_timestamp": int(ts * 1e6)}
+            "dte": dte, "fill_timestamp": int(ts * 1e6),
+            **({} if oi is None else {"total_open_interest": str(oi)})}
 
 
 class TestTradeFlow(unittest.TestCase):
@@ -12591,7 +12593,8 @@ class TestTradeFlow(unittest.TestCase):
         self.assertNotIn("flow_prev", res)
 
     def test_scanner_adds_flow_and_asks_model_once(self):
-        get = mock.Mock(return_value={"data": {"events": [_ev(*e) for e in self.ROLL]},
+        get = mock.Mock(return_value={"data": {"events": [
+            _ev(*e, oi=o) for e, o in zip(self.ROLL, (10764, None))]},
                                       "pagination": {"completed": True}})
         post = mock.Mock(return_value={"choices": [{"message": {"content": json.dumps({"notes": [
             {"id": "g1", "use": "把保护往后移", "alt": "调整仓位", "confidence": "中"}]})}}]})
@@ -12599,7 +12602,7 @@ class TestTradeFlow(unittest.TestCase):
         self.assertEqual(list(res["confirmed"]["flow"]), ["偏主动买"])
         text = "\n".join(res["flow_prev"])
         self.assertIn("670P @12.72 (开仓)", text)
-        self.assertIn("700P @9.36 +", text)             # 3 月那个到期日没拉过: 不判断开平
+        self.assertIn("700P @9.36 +", text)             # 没给成交前的 OI: 不判断开平
         self.assertIn("把保护往后移", text)
         self.assertIn("也可能是移仓", text)
         full = {"why_no_confirm": None, "stale": [], "failed": [], "confirmed_combos": [], **res}
@@ -12720,10 +12723,21 @@ class TestBigTradesWiring(unittest.TestCase):
         self.assertEqual(list(log["kind"]), ["pending", "confirmed"])
         self.assertEqual(log["contracts"].tolist(), [40000, 35000])
 
+    def test_occ_lookup_fetches_once_and_failure_means_unknown(self):
+        with mock.patch.object(sc, "fetch_occ_oi", side_effect=[{"A": 7}, OSError("x")]) as f:
+            look = sc._occ_oi_lookup()
+            self.assertEqual([look({"symbol": "X", "contract": c}) for c in "AB"], [7.0, 0.0])
+            self.assertEqual([look({"symbol": "Y", "contract": c}) for c in "AB"], [None, None])
+        self.assertEqual(f.call_count, 2)
+        ev = _ev("US.SPY270617P670000", "BUY", 9000, 12.7, 12.6, 12.7)
+        self.assertIsNone(tf_.parse([ev], "SPY", "2026-12-30", sc.ET)[0]["oi"])    # 没给 ≠ 0
+
     def test_flow_history_is_kept_and_upgraded_next_day(self):
         evs = [("US.XYZ270115C110000", "BUY", 30000, 1.05, 1.0, 1.05),
                ("US.XYZ270115C120000", "SELL", 30000, 0.50, 0.50, 0.55)]
-        get = mock.Mock(return_value={"data": {"events": [_ev(*e, day=BT_D0, spot=100.0) for e in evs]},
+        # 120C 在 Yahoo 的链里没有 (快照里也就没有), 原来有 5 万张
+        get = mock.Mock(return_value={"data": {"events": [
+            _ev(*e, day=BT_D0, spot=100.0, oi=o) for e, o in zip(evs, (100, 50000))]},
                                       "pagination": {"completed": True}})
 
         def snap(rows, day):
@@ -12731,8 +12745,10 @@ class TestBigTradesWiring(unittest.TestCase):
             return d.replace({"contract": {"XYZ|2027-01-15|C|110": "XYZ270115C00110000"}})
         day0 = snap([(110, "C", 40000, 1.0, 100)], BT_D0)
         day1 = snap([(110, "C", 0, 1.0, 35100)], BT_D1)
+        occ = mock.Mock(return_value={"XYZ270115C00110000": 35100, "XYZ270115C00120000": 20000})
         with mock.patch.dict(os.environ, {"SCAN_MOOMOO_APP_KEY": "k", "SCAN_MOOMOO_KEY_FILE": "f",
-                                          "SCAN_BIGTRADE_LLM_API_KEY": ""}):
+                                          "SCAN_BIGTRADE_LLM_API_KEY": ""}), \
+                mock.patch.object(sc, "fetch_occ_oi", occ):
             with mock.patch.object(sc, "moomoo_get", get):
                 self._run(BT_D0, manual=True, snap=day0)
                 self.assertFalse(sc.BIGTRADE_FLOW_LOG.exists())      # 手工跑不记
@@ -12751,7 +12767,8 @@ class TestBigTradesWiring(unittest.TestCase):
                     self._run(BT_D1, snap=day1)
         log = pd.read_csv(sc.BIGTRADE_FLOW_LOG)
         self.assertEqual(list(log["stage"]), ["confirmed"] * 2)      # 换掉, 不是重复记
-        self.assertEqual(log["effect"][0], "开仓")
+        self.assertEqual(log["effect"].tolist(), ["开仓", "平仓"])     # 120C 不能当成从 0 开仓
+        self.assertEqual(log["oi_change"].tolist(), [35000, -30000])
         main = pd.read_csv(sc.BIGTRADE_LOG)
         self.assertEqual(len(main), 2)
         self.assertEqual(main.query("kind == 'confirmed'")["flow"].tolist(), ["偏主动买"])

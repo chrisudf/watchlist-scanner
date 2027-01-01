@@ -93,7 +93,10 @@ def parse(events: list[dict], symbol: str, day: str, tz) -> list[dict]:
             "strike": int(code[-8:]) / 1000, "size": size, "price": price,
             "side": aggressor(e.get("ticker_type") or "", price,
                               _f(e.get("bid_price")), _f(e.get("ask_price"))),
-            "spot": _f(e.get("underlying_price")), "dte": int(_f(e.get("dte")))})
+            "spot": _f(e.get("underlying_price")), "dte": int(_f(e.get("dte"))),
+            # 成交前的 OI (当天盘前那份)。没给 = 不知道, 不能当 0
+            "oi": None if e.get("total_open_interest") in (None, "")
+            else _f(e["total_open_interest"])})
     return out
 
 
