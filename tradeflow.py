@@ -13,6 +13,8 @@
 - 主动方: moomoo 的标签和成交价在买卖报价之间的位置要对得上 (靠卖价 = 主动买, 靠买价 =
   主动卖)。落在中间 20% 的一律算"不明", 不采信标签。
 - 一组: 同一标的、同一秒、张数接近 1:1 或 1:2 的几条腿。是推断, 不是交易所给的组合标记。
+  同一秒只剩两笔大单、一买一卖, 张数不成比例也算一组 (2026-12-31 QQQ 卖 15.5 万张 3 月
+  670P、买 21.2 万张 6 月 620P: 换仓时常按金额或 delta 配, 张数不会正好相等)。
 - 开 / 平: OI 增减至少是这组张数的一半才下结论, 否则写"不明"(当天别人也在进出)。
 - 看不到对方原有的持仓, 所以"对冲还是投机"没法确定; AI 那几句只是推测, 单独标出来。
 
@@ -31,6 +33,8 @@ from datetime import datetime, timezone
 MID_BAND = 0.1          # 成交价在买卖价中点上下各这么多 (占价差) 之内 = 看不出主动方
 SIDE_SHARE = 0.8        # 一条腿里同方向的张数占到这么多才算这个方向
 SIZE_TOL = 0.05         # 张数差在这以内算同一组
+ODD_MIN, ODD_RATIO = 5000, 3    # 张数不成比例的两笔: 每笔至少这么多张, 相差不超过这么多倍
+ALSO_SHARE = 0.2        # 同一秒的其他腿, 张数到这组的这么多才顺带列出
 OI_SHARE = 0.5          # OI 变化至少是张数的这么多才判断开 / 平
 DEEP_ITM = 0.10
 NOTE_VERSION = 1        # 改了提示词或事实的格式就加 1, 旧缓存作废
@@ -118,6 +122,22 @@ def _leg(rows: list[dict]) -> dict:
             "price": sum(r["price"] * r["size"] for r in rows) / size}
 
 
+def _groups(legs: list[dict]) -> list[tuple[list[dict], bool]]:
+    """同一秒的腿 → [(一组, 张数是否不成比例)]。"""
+    todo, out = sorted(legs, key=lambda x: -x["size"]), []
+    while todo:
+        top = todo[0]
+        group = [x for x in todo if _near(x["size"], top["size"])
+                 or _near(2 * x["size"], top["size"])]
+        todo = [x for x in todo if x not in group]
+        out.append((group, False))
+    single = [g[0] for g, _ in out if len(g) == 1 and g[0]["size"] >= ODD_MIN]
+    if (len(single) == 2 and single[0]["side"] * single[1]["side"] == -1
+            and single[0]["size"] <= ODD_RATIO * single[1]["size"]):
+        out = [(g, o) for g, o in out if g[0] not in single] + [(single, True)]
+    return out
+
+
 def packages(rows: list[dict]) -> list[dict]:
     """同一秒的腿按张数配成组; 同样的组当天重复做的合并 (times 记次数)。"""
     at = defaultdict(lambda: defaultdict(list))
@@ -125,20 +145,20 @@ def packages(rows: list[dict]) -> list[dict]:
         at[(r["symbol"], r["t"])][r["contract"]].append(r)
     found: dict[tuple, dict] = {}
     for (symbol, t), by in sorted(at.items()):
-        todo = sorted((_leg(v) for v in by.values()), key=lambda x: -x["size"])
-        while todo:
-            top = todo[0]
-            group = [x for x in todo if _near(x["size"], top["size"])
-                     or _near(2 * x["size"], top["size"])]
-            todo = [x for x in todo if x not in group]
+        every = [_leg(v) for v in by.values()]
+        for group, odd in _groups(every):
             unit = min(x["size"] for x in group)
-            legs = sorted(({**x, "qty": 2 if x["size"] > 1.5 * unit else 1} for x in group),
+            legs = sorted(({**x, "qty": 2 if not odd and x["size"] > 1.5 * unit else 1}
+                           for x in group),
                           key=lambda x: (x["exp"], x["strike"], x["cp"]))
             key = (symbol,) + tuple((x["contract"], x["side"], x["qty"]) for x in legs)
             if key not in found:
                 found[key] = {"symbol": symbol, "t": t, "units": 0.0, "times": 0, "legs": legs,
                               "spot": legs[0]["spot"], "value": [0.0] * len(legs),
-                              "sizes": [0.0] * len(legs)}
+                              "sizes": [0.0] * len(legs), "odd": odd,
+                              "also": sorted((x for x in every if x not in group
+                                              and x["size"] >= ALSO_SHARE * unit),
+                                             key=lambda x: -x["size"])[:3]}
             p = found[key]
             p["units"] += unit
             p["times"] += 1
@@ -210,8 +230,16 @@ def _two(a: dict, b: dict, sa: int, sb: int) -> str:
 _KIND = {"C": "call", "P": "put"}
 
 
+def _root(x: dict) -> str:
+    return x["contract"][:-15]
+
+
 def structure(p: dict) -> str:
     """这组是什么。只用程序算得出的事实, 有一条腿方向不明就不起名字。"""
+    return _name(p) + (" (张数不等)" if p["odd"] else "")
+
+
+def _name(p: dict) -> str:
     legs = p["legs"]
     eff = {x["effect"] for x in legs}
     if any(x["side"] == 0 for x in legs):
@@ -220,6 +248,11 @@ def structure(p: dict) -> str:
     if len(legs) == 1:
         x = legs[0]
         return f"{'买' if x['side'] > 0 else '卖'} {_KIND[x['cp']]}"
+    if len(legs) == 2 and len({(x["exp"], x["strike"], x["cp"]) for x in legs}) == 1:
+        # 指数期权每月第三个周五有两种: SPX 上午结算, SPXW 下午结算
+        roots = " / ".join(sorted(map(_root, legs)))
+        return (f"{roots} 互换 (只差上午还是下午结算)" if sides[0] != sides[1]
+                else f"同时{'买' if sides[0] > 0 else '卖'} {roots} 的同一档 {_KIND[legs[0]['cp']]}")
     if eff == {OPEN, CLOSE} and len(legs) == 2:
         if legs[0]["cp"] == legs[1]["cp"] and sides[0] != sides[1]:
             return "移仓"
@@ -301,13 +334,18 @@ def facts(pkgs: list[dict]) -> list[dict]:
             "id": f"g{i}", "underlying": p["symbol"].lstrip("^"), "spot": round(p["spot"], 2),
             "structure": structure(p), "times_today": p["times"],
             "net_premium_usd": None if p["net"] is None else round(p["net"]),
-            "legs": [{"side": _SIDE[x["side"]], "type": _KIND[x["cp"]], "strike": x["strike"],
-                      "expiry": x["exp"], "days_left": x["dte"], "contracts": round(x["size"]),
-                      "price": round(x["price"], 2),
-                      "strike_vs_spot_pct": round((x["strike"] / x["spot"] - 1) * 100, 1)
-                      if x["spot"] else None,
-                      "open_close": x["effect"]} for x in p["legs"]]})
+            "legs": [_fact(x) for x in p["legs"]],
+            "same_second_other_trades": [_fact(x) for x in p["also"]]})
     return out
+
+
+def _fact(x: dict) -> dict:
+    return {"side": _SIDE[x["side"]], "series": _root(x), "type": _KIND[x["cp"]],
+            "strike": x["strike"], "expiry": x["exp"], "days_left": x["dte"],
+            "contracts": round(x["size"]), "price": round(x["price"], 2),
+            "strike_vs_spot_pct": round((x["strike"] / x["spot"] - 1) * 100, 1)
+            if x["spot"] else None,
+            "open_close": x.get("effect", UNKNOWN)}
 
 
 def payload(pkgs: list[dict], model: str) -> dict:
@@ -352,11 +390,14 @@ def _safe(t: str) -> str:
     return re.sub(r"[`*|<>\[\]#]", "", " ".join(t.split()))
 
 
-def _leg_text(x: dict) -> str:
+def _leg_text(x: dict, lots: bool = False) -> str:
+    """lots = 写这条腿自己的张数 (不成组的时候)。"""
     verb = {1: "买", -1: "卖", 0: "成交"}[x["side"]]
-    qty = f" ×{x['qty']}" if x["qty"] > 1 else ""
-    return (f"{verb} {x['exp']} {x['strike']:g}{x['cp']}{qty} @{x['price']:.2f}"
-            + (f" ({x['effect']})" if x["effect"] else ""))
+    root = f"{_root(x)} " if x["symbol"].startswith("^") else ""
+    qty = (f" {x['size']:,.0f} 张" if lots
+           else f" ×{x['qty']}" if x["qty"] > 1 else "")
+    return (f"{verb} {root}{x['exp']} {x['strike']:g}{x['cp']}{qty} @{x['price']:.2f}"
+            + (f" ({x['effect']})" if x.get("effect") else ""))
 
 
 def lines(pkgs: list[dict], day: str, notes: dict[int, dict] | None = None) -> list[str]:
@@ -369,9 +410,13 @@ def lines(pkgs: list[dict], day: str, notes: dict[int, dict] | None = None) -> l
         net = ("" if p["net"] is None
                else f", 净{'付' if p['net'] >= 0 else '收'} {_money(abs(p['net']))}")
         again = f", 当天做了 {p['times']} 次" if p["times"] > 1 else ""
-        unit = "张" if len(p["legs"]) == 1 else "组"
-        out.append(f"- **{p['symbol'].lstrip('^')}** {p['t'][:5]} {structure(p)}, "
-                   f"{p['units']:,.0f} {unit}: {' + '.join(map(_leg_text, p['legs']))}{net}{again}")
+        size = ("" if p["odd"] else
+                f", {p['units']:,.0f} {'张' if len(p['legs']) == 1 else '组'}")
+        legs = " + ".join(_leg_text(x, p["odd"]) for x in p["legs"])
+        also = ("; 同一秒还有: " + "、".join(_leg_text(x, True) for x in p["also"])
+                if p["also"] else "")
+        out.append(f"- **{p['symbol'].lstrip('^')}** {p['t'][:5]} {structure(p)}{size}: "
+                   f"{legs}{net}{again}{also}")
         n = notes.get(i)
         if n:
             out.append(f"> AI 推测 (把握{n['confidence']}): {_safe(n['use']).rstrip('。')}。"

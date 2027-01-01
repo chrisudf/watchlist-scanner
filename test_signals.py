@@ -12463,6 +12463,44 @@ class TestTradeFlow(unittest.TestCase):
                          "put 价差 + 卖 call (领口)")
         self.assertEqual(name(("P700", "SELL", n), ("P720", "BUY", 2 * n)), "1:2 比例组合")
 
+    def test_uneven_roll_in_the_same_second(self):
+        # 2026-12-31 12:45:17 QQQ: 卖 3 月 670P、买 6 月 620P (分两笔), 张数 1 : 1.37
+        evs = [("US.QQQ270319P670000", "SELL", 155300, 30.56, 30.55, 30.80),
+               ("US.QQQ270617P620000", "BUY", 99200, 25.07, 24.88, 25.09),
+               ("US.QQQ270617P620000", "BUY", 112800, 25.08, 24.88, 25.09)]
+        p = self.one(evs)
+        self.assertEqual(tf_.structure(p), "日历 / 对角价差, 也可能是移仓 (张数不等)")
+        text = "\n".join(tf_.lines([p], self.DAY))
+        self.assertIn("卖 2027-03-19 670P 155,300 张 @30.56 + 买 2027-06-17 620P 212,000 张", text)
+        self.assertNotIn(" 组: ", text)
+        a, b = "QQQ270319P00670000", "QQQ270617P00620000"
+        p = self.one(evs, {a: 173251, b: 16541}, {a: 20000, b: 228000})
+        self.assertEqual(tf_.structure(p), "移仓 (张数不等)")
+        # 同方向、相差太多、太小的不硬配
+        for size, side in ((155300, "BUY"), (40000, "SELL"), (4000, "SELL")):
+            px = (30.79 if side == "BUY" else 30.56)
+            r = self.rows([("US.QQQ270319P670000", side, size, px, 30.55, 30.80), *evs[1:]])
+            self.assertEqual(len(tf_.packages(r)), 2, (size, side))
+
+    def test_index_am_pm_series_are_told_apart(self):
+        p, = tf_.packages(self.rows([
+            ("US.SPXW270521P7050000", "SELL", 3700, 199.38, 199.3, 200.7),
+            ("US.SPX270521P7050000", "BUY", 3700, 199.83, 199, 200.1)], "^SPX"))
+        self.assertEqual(tf_.structure(p), "SPX / SPXW 互换 (只差上午还是下午结算)")
+        self.assertIn("卖 SPXW 2027-05-21 7050P", "\n".join(tf_.lines([p], self.DAY)))
+
+    def test_other_trades_in_the_same_second_are_shown(self):
+        p = max(tf_.packages(self.rows([
+            ("US.SPX270219C7380000", "SELL", 5675, 105, 105, 109.7),
+            ("US.SPX270219C7465000", "SELL", 5675, 67.5, 67.5, 71.1),
+            ("US.SPX270115C7500000", "BUY", 3405, 6.9, 6.6, 7),
+            ("US.SPX270115C7600000", "BUY", 500, 1.6, 1.4, 1.65)], "^SPX")),
+            key=lambda x: x["gross"])
+        text = "\n".join(tf_.lines([p], self.DAY))
+        self.assertIn("同一秒还有: 买 SPX 2027-01-15 7500C 3,405 张 @6.90", text)
+        self.assertNotIn("7600C", text)                  # 太小的不列
+        self.assertEqual(len(tf_.facts([p])[0]["same_second_other_trades"]), 1)
+
     def test_closing_is_named_by_the_old_position(self):
         a, b = "SPY270108C00750000", "SPY270108C00765000"
         p = self.one([("US.SPY270108C750000", "SELL", 27890, 2.40, 2.40, 2.45),
