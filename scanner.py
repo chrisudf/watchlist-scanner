@@ -90,6 +90,7 @@ IV_HISTORY = DATA / "iv_history.csv"
 OPTFLOW_HISTORY = DATA / "optflow_history.csv"   # 期权异动的自建基线 (optflow.py)
 BIGTRADE_SNAPS = DATA / "optchain"               # 逐合约快照, 每个尾盘一份 (bigtrades.py)
 BIGTRADE_LOG = DATA / "bigtrades.csv"            # 列出过的期权大单流水
+BIGTRADE_FLOW_LOG = DATA / "bigtrade_flow.csv"   # 大单的方向 / 配对 / 开平仓流水 (tradeflow.py)
 BIGTRADE_NOTES = DATA / "bigtrade_notes.json"    # 大单的 AI 解读, 同一组不问第二次
 # iv_history.csv 里 iv30 的算法版本 (2026-09-28, lesson.md "30 天平值 IV 换算法")。
 # 自建 IVP 只拿同一版本的行排位, 旧版本的行留在文件里备查、不参与 —— 换算法
@@ -1842,10 +1843,26 @@ def save_bigtrades(snaps: dict, res: dict, d: str, keep: int = 5) -> None:
     if len(log):
         if BIGTRADE_LOG.exists():
             log = pd.concat([pd.read_csv(BIGTRADE_LOG), log], ignore_index=True)
-            log = log.drop_duplicates(["date", "kind", "contract"], keep="first")
-        tmp = BIGTRADE_LOG.with_suffix(".tmp")
-        log.to_csv(tmp, index=False)
-        tmp.replace(BIGTRADE_LOG)
+            keys = ["date", "kind", "contract"]
+            # 开盘那次没取到方向, 尾盘取到了 = 补进第一次记的那行
+            log["flow"] = log.groupby(keys)["flow"].transform("first")
+            log = log.drop_duplicates(keys, keep="first")
+        _replace_csv(log, BIGTRADE_LOG)
+    if res.get("flow_log"):
+        new = pd.DataFrame(res["flow_log"], columns=tradeflow.LOG_COLS)
+        if BIGTRADE_FLOW_LOG.exists():
+            # 第二天的版本有全天成交和开平仓, 整个换掉这只票当天记的那些
+            old = pd.read_csv(BIGTRADE_FLOW_LOG)
+            done = set(zip(new["date"], new["symbol"]))
+            keep = [k not in done for k in zip(old["date"], old["symbol"])]
+            new = pd.concat([old[keep], new], ignore_index=True)
+        _replace_csv(new, BIGTRADE_FLOW_LOG)
+
+
+def _replace_csv(df: pd.DataFrame, path) -> None:
+    tmp = path.with_suffix(".tmp")           # 写一半被杀不能毁掉攒下来的历史
+    df.to_csv(tmp, index=False)
+    tmp.replace(path)
 
 
 def moomoo_ready() -> bool:
@@ -1971,6 +1988,9 @@ def add_trade_flow(res: dict, prev, after, d: str, s: dict, manual: bool) -> Non
             if slot == "flow_prev":
                 tradeflow.mark_effect(
                     pkgs, _snap_oi({y: g for y, g in prev.groupby("symbol")}), after)
+            res.setdefault("flow_log", []).extend(tradeflow.log_rows(
+                tradeflow.select(pkgs, s, 10 ** 6), day,
+                "confirmed" if slot == "flow_prev" else "pending"))
             pkgs = tradeflow.select(pkgs, s)
             notes = bigtrade_notes(pkgs, day, manual) if slot == "flow_prev" else {}
             res[slot] = tradeflow.lines(pkgs, day, notes)
