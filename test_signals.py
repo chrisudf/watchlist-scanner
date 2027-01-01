@@ -12899,8 +12899,9 @@ class TestBigTradesWiring(unittest.TestCase):
     def test_kept_ignores_expired_and_nets_open_and_close(self):
         alive = _bt_snap([(110, "C", 1000, 1.0, 100), (90, "P", 1000, 1.0, 900)])
         dead = _bt_snap([(100, "C", 50000, 1.0, 80000)], exp=BT_D0)          # 昨天到期
-        now = _bt_snap([(110, "C", 0, 1.0, 700), (90, "P", 0, 1.0, 800)], BT_D1)
-        k = bt_.kept(pd.concat([alive, dead]), now)
+        idle = _bt_snap([(120, "C", 0, 1.0, 10)])                            # 快照时没成交
+        now = _bt_snap([(110, "C", 0, 1.0, 700), (90, "P", 0, 1.0, 800), (120, "C", 0, 1.0, 9000)], BT_D1)
+        k = bt_.kept(pd.concat([alive, dead, idle]), now)
         self.assertEqual(k, {"volume": 2000.0, "net": 500.0, "call": 600.0, "put": -100.0})
         self.assertIsNone(bt_.kept(dead, now))                               # 没有活着的成交
         text = "\n".join(bt_._kept_lines({"prev_day": BT_D0, "kept": {"^XYZ": k}}))

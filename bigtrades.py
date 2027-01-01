@@ -185,9 +185,10 @@ def confirmed(prev: pd.DataFrame, snap: pd.DataFrame, today: str,
 def kept(prev: pd.DataFrame, snap: pd.DataFrame) -> dict | None:
     """整个标的: 昨天的成交有多少留成了持仓。net / volume = 留仓率。
 
-    只算昨天收盘后还活着的合约 —— 当天到期的第二天 OI 必然归零, 混进来就不是"平仓"了。
-    开仓和平仓互相抵消, 所以留仓率低不等于没人开仓; 成交量截至快照时刻, 会略微高估。"""
-    p = prev[(prev["exp"] > prev["date"]) & prev["exp"].isin(set(snap["exp"]))]
+    只算昨天收盘后还活着的合约 —— 当天到期的第二天 OI 必然归零, 混进来就不是"平仓"了;
+    也只算快照时已有成交的, 没成交的合约 OI 变了 (之后才成交 / 合约调整) 和分母对不上。
+    开仓和平仓互相抵消, 所以留仓率低不等于没人开仓; 成交量截至快照时刻, 会略有偏差。"""
+    p = prev[(prev["volume"] > 0) & (prev["exp"] > prev["date"]) & prev["exp"].isin(set(snap["exp"]))]
     vol = p["volume"].sum()
     if vol <= 0:
         return None
