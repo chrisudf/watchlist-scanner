@@ -12446,6 +12446,11 @@ class TestTradeFlow(unittest.TestCase):
         sure = ("US.SPY270331P685000", "BUY", 20002, 10.68, 10.52, 10.68)
         both = self.one([(*sure, "10:00:00"), (*evs[1], "11:00:00")])
         self.assertEqual((both["times"], both["legs"][0]["doubt"]), (2, "mid"))
+        # 一次中间价、一次和标签相反 = 存疑, 和先后无关
+        bad_leg = ("US.SPY270331P685000", "BUY", 20002, 10.52, 10.52, 10.68)
+        for a, b in ((evs[1], bad_leg), (bad_leg, evs[1])):
+            both = self.one([(*a, "10:00:00"), (*b, "11:00:00")])
+            self.assertEqual(both["legs"][0]["doubt"], "against")
         # 张数不成比例的, 方向没把握就不硬配
         odd = self.rows([evs[1], ("US.SPY270331P578000", "SELL", 12000, 2.23, 2.23, 2.29)])
         self.assertEqual(len(tf_.packages(odd)), 2)

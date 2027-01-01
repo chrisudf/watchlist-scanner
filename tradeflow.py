@@ -42,6 +42,7 @@ NOTE_VERSION = 2        # 改了提示词或事实的格式就加 1, 旧缓存�
 
 # 对 moomoo 标签的判断 (空 = 价格和标签对得上)
 MID, AGAINST, NO_QUOTE = "mid", "against", "no_quote"
+_DOUBT_RANK = ("", NO_QUOTE, MID, AGAINST)       # 越往后越不可信
 OPEN, CLOSE, MIXED, UNKNOWN = "开仓", "平仓", "开平不明", ""
 _CODE_RE = re.compile(r"^US\.([A-Z]+)(\d{6})([CP])(\d+)$")
 
@@ -184,7 +185,7 @@ def packages(rows: list[dict]) -> list[dict]:
             p["units"] += unit
             p["times"] += 1
             for x, new in zip(p["legs"], legs):
-                x["doubt"] = x["doubt"] or new["doubt"]     # 有一次没把握, 合起来就没把握
+                x["doubt"] = max(x["doubt"], new["doubt"], key=_DOUBT_RANK.index)   # 取最弱的
             p["value"] = [v + x["price"] * x["size"] * 100 for v, x in zip(p["value"], legs)]
             p["sizes"] = [n + x["size"] for n, x in zip(p["sizes"], legs)]
     for p in found.values():
