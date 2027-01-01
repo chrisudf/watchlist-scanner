@@ -10,8 +10,9 @@
 开平仓靠 OCC 的 OI 前后两天对比, 所以只有下一个交易日才知道。
 
 口径:
-- 主动方: moomoo 的标签和成交价在买卖报价之间的位置要对得上 (靠卖价 = 主动买, 靠买价 =
-  主动卖)。落在中间 20% 的一律算"不明", 不采信标签。
+- 主动方: 照 moomoo 的标签写, 行尾是我们的判断 —— 成交价在买卖报价之间的位置和标签对得上
+  (靠卖价 = 主动买, 靠买价 = 主动卖) 就不多写; 落在中间 20% 写"把握低", 相反写"存疑"。
+  moomoo 自己标中性的才是"不明"。
 - 一组: 同一标的、同一秒、张数接近 1:1 或 1:2 的几条腿。是推断, 不是交易所给的组合标记。
   同一秒只剩两笔大单、一买一卖, 张数不成比例也算一组 (2026-12-31 QQQ 卖 15.5 万张 3 月
   670P、买 21.2 万张 6 月 620P: 换仓时常按金额或 delta 配, 张数不会正好相等)。
@@ -30,15 +31,18 @@ import re
 from collections import defaultdict
 from datetime import datetime, timezone
 
-MID_BAND = 0.1          # 成交价在买卖价中点上下各这么多 (占价差) 之内 = 看不出主动方
+MID_BAND = 0.1          # 成交价在买卖价中点上下各这么多 (占价差) 之内 = 主动方把握低
 SIDE_SHARE = 0.8        # 一条腿里同方向的张数占到这么多才算这个方向
 SIZE_TOL = 0.05         # 张数差在这以内算同一组
 ODD_MIN, ODD_RATIO = 5000, 3    # 张数不成比例的两笔: 每笔至少这么多张, 相差不超过这么多倍
 ALSO_SHARE = 0.2        # 同一秒的其他腿, 张数到这组的这么多才顺带列出
 OI_SHARE = 0.5          # OI 变化至少是张数的这么多才判断开 / 平
 DEEP_ITM = 0.10
-NOTE_VERSION = 1        # 改了提示词或事实的格式就加 1, 旧缓存作废
+NOTE_VERSION = 2        # 改了提示词或事实的格式就加 1, 旧缓存作废
 
+# 对 moomoo 标签的判断 (空 = 价格和标签对得上)
+MID, AGAINST, NO_QUOTE = "mid", "against", "no_quote"
+_DOUBT_RANK = ("", NO_QUOTE, MID, AGAINST)       # 越往后越不可信
 OPEN, CLOSE, MIXED, UNKNOWN = "开仓", "平仓", "开平不明", ""
 _CODE_RE = re.compile(r"^US\.([A-Z]+)(\d{6})([CP])(\d+)$")
 
@@ -63,16 +67,15 @@ def _f(x) -> float:
         return 0.0
 
 
-def aggressor(label: str, price: float, bid: float, ask: float) -> int:
-    """1 = 主动买, -1 = 主动卖, 0 = 看不出来。"""
+def aggressor(label: str, price: float, bid: float, ask: float) -> tuple[int, str]:
+    """(moomoo 标的主动方, 我们的判断)。1 = 主动买, -1 = 主动卖, 0 = 它标的中性。"""
+    side = {"BUY": 1, "SELL": -1}.get(label, 0)
+    if not side:
+        return 0, ""
     if not (0 < bid < ask):
-        return 0
-    pos = (price - bid) / (ask - bid)
-    if label == "BUY" and pos > 0.5 + MID_BAND:
-        return 1
-    if label == "SELL" and pos < 0.5 - MID_BAND:
-        return -1
-    return 0
+        return side, NO_QUOTE
+    lean = side * ((price - bid) / (ask - bid) - 0.5)       # 正 = 价格和标签同一边
+    return side, "" if lean > MID_BAND else AGAINST if lean < -MID_BAND else MID
 
 
 def parse(events: list[dict], symbol: str, day: str, tz) -> list[dict]:
@@ -87,17 +90,34 @@ def parse(events: list[dict], symbol: str, day: str, tz) -> list[dict]:
         if t.date().isoformat() != day:
             continue
         ymd = code[-15:-9]
+        side, doubt = aggressor(e.get("ticker_type") or "", price,
+                                _f(e.get("bid_price")), _f(e.get("ask_price")))
         out.append({
             "symbol": symbol, "contract": code, "t": t.strftime("%H:%M:%S"),
             "exp": f"20{ymd[:2]}-{ymd[2:4]}-{ymd[4:]}", "cp": code[-9],
             "strike": int(code[-8:]) / 1000, "size": size, "price": price,
-            "side": aggressor(e.get("ticker_type") or "", price,
-                              _f(e.get("bid_price")), _f(e.get("ask_price"))),
+            "side": side, "doubt": doubt,
             "spot": _f(e.get("underlying_price")), "dte": int(_f(e.get("dte"))),
             # 成交前的 OI (当天盘前那份)。没给 = 不知道, 不能当 0
             "oi": None if e.get("total_open_interest") in (None, "")
             else _f(e["total_open_interest"])})
     return out
+
+
+def _lean(rows: list[dict]) -> tuple[int, str]:
+    """几笔合起来的 (主动方, 判断)。同方向的占到 SIDE_SHARE 才算这个方向;
+    其中价格也对得上的够 SIDE_SHARE 就不存疑, 否则取张数最多的那种疑问。"""
+    size = sum(r["size"] for r in rows)
+    for s in (1, -1):
+        same = [r for r in rows if r["side"] == s]
+        if same and sum(r["size"] for r in same) >= SIDE_SHARE * size:
+            by = defaultdict(float)
+            for r in same:
+                by[r["doubt"]] += r["size"]
+            if by.pop("", 0.0) >= SIDE_SHARE * size or not by:
+                return s, ""
+            return s, max(by, key=by.get)
+    return 0, ""
 
 
 def flow_label(rows: list[dict], contract: str, traded: float) -> str:
@@ -106,10 +126,9 @@ def flow_label(rows: list[dict], contract: str, traded: float) -> str:
     total = sum(x["size"] for x in r)
     if not total or total < 0.5 * traded:
         return ""
-    for sign, name in ((1, "偏主动买"), (-1, "偏主动卖")):
-        if sum(x["size"] for x in r if x["side"] == sign) >= SIDE_SHARE * total:
-            return name
-    return "方向不明"
+    side, doubt = _lean(r)
+    return ({1: "偏主动买", -1: "偏主动卖", 0: "方向不明"}[side]
+            + (f" ({_DOUBT_SHORT[doubt]})" if doubt else ""))
 
 
 def _near(a: float, b: float) -> bool:
@@ -119,9 +138,8 @@ def _near(a: float, b: float) -> bool:
 def _leg(rows: list[dict]) -> dict:
     """同一秒同一合约的几笔 → 一条腿。"""
     size = sum(r["size"] for r in rows)
-    side = next((s for s in (1, -1)
-                 if sum(r["size"] for r in rows if r["side"] == s) >= SIDE_SHARE * size), 0)
-    return {**rows[0], "size": size, "side": side,
+    side, doubt = _lean(rows)
+    return {**rows[0], "size": size, "side": side, "doubt": doubt,
             "price": sum(r["price"] * r["size"] for r in rows) / size}
 
 
@@ -136,6 +154,7 @@ def _groups(legs: list[dict]) -> list[tuple[list[dict], bool]]:
         out.append((group, False))
     single = [g[0] for g, _ in out if len(g) == 1 and g[0]["size"] >= ODD_MIN]
     if (len(single) == 2 and single[0]["side"] * single[1]["side"] == -1
+            and not any(x["doubt"] for x in single)     # 张数对不上, 方向再没把握就别硬配
             and single[0]["size"] <= ODD_RATIO * single[1]["size"]):
         out = [(g, o) for g, o in out if g[0] not in single] + [(single, True)]
     return out
@@ -165,6 +184,8 @@ def packages(rows: list[dict]) -> list[dict]:
             p = found[key]
             p["units"] += unit
             p["times"] += 1
+            for x, new in zip(p["legs"], legs):
+                x["doubt"] = max(x["doubt"], new["doubt"], key=_DOUBT_RANK.index)   # 取最弱的
             p["value"] = [v + x["price"] * x["size"] * 100 for v, x in zip(p["value"], legs)]
             p["sizes"] = [n + x["size"] for n, x in zip(p["sizes"], legs)]
     for p in found.values():
@@ -187,7 +208,7 @@ def _deep(x: dict) -> bool:
 
 def select(pkgs: list[dict], s: dict, rows: int | None = None) -> list[dict]:
     """够大才列, 门槛和 bigtrades 相同。全是深度实值的不列 (多半是融资 / 提前行权套利),
-    每条腿都看不出方向的也不列 (上面的表里已经有了, 这里说不出更多)。
+    每条腿 moomoo 都标中性的也不列 (上面的表里已经有了, 这里说不出更多)。
     rows = 最多几组, 默认按设置; 存历史时传个大数, 够门槛的都留。"""
     out = [p for p in pkgs
            if p["units"] * max(x["qty"] for x in p["legs"]) >= s["bigtrade_min_contracts"]
@@ -213,14 +234,15 @@ def mark_effect(pkgs: list[dict], before, after) -> None:
 
 
 LOG_COLS = ["date", "stage", "symbol", "group", "time", "structure", "units", "times",
-            "net_premium", "contract", "exp", "strike", "cp", "side", "contracts", "price",
+            "net_premium", "contract", "exp", "strike", "cp", "side", "doubt", "contracts", "price",
             "spot", "effect", "oi_change"]
 
 
 def log_rows(pkgs: list[dict], day: str, stage: str) -> list[list]:
     """历史流水 (以后按方向复盘用): 一条腿一行, 同一组的 group 相同。
     stage: pending = 成交当天记的, confirmed = 第二天有了 OI 之后记的。
-    side: 1 主动买 / -1 主动卖 / 0 不明。"""
+    side: moomoo 标的, 1 主动买 / -1 主动卖 / 0 中性。doubt: 我们的判断, 空 = 价格对得上,
+    mid = 成交在中间价, against = 价格偏另一边, no_quote = 没有报价。"""
     out, n = [], defaultdict(int)
     for p in pkgs:
         n[p["symbol"]] += 1
@@ -229,7 +251,7 @@ def log_rows(pkgs: list[dict], day: str, stage: str) -> list[list]:
                         round(p["units"]), p["times"],
                         None if p["net"] is None else round(p["net"]),
                         x["contract"], x["exp"], x["strike"], x["cp"], x["side"],
-                        round(x["size"]), round(x["price"], 4), x["spot"],
+                        x["doubt"] or None, round(x["size"]), round(x["price"], 4), x["spot"],
                         x["effect"] or None, x.get("oi_change")])
     return out
 
@@ -261,8 +283,11 @@ def _root(x: dict) -> str:
 
 
 def structure(p: dict) -> str:
-    """这组是什么。只用程序算得出的事实, 有一条腿方向不明就不起名字。"""
-    return _name(p) + (" (张数不等)" if p["odd"] else "")
+    """这组是什么。只用程序算得出的事实, 有一条腿方向不明就不起名字, 有存疑的写"可能是"。"""
+    name = _name(p)
+    maybe = (any(x["doubt"] for x in p["legs"]) and all(x["side"] for x in p["legs"])
+             and not name.endswith(("组合", "一条腿开仓")))       # 这两种名字本来就没说方向
+    return (("可能是 " if name[0].isascii() else "可能是") if maybe else "") + name + (" (张数不等)" if p["odd"] else "")
 
 
 def _name(p: dict) -> str:
@@ -317,7 +342,8 @@ SYSTEM = (
     "规则:\n"
     "- 只能根据给出的事实推断, 不要补充新闻、宏观事件或没有给出的持仓。\n"
     "- 对方原有的持仓看不到; 结论要取决于这一点时, 直接说明。\n"
-    "- side 是主动方; '不明' 就是不知道, 不要替它选方向, confidence 给低。\n"
+    "- side 是主动方; '不明' 就是不知道, 不要替它选方向; 不明或带 '把握低'、'存疑' 的, "
+    "confidence 给低。\n"
     "- open_close: 平仓说明在了结旧仓, 不能说成新的押注。空 = 还不知道。\n"
     "- 不要写任何数字 (价格、张数、日期、百分比都由程序显示), 也不要用汉字写数量。\n"
     "- 不要给买卖建议, 不要预测涨跌。\n"
@@ -342,13 +368,14 @@ _ZH_NUM_RE = re.compile(r"[一二三四五六七八九十百千万亿两半几�
                         r"(?:多|余)?(?:张|手|倍|成|份|组|次|点|元|美元|块|天|日|周|个月|月|年|季|个百分点)"
                         r"|百分之|[十百千万亿]{2,}|[二三四五六七八九两]成")
 NOTE_CHARS = 90
+_DOUBT_SHORT = {MID: "把握低", AGAINST: "存疑", NO_QUOTE: "把握低"}
 _SIDE = {1: "主动买", -1: "主动卖", 0: "不明"}
 
 
 def note_key(p: dict, day: str) -> str:
     """缓存的键: 事实变了 (比如开平仓有了结论) 就是新的一条。"""
     return "|".join([str(NOTE_VERSION), day, p["symbol"]]
-                    + [f"{x['contract']}:{x['side']}:{x['qty']}:{x['effect']}:{x['size']:.0f}"
+                    + [f"{x['contract']}:{x['side']}{x['doubt']}:{x['qty']}:{x['effect']}:{x['size']:.0f}"
                        for x in p["legs"]])
 
 
@@ -366,7 +393,8 @@ def facts(pkgs: list[dict]) -> list[dict]:
 
 
 def _fact(x: dict) -> dict:
-    return {"side": _SIDE[x["side"]], "series": _root(x), "type": _KIND[x["cp"]],
+    return {"side": _SIDE[x["side"]] + (f" ({_DOUBT_SHORT[x['doubt']]})" if x["doubt"] else ""),
+            "series": _root(x), "type": _KIND[x["cp"]],
             "strike": x["strike"], "expiry": x["exp"], "days_left": x["dte"],
             "contracts": round(x["size"]), "price": round(x["price"], 2),
             "strike_vs_spot_pct": round((x["strike"] / x["spot"] - 1) * 100, 1)
@@ -416,40 +444,62 @@ def _safe(t: str) -> str:
     return re.sub(r"[`*|<>\[\]#]", "", " ".join(t.split()))
 
 
-def _leg_text(x: dict, lots: bool = False) -> str:
-    """lots = 写这条腿自己的张数 (不成组的时候)。"""
+def _leg_text(x: dict, lots: bool = False, exp: bool = True) -> str:
+    """lots = 写这条腿自己的张数 (不成组的时候); exp = 写到期日 (各腿不同的时候)。"""
     verb = {1: "买", -1: "卖", 0: "成交"}[x["side"]]
     root = f"{_root(x)} " if x["symbol"].startswith("^") else ""
+    when = f"{x['exp']} " if exp else ""
     qty = (f" {x['size']:,.0f} 张" if lots
            else f" ×{x['qty']}" if x["qty"] > 1 else "")
-    return (f"{verb} {root}{x['exp']} {x['strike']:g}{x['cp']}{qty} @{x['price']:.2f}"
-            + (f" ({x['effect']})" if x.get("effect") else ""))
+    return f"**{verb}** {root}{when}**{x['strike']:g}{x['cp']}**{qty} @{x['price']:.2f}"
+
+
+def _leg_line(x: dict, lots: bool, exp: bool) -> str:
+    return " · ".join(t for t in (_leg_text(x, lots, exp), x.get("effect"),
+                                  _DOUBT_SHORT.get(x["doubt"])) if t)
+
+
+def _legend(pkgs: list[dict], notes: bool) -> list[str]:
+    """段末的说明, 只解释这次真的出现了的词。"""
+    legs = [x for p in pkgs for x in p["legs"]]
+    seen = {x["doubt"] for x in legs}
+    out = ["买 / 卖是 moomoo 标的主动方"
+           + (", \"成交\" = 它标的中性" if any(not x["side"] for x in legs) else "") + "。"]
+    if seen & {MID, NO_QUOTE}:
+        out.append("把握低 = 成交价在买卖价正中附近, 或没有报价可对。")
+    if AGAINST in seen:
+        out.append("存疑 = 成交价偏向另一边。")
+    if not any(x["effect"] for x in legs):
+        out.append("是开仓还是平仓, 要等下一个交易日的 OI。")
+    out.append("同一秒成交的腿是推断成一组的; 看不到对方原有的持仓, 分不清对冲还是投机"
+               + (", AI 推测只供参考。" if notes else "。"))
+    return ["> " + "".join(out)]
 
 
 def lines(pkgs: list[dict], day: str, notes: dict[int, dict] | None = None) -> list[str]:
-    """报告里的一段。没有够大的 = 整段不出。"""
+    """报告里的一段: 一组一条, 每条腿各占一行。没有够大的 = 整段不出。"""
     if not pkgs:
         return []
     notes = notes or {}
-    out = [f"**谁在主动、怎么配的 — {day} 最大的 {len(pkgs)} 组**", ""]
+    out = [f"### 谁在主动、怎么配的 — {day} 最大的 {len(pkgs)} 组", ""]
     for i, p in enumerate(pkgs):
-        net = ("" if p["net"] is None
-               else f", 净{'付' if p['net'] >= 0 else '收'} {_money(abs(p['net']))}")
-        again = f", 当天做了 {p['times']} 次" if p["times"] > 1 else ""
-        size = ("" if p["odd"] else
-                f", {p['units']:,.0f} {'张' if len(p['legs']) == 1 else '组'}")
-        legs = " + ".join(_leg_text(x, p["odd"]) for x in p["legs"])
-        also = ("; 同一秒还有: " + "、".join(_leg_text(x, True) for x in p["also"])
-                if p["also"] else "")
-        out.append(f"- **{p['symbol'].lstrip('^')}** {p['t'][:5]} {structure(p)}{size}: "
-                   f"{legs}{net}{again}{also}")
+        legs = p["legs"]
+        exps = {x["exp"] for x in legs}
+        about = "约 " if any(x["doubt"] for x in legs) else " "
+        head = [f"**{p['symbol'].lstrip('^')}: {structure(p)}**"]
+        if p["net"] is not None:
+            head.append(f"净{'付' if p['net'] >= 0 else '收'}{about}**{_money(abs(p['net']))}**")
+        if not p["odd"]:
+            head.append(f"{p['units']:,.0f} {'张' if len(legs) == 1 else '组'}")
+        if len(exps) == 1:
+            head.append(f"{legs[0]['exp']} 到期")
+        head.append(p["t"][:5] + (f" 起共 {p['times']} 次" if p["times"] > 1 else ""))
+        out.append("- " + " · ".join(head))
+        out += ["  - " + _leg_line(x, p["odd"], len(exps) > 1) for x in legs]
+        if p["also"]:
+            out.append("  - 同一秒还有: " + "、".join(_leg_text(x, True) for x in p["also"]))
         n = notes.get(i)
         if n:
             out.append(f"> AI 推测 (把握{n['confidence']}): {_safe(n['use']).rstrip('。')}。"
                        f"另一种可能: {_safe(n['alt']).rstrip('。')}。")
-    out += ["", "> 主动方按成交价离买价还是卖价近来定, 中间价成交的写不明; 同一秒成交的腿是推断成一组的。"
-                + ("" if any(x["effect"] for p in pkgs for x in p["legs"])
-                   else "是开仓还是平仓, 要等下一个交易日的 OI。")
-                + "对方原有的持仓看不到, 所以分不清对冲还是投机"
-                + (", AI 推测只供参考。" if notes else "。"), ""]
-    return out
+    return out + [""] + _legend(pkgs, bool(notes)) + [""]

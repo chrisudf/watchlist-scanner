@@ -12415,12 +12415,53 @@ class TestTradeFlow(unittest.TestCase):
         self.assertEqual(tf_.moomoo_code("^SPX"), ("US_INDEX", "US..SPX"))
         self.assertEqual(tf_.moomoo_code("BRK-B"), ("US_SECURITY", "US.BRK.B"))
 
-    def test_aggressor_needs_label_and_price_to_agree(self):
-        self.assertEqual(tf_.aggressor("BUY", 12.72, 12.66, 12.73), 1)
-        self.assertEqual(tf_.aggressor("SELL", 9.36, 9.36, 9.42), -1)
-        self.assertEqual(tf_.aggressor("SELL", 7.96, 7.88, 8.05), 0)     # 中间价, 标签不可信
-        self.assertEqual(tf_.aggressor("BUY", 9.36, 9.36, 9.42), 0)      # 标签和价格相反
-        self.assertEqual(tf_.aggressor("BUY", 1.0, 0, 1.0), 0)           # 没有买价
+    def test_aggressor_follows_moomoo_and_judges_by_price(self):
+        for args, want in (
+                (("BUY", 12.72, 12.66, 12.73), (1, "")),
+                (("SELL", 9.36, 9.36, 9.42), (-1, "")),
+                (("SELL", 7.96, 7.88, 8.05), (-1, "mid")),
+                (("BUY", 9.36, 9.36, 9.42), (1, "against")),
+                (("BUY", 1.0, 0, 1.0), (1, "no_quote")),
+                (("NEUTRAL", 9.42, 9.36, 9.42), (0, ""))):      # 它说中性, 我们不替它选
+            self.assertEqual(tf_.aggressor(*args), want, args)
+
+    def test_low_confidence_legs_are_shown_as_labelled(self):
+        # 2026-12-31 16:01 SPY 20,002 组: 685P、758C 成交在中间价, moomoo 标了买 / 卖
+        evs = [("US.SPY270331P578000", "SELL", 20002, 2.25, 2.23, 2.29),
+               ("US.SPY270331P685000", "BUY", 20002, 10.61, 10.52, 10.68),
+               ("US.SPY270331C758000", "SELL", 20002, 7.96, 7.88, 8.05)]
+        p = self.one(evs)
+        text = "\n".join(tf_.lines([p], self.DAY))
+        self.assertIn("""
+- **SPY: 可能是 put 价差 + 卖 call (领口)** · 净付约 **$0.8M** · 20,002 组 · 2027-03-31 到期 · 10:47
+  - **卖** **578P** @2.25
+  - **买** **685P** @10.61 · 把握低
+  - **卖** **758C** @7.96 · 把握低
+""", text)
+        self.assertIn("把握低 = ", text)
+        self.assertNotIn("存疑 = ", text)               # 没出现的词不解释
+        page = sc.md_to_email_html(text)
+        self.assertNotIn("**", page)
+        self.assertEqual(page.count(">· "), 3)          # 每条腿各占一行
+        self.assertEqual(tf_.facts([p])[0]["legs"][1]["side"], "主动买 (把握低)")
+        i = tf_.LOG_COLS.index("doubt")
+        self.assertEqual([x[i] for x in tf_.log_rows([p], self.DAY, "pending")],
+                         [None, "mid", "mid"])
+        # 价格和标签相反
+        bad = self.one([("US.SPY270331P685000", "BUY", 20002, 10.52, 10.52, 10.68)])
+        self.assertIn("@10.52 · 存疑", "\n".join(tf_.lines([bad], self.DAY)))
+        # 同样的组做两次, 有一次没把握 = 合起来没把握
+        sure = ("US.SPY270331P685000", "BUY", 20002, 10.68, 10.52, 10.68)
+        both = self.one([(*sure, "10:00:00"), (*evs[1], "11:00:00")])
+        self.assertEqual((both["times"], both["legs"][0]["doubt"]), (2, "mid"))
+        # 一次中间价、一次和标签相反 = 存疑, 和先后无关
+        bad_leg = ("US.SPY270331P685000", "BUY", 20002, 10.52, 10.52, 10.68)
+        for a, b in ((evs[1], bad_leg), (bad_leg, evs[1])):
+            both = self.one([(*a, "10:00:00"), (*b, "11:00:00")])
+            self.assertEqual(both["legs"][0]["doubt"], "against")
+        # 张数不成比例的, 方向没把握就不硬配
+        odd = self.rows([evs[1], ("US.SPY270331P578000", "SELL", 12000, 2.23, 2.23, 2.29)])
+        self.assertEqual(len(tf_.packages(odd)), 2)
 
     def test_parse_keeps_only_that_day(self):
         ev = [_ev(*self.ROLL[0]), _ev(*self.ROLL[0], day="2026-12-29"), {"option": "x"}]
@@ -12434,8 +12475,8 @@ class TestTradeFlow(unittest.TestCase):
         self.assertEqual({x["contract"]: x["effect"] for x in p["legs"]}, {a: "开仓", b: "平仓"})
         self.assertAlmostEqual(p["net"] / 1e6, 40.16, places=1)
         text = "\n".join(tf_.lines([p], self.DAY))
-        self.assertIn("**SPY** 10:47 移仓, 119,520 组", text)
-        self.assertIn("净付 $40.2M", text)
+        self.assertIn("**SPY: 移仓** · 净付 **$40.2M** · 119,520 组 · 10:47", text)
+        self.assertIn("**卖** 2027-03-19 **700P** @9.36 · 平仓", text)   # 到期不同, 各写各的
         # 两条腿都是买: 平空头 + 新买, 不是移仓
         both = [self.ROLL[0], ("US.SPY270319P700000", "BUY", 119520, 9.42, 9.36, 9.42)]
         p = self.one(both, {a: 10764, b: 155736}, {a: 130320, b: 37473})
@@ -12473,8 +12514,8 @@ class TestTradeFlow(unittest.TestCase):
         p = self.one(evs)
         self.assertEqual(tf_.structure(p), "日历 / 对角价差, 也可能是移仓 (张数不等)")
         text = "\n".join(tf_.lines([p], self.DAY))
-        self.assertIn("卖 2027-03-19 670P 155,300 张 @30.56 + 买 2027-06-17 620P 212,000 张", text)
-        self.assertNotIn(" 组: ", text)
+        self.assertIn("**卖** 2027-03-19 **670P** 155,300 张 @30.56", text)
+        self.assertNotIn(" 组 · ", text)
         a, b = "QQQ270319P00670000", "QQQ270617P00620000"
         p = self.one(evs, {a: 173251, b: 16541}, {a: 20000, b: 228000})
         self.assertEqual(tf_.structure(p), "移仓 (张数不等)")
@@ -12489,7 +12530,7 @@ class TestTradeFlow(unittest.TestCase):
             ("US.SPXW270521P7050000", "SELL", 3700, 199.38, 199.3, 200.7),
             ("US.SPX270521P7050000", "BUY", 3700, 199.83, 199, 200.1)], "^SPX"))
         self.assertEqual(tf_.structure(p), "SPX / SPXW 互换 (只差上午还是下午结算)")
-        self.assertIn("卖 SPXW 2027-05-21 7050P", "\n".join(tf_.lines([p], self.DAY)))
+        self.assertIn("**卖** SPXW **7050P**", "\n".join(tf_.lines([p], self.DAY)))
 
     def test_other_trades_in_the_same_second_are_shown(self):
         p = max(tf_.packages(self.rows([
@@ -12499,7 +12540,7 @@ class TestTradeFlow(unittest.TestCase):
             ("US.SPX270115C7600000", "BUY", 500, 1.6, 1.4, 1.65)], "^SPX")),
             key=lambda x: x["gross"])
         text = "\n".join(tf_.lines([p], self.DAY))
-        self.assertIn("同一秒还有: 买 SPX 2027-01-15 7500C 3,405 张 @6.90", text)
+        self.assertIn("同一秒还有: **买** SPX 2027-01-15 **7500C** 3,405 张 @6.90", text)
         self.assertNotIn("7600C", text)                  # 太小的不列
         self.assertEqual(len(tf_.facts([p])[0]["same_second_other_trades"]), 1)
 
@@ -12522,12 +12563,14 @@ class TestTradeFlow(unittest.TestCase):
         evs = [(*e, t) for t in ("10:00:00", "11:00:00") for e in self.ROLL]
         p = self.one(evs)
         self.assertEqual((p["units"], p["times"]), (239040, 2))
-        self.assertIn("当天做了 2 次", "\n".join(tf_.lines([p], self.DAY)))
+        self.assertIn("10:00 起共 2 次", "\n".join(tf_.lines([p], self.DAY)))
 
     def test_select(self):
         small = ("US.SPY270129P655000", "BUY", 3000, 5.1, 5.0, 5.1)
         deep = ("US.SPY270129P900000", "BUY", 9000, 170, 160, 170)
-        blind = ("US.SPY270129P655000", "SELL", 30000, 5.05, 5.0, 5.1)
+        blind = ("US.SPY270129P655000", "NEUTRAL", 30000, 5.05, 5.0, 5.1)
+        mid = ("US.SPY270129P655000", "SELL", 30000, 5.05, 5.0, 5.1)
+        self.assertEqual(len(tf_.select(tf_.packages(self.rows([mid])), self.S)), 1)  # 把握低也列
         self.assertEqual(tf_.select(tf_.packages(self.rows([blind])), self.S), [])
         self.assertEqual(tf_.select(tf_.packages(self.rows([small])), self.S), [])
         self.assertEqual(tf_.select(tf_.packages(self.rows([deep])), self.S), [])
@@ -12539,6 +12582,8 @@ class TestTradeFlow(unittest.TestCase):
         self.assertEqual(tf_.flow_label(r, c, 120739), "偏主动买")
         self.assertEqual(tf_.flow_label(r, c, 400000), "")          # 大单只占一小半, 不代表全天
         self.assertEqual(tf_.flow_label(r, "SPY270319P00700000", 119520), "偏主动卖")
+        mid = self.rows([("US.SPY270617P670000", "BUY", 9000, 12.69, 12.66, 12.73)])
+        self.assertEqual(tf_.flow_label(mid, c, 9000), "偏主动买 (把握低)")
 
     def test_notes_are_checked(self):
         pk = [self.one(self.ROLL)] * 5
@@ -12565,7 +12610,7 @@ class TestTradeFlow(unittest.TestCase):
         self.assertIn("只供参考", text)
 
     def test_facts_have_no_holdings_and_mark_unknown(self):
-        p = self.one([("US.SPY270617P670000", "SELL", 10000, 12.70, 12.66, 12.73)])
+        p = self.one([("US.SPY270617P670000", "NEUTRAL", 10000, 12.70, 12.66, 12.73)])
         f, = tf_.facts([p])
         self.assertEqual(f["legs"][0]["side"], "不明")
         self.assertIsNone(f["net_premium_usd"])
@@ -12601,8 +12646,8 @@ class TestTradeFlow(unittest.TestCase):
         res = self.run_flow({**self.KEYS, "SCAN_BIGTRADE_LLM_API_KEY": "x"}, get, post)
         self.assertEqual(list(res["confirmed"]["flow"]), ["偏主动买"])
         text = "\n".join(res["flow_prev"])
-        self.assertIn("670P @12.72 (开仓)", text)
-        self.assertIn("700P @9.36 +", text)             # 没给成交前的 OI: 不判断开平
+        self.assertIn("**670P** @12.72 · 开仓", text)
+        self.assertIn("**700P** @9.36\n", text)             # 没给成交前的 OI: 不判断开平
         self.assertIn("把保护往后移", text)
         self.assertIn("也可能是移仓", text)
         full = {"why_no_confirm": None, "stale": [], "failed": [], "confirmed_combos": [], **res}
