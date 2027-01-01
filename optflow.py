@@ -27,6 +27,11 @@
   这时退回本标的的 ATM IV30 —— 对深度实值/虚值 delta 本来就贴着 1/0, 误差
   有限; 两者都没有的合约不计入 Δ 敞口 (覆盖率低于 `optflow_min_delta_cov`
   时 Δ 口径不下结论)。
+- **Δ 敞口不含当天到期的合约** (2027-01-01 起): 15:45 离到期只剩 15 分钟, delta 不是 0 就是 1,
+  一天里按 0.3-0.5 成交的合约全按尾盘的 1 算, 量到的是"尾盘涨到了哪", 不是"买了什么"。
+  12/31 TSLA 当天到期占七成成交, Call 占 Δ 因此印成 94%, 按张数只有 62% (平时 54-67%)。
+  张数和金额照旧全算。历史加一列 zdte_contracts (空 = 老口径), 新老口径的 Δ 不互相比,
+  所以 Δ 的倍数要重新攒 `optflow_min_days` 天, 张数和金额的基线不受影响。
 - OI 来自 OCC (清算公司) 的全表, 不用 Yahoo 的 openInterest (2027-01-01 换的): Yahoo
   逐个合约漏更新, 盘后还会大面积清零。2027-01-01 (休市日, 15:45 盘中没对照过) 对 23 个标的逐张比: Yahoo 整体晚一天,
   就算和 OCC 前一天的数比, 也有约 1/3 的合约对不上, 合计低 0.3%-5.5% (中位 1.7%) ——
@@ -46,6 +51,8 @@
   只统计 lastTradeDate (美东) 等于链上最近成交日的合约; 盘中跑时最近成交日就是
   今天, 盘后/盘前手工跑时是上一个交易日。被剔掉的张数记在 stale_contracts。
   v1 → v2 就是这一改, v1 的历史行不进基线。
+- 尾盘表里不印 OI (2027-01-01 起): 它说的是昨天, 和今天的成交并排会读成今天的变化;
+  昨天的结果看「期权大单」的留仓率 (bigtrades.kept)。合计 OI 仍进历史, 给月度复盘用。
 - OI 是上一交易日收盘后的数。成交是否变成持仓, 要看**下一次**扫描的 OI 变化 ——
   `oi_chg_pct` 就是这个: 今天的 OI 对上一行历史的 OI, 反映的是上一交易日的成交。
 - 基线只能自己攒 (Yahoo 没有历史期权成交量): 满 `optflow_min_days` 个尾盘样本
@@ -67,7 +74,8 @@ METHOD = "v2"      # v2 (2026-12-02): 只计最近成交日的 volume, 见模块
 
 HISTORY_COLS = ["date", "symbol", "method", "contracts", "premium", "delta_sh",
                 "call_contracts", "put_contracts", "call_premium", "put_premium",
-                "call_delta_sh", "put_delta_sh", "oi", "spot", "delta_covered", "oi_src"]
+                "call_delta_sh", "put_delta_sh", "oi", "spot", "delta_covered",
+                "zdte_contracts", "oi_src"]
 # delta_covered 是 2026-12-01 复盘段加的 (有可用 IV 的成交张数): 复盘重放判断时
 # 要知道当天 Δ 口径是否被 optflow_min_delta_cov 作废。没有这列的旧行按全覆盖算
 # oi_src 是 2027-01-01 加的: 空 = 换源前的行, OI 来自 Yahoo
@@ -152,7 +160,7 @@ def summarize_chain(frames, spot: float, now_et: datetime,
            "call_premium": 0.0, "put_premium": 0.0,
            "call_delta_sh": 0.0, "put_delta_sh": 0.0,
            "cheap_contracts": 0.0, "delta_covered": 0.0,
-           "deep_itm_call_premium": 0.0,
+           "deep_itm_call_premium": 0.0, "zdte_contracts": 0.0,
            "stale_contracts": 0.0, "trade_day": None,
            "expiries": 0, "spot": spot, "top": None}
     best = None
@@ -164,6 +172,7 @@ def summarize_chain(frames, spot: float, now_et: datetime,
                       zip(df["lastTradeDate"], df["volume"]) if _num(vol) > 0)
             if d is not None]
     out["trade_day"] = day = max(days) if days else None
+    last_day = day or now_et.date().isoformat()
     for exp, calls, puts in frames:
         out["expiries"] += 1
         T = years_to_expiry(exp, now_et)
@@ -194,7 +203,9 @@ def summarize_chain(frames, spot: float, now_et: datetime,
                 if not 0.01 < iv < 5.0:
                     iv = fallback_iv or 0.0
                 dl = bs_abs_delta(spot, strike, T, iv, is_call) if iv > 0 else None
-                if dl is not None:
+                if exp <= last_day:
+                    out["zdte_contracts"] += vol        # 当天到期: 不进 Δ 敞口, 见模块说明
+                elif dl is not None:
                     sh = vol * dl * 100
                     out["delta_sh"] += sh
                     out[f"{side}_delta_sh"] += sh
@@ -228,6 +239,10 @@ def compare(summary: dict, hist: pd.DataFrame, s: dict) -> dict:
     base = hist.tail(int(s["optflow_baseline_days"]))
     out = {"n": len(base), "need": n_need, "ratios": None, "tag": None,
            "label": None, "oi_chg_pct": None}
+    # Δ 只和同口径 (都含 / 都不含当天到期) 的历史行比
+    same = (base["zdte_contracts"].notna() if "zdte_contracts" in base
+            else pd.Series(False, index=base.index)) == (summary["zdte_contracts"] is not None)
+    out["delta_n"] = int(same.sum())
     if len(hist) and summary["oi"] and hist.iloc[-1].get("oi_src") == summary["oi_src"]:
         prev_oi = _num(hist.iloc[-1]["oi"])
         if prev_oi > 0:
@@ -235,14 +250,14 @@ def compare(summary: dict, hist: pd.DataFrame, s: dict) -> dict:
     if len(base) < n_need:
         return out
 
-    def ratio(col):
-        m = float(pd.to_numeric(base[col], errors="coerce").mean())
+    def ratio(col, rows=base):
+        m = float(pd.to_numeric(rows[col], errors="coerce").mean())
         return summary[col] / m if m > 0 else None
 
-    rc, rp, rd = ratio("contracts"), ratio("premium"), ratio("delta_sh")
-    cov = (summary["delta_covered"] / summary["contracts"]
-           if summary["contracts"] else 0.0)
-    if cov < s["optflow_min_delta_cov"]:
+    rc, rp, rd = ratio("contracts"), ratio("premium"), ratio("delta_sh", base[same])
+    live = summary["contracts"] - (summary["zdte_contracts"] or 0.0)
+    cov = summary["delta_covered"] / live if live > 0 else 0.0
+    if cov < s["optflow_min_delta_cov"] or out["delta_n"] < n_need:
         rd = None
     out["ratios"] = {"contracts": rc, "premium": rp, "delta_sh": rd}
     out["tag"], out["label"] = classify(rc, rp, rd, s)
@@ -338,11 +353,8 @@ def table_row(sym: str, of: dict) -> str:
     rs = cmp_["ratios"] or {}
     cp_d = sm["call_delta_sh"] + sm["put_delta_sh"]
     call_share = f"{sm['call_delta_sh'] / cp_d * 100:.0f}%" if cp_d > 0 else "—"
-    vol_oi = f"{sm['contracts'] / sm['oi']:.2f}" if sm["oi"] else "—"
     cheap = (f"{sm['cheap_contracts'] / sm['contracts'] * 100:.0f}%"
              if sm["contracts"] else "—")
-    oi_chg = (f"{cmp_['oi_chg_pct']:+.1f}%" if cmp_["oi_chg_pct"] is not None
-              else "—")
     if cmp_["ratios"] is None:
         verdict = f"基线积累中 {cmp_['n']}/{cmp_['need']}"
     else:
@@ -353,7 +365,7 @@ def table_row(sym: str, of: dict) -> str:
             f"| ${_short(sm['premium'])}{_x(rs.get('premium'))} "
             f"| {_short(sm['delta_sh'])}股 ≈ ${_short(sm['delta_sh'] * sm['spot'])}"
             f"{_x(rs.get('delta_sh'))} "
-            f"| {call_share} | {vol_oi} | {oi_chg} | {cheap} | {verdict} |")
+            f"| {call_share} | {cheap} | {verdict} |")
 
 
 def top_line(sym: str, of: dict) -> str | None:
@@ -386,9 +398,8 @@ def block(results, s: dict, manual_note: str | None = None) -> list[str]:
     if not rows:
         return []
     lines = ["## 期权异动 (当天成交, 对比自身尾盘基线)", "",
-             "| 标的 | 张数 | 权利金 | Δ 敞口 | Call 占 Δ | 成交/OI "
-             "| OI 较上次 | <$0.10 占比 | 判断 |",
-             "|---|---|---|---|---|---|---|---|---|"]
+             "| 标的 | 张数 | 权利金 | Δ 敞口 | Call 占 Δ | <$0.10 占比 | 判断 |",
+             "|---|---|---|---|---|---|---|"]
     lines += [table_row(sym, of) for sym, of in rows]
     notes = []
     for sym, of in rows:
@@ -416,10 +427,13 @@ def block(results, s: dict, manual_note: str | None = None) -> list[str]:
         f"≥{s['optflow_hot']:g}x 算高, <{s['optflow_normal']:g}x 算平常: "
         "① 张高额平 = 便宜合约换手 · ② 张平额高 = 贵合约/IV 抬升 · "
         "③ 张高Δ低 = 低 Delta 合约, 方向意义小。Yahoo 没有逐笔: 不知道笔数和"
-        "买卖方向, Call 占 Δ 只说成交在哪一侧。成交/OI 用的是 OCC 的昨日 OI; "
-        "\"OI 较上次\" 反映上一交易日的成交有多少留成了持仓 (到期作废的也会让它变小)。"
-        "这两列是 — = OI 没取到, 或没有同来源的上一次可比。",
+        "买卖方向, Call 占 Δ 只说成交在哪一侧。Δ 不含当天到期的合约 (尾盘它们的 Δ 只剩 0 或 1)。昨天的成交有多少留成了持仓, 看「期权大单」。",
     ]
+    short = [of["cmp"]["delta_n"] for _sym, of in rows
+             if of["cmp"]["ratios"] and of["cmp"]["delta_n"] < of["cmp"]["need"]]
+    if short:
+        lines.append(f"> Δ 敞口换了口径, 倍数重新积累中 ({min(short)}/{s['optflow_min_days']}); "
+                     "这期间判断只看张数和权利金。")
     if manual_note:
         lines.append(f"> {manual_note}")
     lines.append("")
@@ -438,10 +452,11 @@ def _row_summary(row) -> dict:
     """历史行 → compare() 吃的汇总 dict。旧行没有 delta_covered = 按全覆盖。"""
     contracts = _num(row.get("contracts"))
     cov = row.get("delta_covered")
-    oi = row.get("oi")
+    oi, zdte = row.get("oi"), row.get("zdte_contracts")
     return {"contracts": contracts, "premium": _num(row.get("premium")),
             "delta_sh": _num(row.get("delta_sh")),
             "delta_covered": contracts if cov is None or pd.isna(cov) else float(cov),
+            "zdte_contracts": None if zdte is None or pd.isna(zdte) else float(zdte),
             "oi_src": row.get("oi_src"),
             "oi": None if oi is None or pd.isna(oi) or float(oi) <= 0 else float(oi)}
 

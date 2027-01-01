@@ -89,6 +89,7 @@ STATE_FILE = DATA / "state.json"
 IV_HISTORY = DATA / "iv_history.csv"
 OPTFLOW_HISTORY = DATA / "optflow_history.csv"   # 期权异动的自建基线 (optflow.py)
 BIGTRADE_SNAPS = DATA / "optchain"               # 逐合约快照, 每个尾盘一份 (bigtrades.py)
+BIGTRADE_KEPT = DATA / "oi_kept.csv"             # 每个标的每天的留仓率
 BIGTRADE_LOG = DATA / "bigtrades.csv"            # 列出过的期权大单流水
 BIGTRADE_FLOW_LOG = DATA / "bigtrade_flow.csv"   # 大单的方向 / 配对 / 开平仓流水 (tradeflow.py)
 BIGTRADE_NOTES = DATA / "bigtrade_notes.json"    # 大单的 AI 解读, 同一组不问第二次
@@ -1879,6 +1880,12 @@ def save_bigtrades(snaps: dict, res: dict, d: str, keep: int = 5) -> None:
             log["flow"] = log.groupby(keys)["flow"].transform("first")
             log = log.drop_duplicates(keys, keep="first")
         _replace_csv(log, BIGTRADE_LOG)
+    kept = bigtrades.kept_rows(res)
+    if len(kept):
+        if BIGTRADE_KEPT.exists():              # 开盘先记, 尾盘只补开盘时没算成的
+            kept = pd.concat([pd.read_csv(BIGTRADE_KEPT), kept], ignore_index=True)
+            kept = kept.drop_duplicates(["date", "symbol"], keep="first")
+        _replace_csv(kept, BIGTRADE_KEPT)
     if res.get("flow_log"):
         new = pd.DataFrame(res["flow_log"], columns=tradeflow.LOG_COLS)
         if BIGTRADE_FLOW_LOG.exists():
@@ -2071,7 +2078,8 @@ def bigtrade_open_section(s: dict, d: str, manual: bool, only=None,
         targets = []
         want = bigtrades.prev_trading_day(date.fromisoformat(d), NYSE_HOLIDAYS).isoformat()
         if str(prev["date"].iloc[0]) == want:       # 漏扫过就不用拉了, 反正不能比
-            targets = [x for x in bigtrades.confirm_targets(prev, s)
+            targets = [x for x in dict.fromkeys(bigtrades.confirm_targets(prev, s)
+                                                + list(prev["symbol"].unique()))
                        if only is None or x in only]
             if not targets:
                 return []

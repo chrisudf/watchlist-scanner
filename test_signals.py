@@ -10431,7 +10431,8 @@ def _of_hist(n, contracts=1000, premium=1e5, delta_sh=5e4, oi=1e4,
     return pd.DataFrame({"date": days, "symbol": symbol,
                          "method": method or of_.METHOD,
                          "contracts": contracts, "premium": premium,
-                         "delta_sh": delta_sh, "oi": oi, "oi_src": of_.OI_SRC})
+                         "delta_sh": delta_sh, "oi": oi, "oi_src": of_.OI_SRC,
+                         "zdte_contracts": 0.0})
 
 
 def _of_summary(contracts=1000, premium=1e5, delta_sh=5e4, oi=1e4, cov=1.0):
@@ -10441,7 +10442,7 @@ def _of_summary(contracts=1000, premium=1e5, delta_sh=5e4, oi=1e4, cov=1.0):
             "call_premium": premium, "put_premium": 0,
             "call_delta_sh": delta_sh, "put_delta_sh": 0,
             "cheap_contracts": 0, "deep_itm_call_premium": 0,
-            "oi_src": of_.OI_SRC, "expiries": 3, "spot": 50.0, "top": None}
+            "oi_src": of_.OI_SRC, "zdte_contracts": 0.0, "expiries": 3, "spot": 50.0, "top": None}
 
 
 class TestOptflowCompare(unittest.TestCase):
@@ -10481,6 +10482,36 @@ class TestOptflowCompare(unittest.TestCase):
         h = _of_hist(3)
         h.loc[h.index[-1], "oi"] = float("nan")      # 上次 OI 不可用
         self.assertIsNone(of_.compare(_of_summary(), h, self.S)["oi_chg_pct"])
+
+    def test_same_day_expiry_is_out_of_delta_only(self):
+        today = _chain_df([(95, 5.0, 7000, 10, 0.3)])
+        later = _chain_df([(100, 2.0, 1000, 10, 0.3)])
+        both = of_.summarize_chain([("2026-12-01", today, None), ("2026-12-18", later, later)],
+                                   100.0, OF_NOW)
+        only = of_.summarize_chain([("2026-12-18", later, later)], 100.0, OF_NOW)
+        self.assertEqual((both["contracts"], both["zdte_contracts"]), (9000, 7000))
+        self.assertGreater(both["premium"], only["premium"])
+        for k in ("delta_sh", "call_delta_sh", "put_delta_sh", "delta_covered"):
+            self.assertEqual(both[k], only[k])
+        self.assertAlmostEqual(both["top"]["delta"], 1.0, places=3)       # 单个合约照印
+        # 覆盖率的分母也不含当天到期: 2000/2000, 不是 2000/9000
+        c = of_.compare(both, _of_hist(12), self.S)
+        self.assertIsNotNone(c["ratios"]["delta_sh"])
+
+    def test_old_delta_rows_are_not_mixed_with_new_ones(self):
+        old = _of_hist(20, delta_sh=5e6).drop(columns="zdte_contracts")
+        c = of_.compare(_of_summary(contracts=3000), old, self.S)
+        self.assertEqual((c["ratios"]["delta_sh"], c["delta_n"]), (None, 0))
+        self.assertAlmostEqual(c["ratios"]["contracts"], 3.0)             # 张数基线照用
+        text = "\n".join(of_.block([{"symbol": "XYZ", "optflow": {
+            "summary": _of_summary(), "cmp": c}}], self.S))
+        self.assertIn("重新积累中 (0/10)", text)
+        h = pd.concat([old, _of_hist(10, delta_sh=5e4, start="2026-11-02")], ignore_index=True)
+        c = of_.compare(_of_summary(delta_sh=1e5), h, self.S)
+        self.assertAlmostEqual(c["ratios"]["delta_sh"], 2.0)              # 只和新口径的比
+        self.assertEqual(c["delta_n"], 10)
+        rep = of_.replay(old, self.S)                                     # 复盘: 老行照旧和老行比
+        self.assertAlmostEqual(rep.iloc[-1]["rd"], 1.0)
 
     def test_source_switch_keeps_baseline_but_not_oi_change(self):
         old = _of_hist(21, oi=10_000)
@@ -10558,6 +10589,9 @@ class TestOptflowRender(unittest.TestCase):
         text = "\n".join(of_.block(rs, self.S))
         self.assertIn("## 期权异动", text)
         self.assertIn("| XYZ | 3.0K (3.0x) |", text)
+        self.assertNotIn("OI 较上次", text)
+        table = [x for x in text.splitlines() if x.startswith("|")]
+        self.assertEqual({x.count("|") for x in table}, {8})        # 表头和每行列数一致
         self.assertIn("①张高额平", text)
         self.assertIn("基线积累中 2/10", text)
         self.assertNotIn("| DEF |", text)
@@ -12758,6 +12792,7 @@ class TestBigTradesWiring(unittest.TestCase):
         self.patches = [
             mock_attr(sc, "BIGTRADE_SNAPS", data / "optchain"),
             mock_attr(sc, "BIGTRADE_LOG", data / "bigtrades.csv"),
+            mock_attr(sc, "BIGTRADE_KEPT", data / "oi_kept.csv"),
             mock_attr(sc, "BIGTRADE_FLOW_LOG", data / "bigtrade_flow.csv"),
             mock_attr(sc, "fetch_bigtrade_extras", lambda syms, s, workers=4: ({}, {}))]
         for p in self.patches:
@@ -12860,6 +12895,39 @@ class TestBigTradesWiring(unittest.TestCase):
         main = pd.read_csv(sc.BIGTRADE_LOG)
         self.assertEqual(len(main), 2)
         self.assertEqual(main.query("kind == 'confirmed'")["flow"].tolist(), ["偏主动买"])
+
+    def test_kept_ignores_expired_and_nets_open_and_close(self):
+        alive = _bt_snap([(110, "C", 1000, 1.0, 100), (90, "P", 1000, 1.0, 900)])
+        dead = _bt_snap([(100, "C", 50000, 1.0, 80000)], exp=BT_D0)          # 昨天到期
+        idle = _bt_snap([(120, "C", 0, 1.0, 10)])                            # 快照时没成交
+        now = _bt_snap([(110, "C", 0, 1.0, 700), (90, "P", 0, 1.0, 800), (120, "C", 0, 1.0, 9000)], BT_D1)
+        k = bt_.kept(pd.concat([alive, dead, idle]), now)
+        self.assertEqual(k, {"volume": 2000.0, "net": 500.0, "call": 600.0, "put": -100.0})
+        self.assertIsNone(bt_.kept(dead, now))                               # 没有活着的成交
+        text = "\n".join(bt_._kept_lines({"prev_day": BT_D0, "kept": {"^XYZ": k}}))
+        self.assertIn("| XYZ | 25% | 2.0K | +500 | +600 | -100 |", text)
+        self.assertNotIn("其余", text)
+        many = {f"S{i}": {**k, "net": 100.0 * i} for i in range(7)}
+        text = "\n".join(bt_._kept_lines({"prev_day": BT_D0, "kept": many}))
+        self.assertIn("其余: S1 5% · S0 0%", text)
+
+    def test_kept_is_logged_once_per_symbol_and_day(self):
+        self._run(BT_D0)
+        text, _ = self._open(35100, manual=True)
+        self.assertIn(f"留仓率 — {BT_D0}", text)
+        self.assertFalse(sc.BIGTRADE_KEPT.exists())                          # 手工跑不记
+        self._open(35100)
+        self._run(BT_D1, snap=_bt_snap([(110, "C", 0, 1.0, 20000)] + _bt_noise(BT_D1), BT_D1))
+        log = pd.read_csv(sc.BIGTRADE_KEPT)
+        self.assertEqual(log[["date", "symbol"]].values.tolist(), [[BT_D0, "XYZ"]])
+        self.assertGreater(log["net"][0], 34000)                             # 留的是开盘那次
+        self.assertEqual(list(log.columns), bt_.KEPT_COLS)
+
+    def test_open_checks_big_trade_symbols_first_then_the_rest(self):
+        self._run(BT_D0, snap=pd.concat([
+            _bt_snap(_bt_noise(BT_D0), sym="ABC"),
+            _bt_snap([(110, "C", 40000, 1.0, 100)] + _bt_noise(BT_D0))]))
+        self.assertEqual(self._open(35100)[1], ["XYZ", "ABC"])
 
     def test_old_snapshots_are_pruned(self):
         for i in range(1, 8):

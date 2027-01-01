@@ -8,7 +8,7 @@
    还是日内进出。
 2. **下一个交易日** (已确认): OI 是收盘后清算的数, 第二天才看得到。新 OI 比昨天的
    快照真的多出来, 才算留成了持仓。开盘扫描 (09:45) 先确认一次; 尾盘再列一次, 开盘时
-   OI 还没更新的由尾盘补上。
+   OI 还没更新的由尾盘补上。整个标的的留仓率 (持仓净增 ÷ 成交) 也在这一步算。
 
 OI 来自 OCC (清算公司) 的 Series Search, 不用 Yahoo 的 openInterest: 2026-12-29/30 实测,
 Yahoo 是**逐个合约**漏更新 —— 12/28 开仓的 TLT 2/5 78P, 过了两个交易日还写 42 张, OCC 和
@@ -42,6 +42,9 @@ SNAP_COLS = ["date", "symbol", "contract", "exp", "strike", "side",
              "volume", "price", "oi", "spot"]
 LOG_COLS = ["date", "kind", "symbol", "contract", "exp", "strike", "side",
             "contracts", "oi_before", "price", "premium", "spot", "combo", "flow"]
+
+KEPT_ROWS = 5           # 留仓率表列几行, 其余压成一行
+KEPT_COLS = ["date", "symbol", "volume", "net", "call", "put"]
 
 OI_VOL_COVER = 0.5      # 快照里的成交量至少要有 OI 增量的这么多, 否则不认
 STALE_OI = 0.9          # 昨天有成交的合约里 OI 没变的占比到这里 = 今天的 OI 还没出
@@ -179,6 +182,22 @@ def confirmed(prev: pd.DataFrame, snap: pd.DataFrame, today: str,
     return df[ok], df[~ok & _big(df, s)]
 
 
+def kept(prev: pd.DataFrame, snap: pd.DataFrame) -> dict | None:
+    """整个标的: 昨天的成交有多少留成了持仓。net / volume = 留仓率。
+
+    只算昨天收盘后还活着的合约 —— 当天到期的第二天 OI 必然归零, 混进来就不是"平仓"了;
+    也只算快照时已有成交的, 没成交的合约 OI 变了 (之后才成交 / 合约调整) 和分母对不上。
+    开仓和平仓互相抵消, 所以留仓率低不等于没人开仓; 成交量截至快照时刻, 会略有偏差。"""
+    p = prev[(prev["volume"] > 0) & (prev["exp"] > prev["date"]) & prev["exp"].isin(set(snap["exp"]))]
+    vol = p["volume"].sum()
+    if vol <= 0:
+        return None
+    d = p["contract"].map(snap.set_index("contract")["oi"]).fillna(0.0) - p["oi"]
+    call = float(d[p["side"] == "C"].sum())
+    return {"volume": float(vol), "net": float(d.sum()), "call": call,
+            "put": float(d.sum()) - call}
+
+
 # --------------------------------------------------------------------------
 # 组合单识别
 # --------------------------------------------------------------------------
@@ -269,8 +288,8 @@ def pick(legs: pd.DataFrame, s: dict) -> tuple[pd.DataFrame, list[dict]]:
 
 
 def confirm_targets(prev: pd.DataFrame, s: dict) -> list[str]:
-    """开盘确认要查 OI 的标的: 只有昨天成交量够撑起一笔大单的合约才可能被确认
-    (见 OI_VOL_COVER), 一个都没有的标的不用查。"""
+    """开盘确认要先查 OI 的标的: 只有昨天成交量够撑起一笔大单的合约才可能被确认
+    (见 OI_VOL_COVER)。其余标的只用来算留仓率, 排在后面 (OCC 中途挂掉时先保大单)。"""
     days = [(date.fromisoformat(e) - date.fromisoformat(d)).days
             for e, d in zip(prev["exp"], prev["date"])]
     hit = prev[(prev["volume"] >= OI_VOL_COVER * s["bigtrade_min_contracts"])
@@ -287,7 +306,7 @@ def run(prev: pd.DataFrame | None, snaps: dict[str, pd.DataFrame], today: str,
     failed = 数据没取到的标的, 报告里点名, 免得读成"没有大单"。"""
     out = {"today": today, "prev_day": None, "why_no_confirm": None, "late": None,
            "stale": [], "bad_oi": [], "failed": sorted(failed), "confirmed": None, "pending": None,
-           "confirmed_combos": [], "pending_combos": []}
+           "confirmed_combos": [], "pending_combos": [], "kept": {}}
     good = {}
     if not confirm_only:
         good = {k: v for k, v in snaps.items() if len(v) and oi_usable(v)}
@@ -315,6 +334,9 @@ def run(prev: pd.DataFrame | None, snaps: dict[str, pd.DataFrame], today: str,
         else:
             parts.append(df)
             late.append(unseen)
+            k = kept(p, snap)
+            if k:
+                out["kept"][sym] = k
     if parts:
         out["confirmed"], out["confirmed_combos"] = pick(pd.concat(parts), s)
         out["late"] = pd.concat(late).sort_values("premium", ascending=False)
@@ -336,6 +358,12 @@ def log_rows(res: dict) -> pd.DataFrame:
                          round(r["premium"]), r["spot"], r["combo"],
                          r.get("flow") or None])
     return pd.DataFrame(rows, columns=LOG_COLS)
+
+
+def kept_rows(res: dict) -> pd.DataFrame:
+    """留仓率流水: 一个标的一天一行, date = 成交那天。快照只留几天, 平常水平要靠它攒。"""
+    return pd.DataFrame([[res["prev_day"], sym, *(int(k[c]) for c in KEPT_COLS[2:])]
+                         for sym, k in res["kept"].items()], columns=KEPT_COLS)
 
 
 # --------------------------------------------------------------------------
@@ -400,6 +428,27 @@ def _late_line(df: pd.DataFrame | None, n: int) -> list[str]:
             f"{'; '.join(items)}{more}。", ""]
 
 
+def _kept_lines(res: dict) -> list[str]:
+    if not res.get("kept"):
+        return []
+    lines = [f"**留仓率 — {res['prev_day']} 的成交, 有多少留成了持仓**", "",
+             "| 标的 | 留仓率 | 昨天成交 | 持仓净增 | Call | Put |",
+             "|---|---|---|---|---|---|"]
+
+    def num(x):
+        return f"{'-' if x < 0 else '+'}{_short(abs(x))}"
+    rows = sorted(res["kept"].items(), key=lambda kv: -kv[1]["net"] / kv[1]["volume"])
+    for sym, k in rows[:KEPT_ROWS]:
+        lines.append(f"| {_name(sym)} | {k['net'] / k['volume'] * 100:.0f}% | {_short(k['volume'])} "
+                     f"| {num(k['net'])} | {num(k['call'])} | {num(k['put'])} |")
+    if rows[KEPT_ROWS:]:            # 手机上表格一行变一张卡片, 二十几个标的全列太长
+        lines += ["", "其余: " + " · ".join(f"{_name(x)} {k['net'] / k['volume'] * 100:.0f}%"
+                                           for x, k in rows[KEPT_ROWS:])]
+    return lines + ["", "> 留仓率 = 持仓净增 ÷ 昨天成交 (都不含昨天到期的合约)。低 = 多半是日内进出, "
+                    "或开仓平仓互相抵消; 负数 = 平仓为主。各标的的平常水平不一样, 先跟自己比。"
+                    "Call / Put 净增只说明持仓加在哪一侧, 不是看多看空。", ""]
+
+
 def _confirmed_lines(res: dict, n: int) -> list[str]:
     conf, lines = res["confirmed"], []
     if res["why_no_confirm"]:
@@ -412,7 +461,7 @@ def _confirmed_lines(res: dict, n: int) -> list[str]:
             lines += _table(conf, "新增持仓", "原 OI", n) + [""]
             if res["confirmed_combos"]:
                 lines += [combo_line(c) for c in res["confirmed_combos"][:n]] + [""]
-        lines += _late_line(res["late"], n) + (res.get("flow_prev") or [])
+        lines += _late_line(res["late"], n) + (res.get("flow_prev") or []) + _kept_lines(res)
     return lines
 
 
