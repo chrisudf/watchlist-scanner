@@ -10353,7 +10353,6 @@ class TestOptflowSummary(unittest.TestCase):
         self.assertEqual(sm["put_contracts"], 500)
         self.assertAlmostEqual(sm["premium"], (1000 * 2 + 20000 * 0.05 + 500 * 1) * 100)
         self.assertEqual(sm["cheap_contracts"], 20000)
-        self.assertEqual(sm["oi"], 19000)
         self.assertEqual(sm["delta_covered"], 21500)
         # 2 万张几美分虚值的 Δ 敞口远小于 1000 张平值
         T = of_.years_to_expiry("2026-12-18", OF_NOW)
@@ -10374,13 +10373,20 @@ class TestOptflowSummary(unittest.TestCase):
         self.assertEqual(fb["delta_covered"], 1000)
         self.assertAlmostEqual(fb["delta_sh"], 1000 * 100, delta=500)   # delta ≈ 1
 
-    def test_oi_unavailable_when_traded_contracts_mostly_zero_oi(self):
-        calls = _chain_df([(60, 40.0, 3000, 0, 0.3), (100, 2.0, 1000, 800, 0.3)])
-        sm = of_.summarize_chain([("2027-01-15", calls, None)], 100.0, OF_NOW)
-        self.assertIsNone(sm["oi"])
-        calls = _chain_df([(60, 40.0, 1000, 0, 0.3), (100, 2.0, 3000, 800, 0.3)])
-        sm = of_.summarize_chain([("2027-01-15", calls, None)], 100.0, OF_NOW)
-        self.assertEqual(sm["oi"], 800)
+    def test_oi_is_occ_listed_contracts_of_the_same_expiries(self):
+        calls = _chain_df([(100, 2.0, 1000, 99999, 0.3)])      # Yahoo 的 OI 不看
+        calls["contractSymbol"] = ["XYZ270115C00100000"]
+        frames = [("2027-01-15", calls, None)]
+        occ = {"XYZ270115C00100000": 800,
+               "XYZ270115P00090000": 50,        # Yahoo 链里没有的行权价: 算
+               "XYZ270219C00100000": 7000,      # 没拉的到期日: 不算
+               "2XYZ270115C00100000": 400000,   # FLEX
+               "XYZ1270115C00100000": 9000}     # 调整合约
+        sm = of_.summarize_chain(frames, 100.0, OF_NOW, occ=occ)
+        self.assertEqual((sm["oi"], sm["top"]["oi"], sm["oi_src"]), (850, 800, "occ"))
+        # OCC 没取到: 不退回 Yahoo, 成交照算
+        sm = of_.summarize_chain(frames, 100.0, OF_NOW)
+        self.assertEqual((sm["oi"], sm["contracts"]), (None, 1000))
 
     def test_deep_itm_call_premium(self):
         calls = _chain_df([(80, 21.0, 100, 50, 0.3), (95, 6.0, 100, 50, 0.3)])
@@ -10393,7 +10399,6 @@ class TestOptflowSummary(unittest.TestCase):
                            (105, 1.0, 10, float("nan"), 0.3)])
         sm = of_.summarize_chain([("2026-12-18", calls, None)], 100.0, OF_NOW)
         self.assertEqual(sm["contracts"], 10)
-        self.assertIsNone(sm["oi"])                 # 唯一有成交的合约 OI 缺失
 
 
 class TestOptflowClassify(unittest.TestCase):
@@ -10426,7 +10431,7 @@ def _of_hist(n, contracts=1000, premium=1e5, delta_sh=5e4, oi=1e4,
     return pd.DataFrame({"date": days, "symbol": symbol,
                          "method": method or of_.METHOD,
                          "contracts": contracts, "premium": premium,
-                         "delta_sh": delta_sh, "oi": oi})
+                         "delta_sh": delta_sh, "oi": oi, "oi_src": of_.OI_SRC})
 
 
 def _of_summary(contracts=1000, premium=1e5, delta_sh=5e4, oi=1e4, cov=1.0):
@@ -10436,7 +10441,7 @@ def _of_summary(contracts=1000, premium=1e5, delta_sh=5e4, oi=1e4, cov=1.0):
             "call_premium": premium, "put_premium": 0,
             "call_delta_sh": delta_sh, "put_delta_sh": 0,
             "cheap_contracts": 0, "deep_itm_call_premium": 0,
-            "zero_oi_contracts": 0, "expiries": 3, "spot": 50.0, "top": None}
+            "oi_src": of_.OI_SRC, "expiries": 3, "spot": 50.0, "top": None}
 
 
 class TestOptflowCompare(unittest.TestCase):
@@ -10476,6 +10481,23 @@ class TestOptflowCompare(unittest.TestCase):
         h = _of_hist(3)
         h.loc[h.index[-1], "oi"] = float("nan")      # 上次 OI 不可用
         self.assertIsNone(of_.compare(_of_summary(), h, self.S)["oi_chg_pct"])
+
+    def test_source_switch_keeps_baseline_but_not_oi_change(self):
+        old = _of_hist(21, oi=10_000)
+        for h in (old.drop(columns="oi_src"), old.assign(oi_src=float("nan"))):
+            c = of_.compare(_of_summary(contracts=3000, oi=12_000), h, self.S)
+            self.assertIsNone(c["oi_chg_pct"])                  # Yahoo 的 OI 不和 OCC 的比
+            self.assertAlmostEqual(c["ratios"]["contracts"], 3.0)
+        # 真实的旧 CSV (没有 oi_src 列) 接着写, 第二天起恢复比较
+        r = [{"symbol": "XYZ", "optflow": {"summary": _of_summary(oi=12_000)}}]
+        df = of_.append_history(old.drop(columns="oi_src"), r, "2026-12-01")
+        back = pd.read_csv(io.StringIO(df.to_csv(index=False)))
+        self.assertEqual(back["oi_src"].notna().sum(), 1)
+        c = of_.compare(_of_summary(oi=12_600), of_.history_rows(back, "XYZ", "2026-12-02"), self.S)
+        self.assertAlmostEqual(c["oi_chg_pct"], 5.0)
+        self.assertEqual(c["n"], 22)
+        nxt = of_.replay(back, self.S)["oi_next"]
+        self.assertTrue(nxt.isna().all())                       # 复盘也不跨来源比
 
     def test_history_rows_filters_symbol_method_and_today(self):
         h = pd.concat([_of_hist(5), _of_hist(5, symbol="ABC"),
@@ -10598,11 +10620,28 @@ class TestOptflowScannerWiring(unittest.TestCase):
             def chain(self_, exp):
                 df = _chain_df([(100, 1.0, 10, 100, 0.3)])
                 return type("Ch", (), {"calls": df, "puts": df})()
+
+            def occ_oi(self_):
+                raise OSError("x")
         sm = sc.optflow_summary(FakeCC(), 100.0,
                                 _of_settings(optflow_max_expiries=2), 0.3)
         self.assertEqual(sm["expiries"], 2)
         self.assertEqual(sm["truncated"], 1)
         self.assertEqual(sm["contracts"], 40)
+        self.assertIsNone(sm["oi"])                     # OCC 取不到: 只少 OI, 成交照算
+        self.assertEqual(sm["oi_error"], "OSError: x")
+
+    def test_occ_table_fetched_once_per_symbol_even_on_failure(self):
+        for reply in ({"A": 1}, OSError("x")):
+            with mock.patch.object(sc.yf, "Ticker"), \
+                    mock.patch.object(sc, "fetch_occ_oi", side_effect=[reply]) as f:
+                cc = sc.ChainCache("XYZ")
+                for _ in range(2):
+                    if isinstance(reply, dict):
+                        self.assertEqual(cc.occ_oi(), reply)
+                    else:
+                        self.assertRaises(OSError, cc.occ_oi)
+            f.assert_called_once_with("XYZ")
 
     def test_render_close_has_column_and_block(self):
         text = sc.render_close([], dict(TestRenderOpenZoneAlert.REGIME), pd.DataFrame(),
@@ -10633,7 +10672,8 @@ class TestOptflowReview(unittest.TestCase):
                 oi *= 1.5
             rows.append({"date": d, "symbol": sym, "method": of_.METHOD,
                          "contracts": 1000 * k, "premium": 1e5 * k,
-                         "delta_sh": 5e4 * k, "oi": oi, "delta_covered": 1000 * k})
+                         "delta_sh": 5e4 * k, "oi": oi, "delta_covered": 1000 * k,
+                         "oi_src": of_.OI_SRC})
         return pd.DataFrame(rows), days
 
     def test_replay_is_causal_and_tags_spikes(self):
@@ -11249,7 +11289,6 @@ class TestOptflowSameDayVolume(unittest.TestCase):
         self.assertEqual(sm["contracts"], 1000)
         self.assertEqual(sm["stale_contracts"], 13027)
         self.assertEqual(sm["deep_itm_call_premium"], 0)
-        self.assertEqual(sm["oi"], 500)                     # OI 仍按全部合约汇总
         self.assertEqual(sm["top"]["strike"], 100)
 
     def test_trade_day_is_latest_in_chain_for_off_hours_runs(self):
@@ -12877,7 +12916,7 @@ class TestBigTradesWiring(unittest.TestCase):
                 return io.BytesIO(r.encode())
             return urlopen
         ok = TestBigTrades.OCC
-        with mock_attr(sc.time, "sleep", lambda _s: None):
+        with mock_attr(sc.time, "sleep", lambda _s: None), mock_attr(sc, "_OCC_FAILS", [0]):
             with mock_attr(sc.urllib.request, "urlopen", fake([OSError("x"), ok])):
                 self.assertEqual(sc.fetch_occ_oi("BRK-B")["BRKB270205P00079500"], 26338)
             self.assertTrue(calls[0].endswith("symbolType=U&symbol=BRKB"))
@@ -12885,9 +12924,16 @@ class TestBigTradesWiring(unittest.TestCase):
             with mock_attr(sc.urllib.request, "urlopen", fake([OSError("x"), OSError("y")])), \
                     self.assertRaises(OSError):
                 sc.fetch_occ_oi("TLT")
+            self.assertEqual(sc._OCC_FAILS, [1])
             with mock_attr(sc.urllib.request, "urlopen", fake(["No data exists", ok])), \
                     self.assertRaises(ValueError):
                 sc.fetch_occ_oi("TLT")
+            self.assertEqual(sc._OCC_FAILS, [0])            # 网站有回应就不算连不上
+            calls.clear()
+            with mock_attr(sc.urllib.request, "urlopen", fake([OSError("x")] * 6)):
+                for _ in range(sc.OCC_GIVE_UP + 2):
+                    self.assertRaises(OSError, sc.fetch_occ_oi, "TLT")
+            self.assertEqual(len(calls), 6)                 # 网站挂了: 第 4 个起不再请求
 
     def test_open_zeroed_or_filtered_or_gap(self):
         self._run(BT_D0)
