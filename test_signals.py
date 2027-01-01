@@ -10431,7 +10431,8 @@ def _of_hist(n, contracts=1000, premium=1e5, delta_sh=5e4, oi=1e4,
     return pd.DataFrame({"date": days, "symbol": symbol,
                          "method": method or of_.METHOD,
                          "contracts": contracts, "premium": premium,
-                         "delta_sh": delta_sh, "oi": oi, "oi_src": of_.OI_SRC})
+                         "delta_sh": delta_sh, "oi": oi, "oi_src": of_.OI_SRC,
+                         "zdte_contracts": 0.0})
 
 
 def _of_summary(contracts=1000, premium=1e5, delta_sh=5e4, oi=1e4, cov=1.0):
@@ -10441,7 +10442,7 @@ def _of_summary(contracts=1000, premium=1e5, delta_sh=5e4, oi=1e4, cov=1.0):
             "call_premium": premium, "put_premium": 0,
             "call_delta_sh": delta_sh, "put_delta_sh": 0,
             "cheap_contracts": 0, "deep_itm_call_premium": 0,
-            "oi_src": of_.OI_SRC, "expiries": 3, "spot": 50.0, "top": None}
+            "oi_src": of_.OI_SRC, "zdte_contracts": 0.0, "expiries": 3, "spot": 50.0, "top": None}
 
 
 class TestOptflowCompare(unittest.TestCase):
@@ -10481,6 +10482,36 @@ class TestOptflowCompare(unittest.TestCase):
         h = _of_hist(3)
         h.loc[h.index[-1], "oi"] = float("nan")      # 上次 OI 不可用
         self.assertIsNone(of_.compare(_of_summary(), h, self.S)["oi_chg_pct"])
+
+    def test_same_day_expiry_is_out_of_delta_only(self):
+        today = _chain_df([(95, 5.0, 7000, 10, 0.3)])
+        later = _chain_df([(100, 2.0, 1000, 10, 0.3)])
+        both = of_.summarize_chain([("2026-12-01", today, None), ("2026-12-18", later, later)],
+                                   100.0, OF_NOW)
+        only = of_.summarize_chain([("2026-12-18", later, later)], 100.0, OF_NOW)
+        self.assertEqual((both["contracts"], both["zdte_contracts"]), (9000, 7000))
+        self.assertGreater(both["premium"], only["premium"])
+        for k in ("delta_sh", "call_delta_sh", "put_delta_sh", "delta_covered"):
+            self.assertEqual(both[k], only[k])
+        self.assertAlmostEqual(both["top"]["delta"], 1.0, places=3)       # 单个合约照印
+        # 覆盖率的分母也不含当天到期: 2000/2000, 不是 2000/9000
+        c = of_.compare(both, _of_hist(12), self.S)
+        self.assertIsNotNone(c["ratios"]["delta_sh"])
+
+    def test_old_delta_rows_are_not_mixed_with_new_ones(self):
+        old = _of_hist(20, delta_sh=5e6).drop(columns="zdte_contracts")
+        c = of_.compare(_of_summary(contracts=3000), old, self.S)
+        self.assertEqual((c["ratios"]["delta_sh"], c["delta_n"]), (None, 0))
+        self.assertAlmostEqual(c["ratios"]["contracts"], 3.0)             # 张数基线照用
+        text = "\n".join(of_.block([{"symbol": "XYZ", "optflow": {
+            "summary": _of_summary(), "cmp": c}}], self.S))
+        self.assertIn("重新积累中 (0/10)", text)
+        h = pd.concat([old, _of_hist(10, delta_sh=5e4, start="2026-11-02")], ignore_index=True)
+        c = of_.compare(_of_summary(delta_sh=1e5), h, self.S)
+        self.assertAlmostEqual(c["ratios"]["delta_sh"], 2.0)              # 只和新口径的比
+        self.assertEqual(c["delta_n"], 10)
+        rep = of_.replay(old, self.S)                                     # 复盘: 老行照旧和老行比
+        self.assertAlmostEqual(rep.iloc[-1]["rd"], 1.0)
 
     def test_source_switch_keeps_baseline_but_not_oi_change(self):
         old = _of_hist(21, oi=10_000)
