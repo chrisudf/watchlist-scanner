@@ -1920,17 +1920,15 @@ def fetch_option_events(symbol: str, day: str, max_pages: int = 12) -> list[dict
     raise ValueError(f"{max_pages} 页还没翻到 {day}")       # 只有半天的数据会配错, 不用
 
 
-def _snap_oi(snaps: dict):
-    """逐合约快照 → 查一条腿的 OI。快照不存成交和 OI 都是 0 的合约: 到期日在里面 = 0,
-    不在 = 没拉过, 不知道。"""
-    oi = {k: dict(zip(v["contract"], v["oi"])) for k, v in snaps.items() if len(v)}
-    exps = {k: set(v["exp"]) for k, v in snaps.items() if len(v)}
-
-    def look(x):
-        if x["exp"] not in exps.get(x["symbol"], ()):
-            return None
-        return oi[x["symbol"]].get(x["contract"], 0.0)
-    return look
+def _occ_oi_lookup(symbols):
+    """查一条腿现在的 OI, 直接用 OCC 全表。不看快照: Yahoo 的链里缺 SPX 上午结算的那些
+    和一部分行权价, 缺了会被当成 0, 平仓就写成了开仓。取不到 = None, 不下结论。
+    快照时拉过的全表没留着 (28 个标的都留太占内存), 这里只为有大单的几个再拉一次。"""
+    books, errs = _bigtrade_pool(symbols, fetch_occ_oi, 4)
+    if errs:
+        print("  bigtrades 开平仓的 OI 取不到: " + ", ".join(errs))
+    return lambda x: (float(books[x["symbol"]].get(x["contract"], 0))
+                      if x["symbol"] in books else None)
 
 
 def bigtrade_notes(pkgs: list[dict], day: str, manual: bool) -> dict[int, dict]:
@@ -1962,7 +1960,8 @@ def bigtrade_notes(pkgs: list[dict], day: str, manual: bool) -> dict[int, dict]:
 
 
 def add_trade_flow(res: dict, prev, after, d: str, s: dict, manual: bool) -> None:
-    """给期权大单补上方向、配对、开平仓和 AI 解读 (tradeflow.py)。没配 moomoo 的 key =
+    """给期权大单补上方向、配对、开平仓和 AI 解读 (tradeflow.py)。after = 一条腿 → 今天的
+    OI, None = 去 OCC 查 (开盘报告手上已有全表, 尾盘没有)。没配 moomoo 的 key =
     原样不动; 出错只记日志, 大单表照出。"""
     if not moomoo_ready():
         return
@@ -1986,8 +1985,8 @@ def add_trade_flow(res: dict, prev, after, d: str, s: dict, manual: bool) -> Non
                     for y, c, size in zip(df["symbol"], df["contract"], df["size"])]
             pkgs = tradeflow.packages(rows)
             if slot == "flow_prev":
-                tradeflow.mark_effect(
-                    pkgs, _snap_oi({y: g for y, g in prev.groupby("symbol")}), after)
+                # 成交前的 OI 用 moomoo 每笔自带的 (2026-12-30/31 共 533 笔和 OCC 全部一致)
+                tradeflow.mark_effect(pkgs, lambda x: x["oi"], after or _occ_oi_lookup(syms))
             res.setdefault("flow_log", []).extend(tradeflow.log_rows(
                 tradeflow.select(pkgs, s, 10 ** 6), day,
                 "confirmed" if slot == "flow_prev" else "pending"))
@@ -2016,7 +2015,7 @@ def bigtrade_section(results, s: dict, d: str, manual: bool,
             print(f"  bigtrades 快照读不了: {type(e).__name__}: {e}")
             prev = None
         res = bigtrades.run(prev, snaps, d, s, NYSE_HOLIDAYS, failed=errs)
-        add_trade_flow(res, prev, _snap_oi(snaps), d, s, manual)
+        add_trade_flow(res, prev, None, d, s, manual)
         if not manual:
             try:
                 save_bigtrades(snaps, res, d)
