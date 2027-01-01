@@ -12690,6 +12690,21 @@ class TestBigTradesWiring(unittest.TestCase):
         self.assertNotIn("bigtrade_snap", rs[0])      # 几千行的表不能留在 results 里
         return "\n".join(lines)
 
+    def test_stale_daily_bar_keeps_big_trades(self):
+        # 2026-12-31 晚上: Yahoo 日线停在前一天, QQQ 21 万张 put 整个没出现在报告里
+        for stale, spot in (("日线陈旧: 停在 2026-12-30", None), (None, 50.0)):
+            with mock.patch.object(sc, "daily_bar_stale", return_value=stale), \
+                    mock.patch.object(sc, "ChainCache"), \
+                    mock.patch.object(sc, "next_earnings", return_value=""), \
+                    mock.patch.object(sc.calendar_events, "next_exdiv", return_value=None), \
+                    mock.patch.object(sc, "bigtrade_snapshot", return_value="快照") as snap:
+                r = sc.analyze_ticker("XX", dict(sc.TICKER_DEFAULTS), _ohlcv_downtrend(50.0),
+                                      {}, {"stage": "NORMAL", "vix": 15.0}, sc.SETTINGS_DEFAULTS, "close",
+                                      fetch_options=True)
+            self.assertIsNone(r["error"])
+            self.assertEqual(r["bigtrade_snap"], "快照")
+            self.assertEqual(snap.call_args.args[1], spot)
+
     def test_manual_run_writes_nothing(self):
         self.assertIn("手工跑", self._run(BT_D0, manual=True))
         self.assertFalse(sc.BIGTRADE_SNAPS.exists())
