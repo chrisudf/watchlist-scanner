@@ -12671,6 +12671,7 @@ class TestBigTradesWiring(unittest.TestCase):
         self.patches = [
             mock_attr(sc, "BIGTRADE_SNAPS", data / "optchain"),
             mock_attr(sc, "BIGTRADE_LOG", data / "bigtrades.csv"),
+            mock_attr(sc, "BIGTRADE_FLOW_LOG", data / "bigtrade_flow.csv"),
             mock_attr(sc, "fetch_bigtrade_extras", lambda syms, s, workers=4: ({}, {}))]
         for p in self.patches:
             p.__enter__()
@@ -12718,6 +12719,42 @@ class TestBigTradesWiring(unittest.TestCase):
         log = pd.read_csv(sc.BIGTRADE_LOG)
         self.assertEqual(list(log["kind"]), ["pending", "confirmed"])
         self.assertEqual(log["contracts"].tolist(), [40000, 35000])
+
+    def test_flow_history_is_kept_and_upgraded_next_day(self):
+        evs = [("US.XYZ270115C110000", "BUY", 30000, 1.05, 1.0, 1.05),
+               ("US.XYZ270115C120000", "SELL", 30000, 0.50, 0.50, 0.55)]
+        get = mock.Mock(return_value={"data": {"events": [_ev(*e, day=BT_D0, spot=100.0) for e in evs]},
+                                      "pagination": {"completed": True}})
+
+        def snap(rows, day):
+            d = _bt_snap(rows + _bt_noise(day), day, exp="2027-01-15")
+            return d.replace({"contract": {"XYZ|2027-01-15|C|110": "XYZ270115C00110000"}})
+        day0 = snap([(110, "C", 40000, 1.0, 100)], BT_D0)
+        day1 = snap([(110, "C", 0, 1.0, 35100)], BT_D1)
+        with mock.patch.dict(os.environ, {"SCAN_MOOMOO_APP_KEY": "k", "SCAN_MOOMOO_KEY_FILE": "f",
+                                          "SCAN_BIGTRADE_LLM_API_KEY": ""}):
+            with mock.patch.object(sc, "moomoo_get", get):
+                self._run(BT_D0, manual=True, snap=day0)
+                self.assertFalse(sc.BIGTRADE_FLOW_LOG.exists())      # 手工跑不记
+                self._run(BT_D0, snap=day0)
+            log = pd.read_csv(sc.BIGTRADE_FLOW_LOG)
+            self.assertEqual(list(log["stage"]), ["pending"] * 2)
+            self.assertEqual(log["side"].tolist(), [1, -1])
+            self.assertEqual(set(log["structure"]), {"看涨 call 价差"})
+            with mock.patch.object(sc, "moomoo_get", side_effect=OSError("x")):
+                self._run(BT_D1, snap=day1)                  # 取不到: 旧的留着
+            self.assertEqual(list(pd.read_csv(sc.BIGTRADE_FLOW_LOG)["stage"]), ["pending"] * 2)
+            self.assertTrue(pd.read_csv(sc.BIGTRADE_LOG).query("kind == 'confirmed'")["flow"]
+                            .isna().all())
+            with mock.patch.object(sc, "moomoo_get", get):
+                for _ in range(2):
+                    self._run(BT_D1, snap=day1)
+        log = pd.read_csv(sc.BIGTRADE_FLOW_LOG)
+        self.assertEqual(list(log["stage"]), ["confirmed"] * 2)      # 换掉, 不是重复记
+        self.assertEqual(log["effect"][0], "开仓")
+        main = pd.read_csv(sc.BIGTRADE_LOG)
+        self.assertEqual(len(main), 2)
+        self.assertEqual(main.query("kind == 'confirmed'")["flow"].tolist(), ["偏主动买"])
 
     def test_old_snapshots_are_pruned(self):
         for i in range(1, 8):

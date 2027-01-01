@@ -729,7 +729,8 @@ SOFI 12/5); 发债 38 份全是 ⚪。8-K 融资公告: 非 MSTR 的 64 份 7.01
   不是买卖信号, 不进 ALERT 和推荐流水账。
 
 只有定时扫描写盘: 尾盘写快照 `data/optchain/<日期>.csv.gz` (留最近 5 份), 两次都记流水
-`data/bigtrades.csv` (以后复盘用, 同一合约不重复记)。手工跑会读快照, 不写。`--no-bigtrades` 关掉。
+`data/bigtrades.csv` (以后复盘用, 同一合约不重复记); 配了 moomoo 时还把够门槛的每一组
+(不止报告里的 5 组) 的方向、配对、开平仓记到 `data/bigtrade_flow.csv`, 一条腿一行。手工跑会读快照, 不写。`--no-bigtrades` 关掉。
 
 ## 成交量分布 / 筹码峰 (volprofile.py, 2026-12-02)
 

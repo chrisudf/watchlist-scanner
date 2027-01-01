@@ -182,9 +182,10 @@ def _deep(x: dict) -> bool:
     return (d if x["cp"] == "P" else -d) > DEEP_ITM
 
 
-def select(pkgs: list[dict], s: dict) -> list[dict]:
+def select(pkgs: list[dict], s: dict, rows: int | None = None) -> list[dict]:
     """够大才列, 门槛和 bigtrades 相同。全是深度实值的不列 (多半是融资 / 提前行权套利),
-    每条腿都看不出方向的也不列 (上面的表里已经有了, 这里说不出更多)。"""
+    每条腿都看不出方向的也不列 (上面的表里已经有了, 这里说不出更多)。
+    rows = 最多几组, 默认按设置; 存历史时传个大数, 够门槛的都留。"""
     out = [p for p in pkgs
            if p["units"] * max(x["qty"] for x in p["legs"]) >= s["bigtrade_min_contracts"]
            and max(x["dte"] for x in p["legs"]) >= s["bigtrade_min_dte"]
@@ -192,7 +193,7 @@ def select(pkgs: list[dict], s: dict) -> list[dict]:
                 or p["units"] >= s["bigtrade_min_lots"])
            and any(x["side"] for x in p["legs"])
            and not all(_deep(x) for x in p["legs"])]
-    return sorted(out, key=lambda p: -p["gross"])[:int(s["bigtrade_flow_rows"])]
+    return sorted(out, key=lambda p: -p["gross"])[:int(s["bigtrade_flow_rows"] if rows is None else rows)]
 
 
 def mark_effect(pkgs: list[dict], before, after) -> None:
@@ -206,6 +207,28 @@ def mark_effect(pkgs: list[dict], before, after) -> None:
             x["oi_change"] = b - a
             x["effect"] = (OPEN if b - a >= OI_SHARE * x["size"]
                            else CLOSE if a - b >= OI_SHARE * x["size"] else MIXED)
+
+
+LOG_COLS = ["date", "stage", "symbol", "group", "time", "structure", "units", "times",
+            "net_premium", "contract", "exp", "strike", "cp", "side", "contracts", "price",
+            "spot", "effect", "oi_change"]
+
+
+def log_rows(pkgs: list[dict], day: str, stage: str) -> list[list]:
+    """历史流水 (以后按方向复盘用): 一条腿一行, 同一组的 group 相同。
+    stage: pending = 成交当天记的, confirmed = 第二天有了 OI 之后记的。
+    side: 1 主动买 / -1 主动卖 / 0 不明。"""
+    out, n = [], defaultdict(int)
+    for p in pkgs:
+        n[p["symbol"]] += 1
+        for x in p["legs"]:
+            out.append([day, stage, p["symbol"], n[p["symbol"]], p["t"], structure(p),
+                        round(p["units"]), p["times"],
+                        None if p["net"] is None else round(p["net"]),
+                        x["contract"], x["exp"], x["strike"], x["cp"], x["side"],
+                        round(x["size"]), round(x["price"], 4), x["spot"],
+                        x["effect"] or None, x.get("oi_change")])
+    return out
 
 
 def _two(a: dict, b: dict, sa: int, sb: int) -> str:

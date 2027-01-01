@@ -41,7 +41,7 @@ from optflow import _num, _short, _trade_day
 SNAP_COLS = ["date", "symbol", "contract", "exp", "strike", "side",
              "volume", "price", "oi", "spot"]
 LOG_COLS = ["date", "kind", "symbol", "contract", "exp", "strike", "side",
-            "contracts", "oi_before", "price", "premium", "spot", "combo"]
+            "contracts", "oi_before", "price", "premium", "spot", "combo", "flow"]
 
 OI_VOL_COVER = 0.5      # 快照里的成交量至少要有 OI 增量的这么多, 否则不认
 STALE_OI = 0.9          # 昨天有成交的合约里 OI 没变的占比到这里 = 今天的 OI 还没出
@@ -333,7 +333,8 @@ def log_rows(res: dict) -> pd.DataFrame:
         for r in df.to_dict("records"):
             rows.append([day, kind, r["symbol"], r["contract"], r["exp"], r["strike"],
                          r["side"], int(r["size"]), int(r["before"]), r["price"],
-                         round(r["premium"]), r["spot"], r["combo"]])
+                         round(r["premium"]), r["spot"], r["combo"],
+                         r.get("flow") or None])
     return pd.DataFrame(rows, columns=LOG_COLS)
 
 
