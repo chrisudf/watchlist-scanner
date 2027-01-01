@@ -8381,10 +8381,11 @@ class TestBtcratioLadderEvidence(unittest.TestCase):
 
     def test_touched_tier_in_history_or_today(self):
         past = self._ladder([2.5] * 298 + [1.6, 1.9], 1.9)
-        today = self._ladder([2.5] * 300, 1.6)
-        for line in (past, today):
-            self.assertIn("(历史上到过) · T3", line)
-            self.assertEqual(line.count("收盘从没到过, 没有回测依据"), 1)
+        self.assertIn("(历史上到过) · T3", past)
+        # 现价 (可能是盘前报价) 碰到 T2, 收盘没到过: 不能写成"历史上到过" (PR #79 评审)
+        live = self._ladder([2.5] * 300, 1.6)
+        self.assertNotIn("历史上到过", live)
+        self.assertIn("(现价刚到, 此前收盘从没到过, 没有回测依据) · T3", live)
 
 
 class TestBtcratioScanner(unittest.TestCase):
