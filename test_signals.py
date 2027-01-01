@@ -12724,8 +12724,12 @@ class TestBigTradesWiring(unittest.TestCase):
         self.assertEqual(log["contracts"].tolist(), [40000, 35000])
 
     def test_occ_lookup_fetches_once_and_failure_means_unknown(self):
-        with mock.patch.object(sc, "fetch_occ_oi", side_effect=[{"A": 7}, OSError("x")]) as f:
-            look = sc._occ_oi_lookup()
+        def fetch(y):
+            if y == "Y":
+                raise OSError("x")
+            return {"A": 7}
+        with mock.patch.object(sc, "fetch_occ_oi", side_effect=fetch) as f:
+            look = sc._occ_oi_lookup(["X", "Y"])
             self.assertEqual([look({"symbol": "X", "contract": c}) for c in "AB"], [7.0, 0.0])
             self.assertEqual([look({"symbol": "Y", "contract": c}) for c in "AB"], [None, None])
         self.assertEqual(f.call_count, 2)
