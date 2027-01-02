@@ -10375,7 +10375,6 @@ class TestOptflowSummary(unittest.TestCase):
         self.assertEqual(sm["put_contracts"], 500)
         self.assertAlmostEqual(sm["premium"], (1000 * 2 + 20000 * 0.05 + 500 * 1) * 100)
         self.assertEqual(sm["cheap_contracts"], 20000)
-        self.assertEqual(sm["oi"], 19000)
         self.assertEqual(sm["delta_covered"], 21500)
         # 2 万张几美分虚值的 Δ 敞口远小于 1000 张平值
         T = of_.years_to_expiry("2026-12-18", OF_NOW)
@@ -10396,13 +10395,20 @@ class TestOptflowSummary(unittest.TestCase):
         self.assertEqual(fb["delta_covered"], 1000)
         self.assertAlmostEqual(fb["delta_sh"], 1000 * 100, delta=500)   # delta ≈ 1
 
-    def test_oi_unavailable_when_traded_contracts_mostly_zero_oi(self):
-        calls = _chain_df([(60, 40.0, 3000, 0, 0.3), (100, 2.0, 1000, 800, 0.3)])
-        sm = of_.summarize_chain([("2027-01-15", calls, None)], 100.0, OF_NOW)
-        self.assertIsNone(sm["oi"])
-        calls = _chain_df([(60, 40.0, 1000, 0, 0.3), (100, 2.0, 3000, 800, 0.3)])
-        sm = of_.summarize_chain([("2027-01-15", calls, None)], 100.0, OF_NOW)
-        self.assertEqual(sm["oi"], 800)
+    def test_oi_is_occ_listed_contracts_of_the_same_expiries(self):
+        calls = _chain_df([(100, 2.0, 1000, 99999, 0.3)])      # Yahoo 的 OI 不看
+        calls["contractSymbol"] = ["XYZ270115C00100000"]
+        frames = [("2027-01-15", calls, None)]
+        occ = {"XYZ270115C00100000": 800,
+               "XYZ270115P00090000": 50,        # Yahoo 链里没有的行权价: 算
+               "XYZ270219C00100000": 7000,      # 没拉的到期日: 不算
+               "2XYZ270115C00100000": 400000,   # FLEX
+               "XYZ1270115C00100000": 9000}     # 调整合约
+        sm = of_.summarize_chain(frames, 100.0, OF_NOW, occ=occ)
+        self.assertEqual((sm["oi"], sm["top"]["oi"], sm["oi_src"]), (850, 800, "occ"))
+        # OCC 没取到: 不退回 Yahoo, 成交照算
+        sm = of_.summarize_chain(frames, 100.0, OF_NOW)
+        self.assertEqual((sm["oi"], sm["contracts"]), (None, 1000))
 
     def test_deep_itm_call_premium(self):
         calls = _chain_df([(80, 21.0, 100, 50, 0.3), (95, 6.0, 100, 50, 0.3)])
@@ -10415,7 +10421,6 @@ class TestOptflowSummary(unittest.TestCase):
                            (105, 1.0, 10, float("nan"), 0.3)])
         sm = of_.summarize_chain([("2026-12-18", calls, None)], 100.0, OF_NOW)
         self.assertEqual(sm["contracts"], 10)
-        self.assertIsNone(sm["oi"])                 # 唯一有成交的合约 OI 缺失
 
 
 class TestOptflowClassify(unittest.TestCase):
@@ -10448,7 +10453,8 @@ def _of_hist(n, contracts=1000, premium=1e5, delta_sh=5e4, oi=1e4,
     return pd.DataFrame({"date": days, "symbol": symbol,
                          "method": method or of_.METHOD,
                          "contracts": contracts, "premium": premium,
-                         "delta_sh": delta_sh, "oi": oi})
+                         "delta_sh": delta_sh, "oi": oi, "oi_src": of_.OI_SRC,
+                         "zdte_contracts": 0.0})
 
 
 def _of_summary(contracts=1000, premium=1e5, delta_sh=5e4, oi=1e4, cov=1.0):
@@ -10458,7 +10464,7 @@ def _of_summary(contracts=1000, premium=1e5, delta_sh=5e4, oi=1e4, cov=1.0):
             "call_premium": premium, "put_premium": 0,
             "call_delta_sh": delta_sh, "put_delta_sh": 0,
             "cheap_contracts": 0, "deep_itm_call_premium": 0,
-            "zero_oi_contracts": 0, "expiries": 3, "spot": 50.0, "top": None}
+            "oi_src": of_.OI_SRC, "zdte_contracts": 0.0, "expiries": 3, "spot": 50.0, "top": None}
 
 
 class TestOptflowCompare(unittest.TestCase):
@@ -10498,6 +10504,53 @@ class TestOptflowCompare(unittest.TestCase):
         h = _of_hist(3)
         h.loc[h.index[-1], "oi"] = float("nan")      # 上次 OI 不可用
         self.assertIsNone(of_.compare(_of_summary(), h, self.S)["oi_chg_pct"])
+
+    def test_same_day_expiry_is_out_of_delta_only(self):
+        today = _chain_df([(95, 5.0, 7000, 10, 0.3)])
+        later = _chain_df([(100, 2.0, 1000, 10, 0.3)])
+        both = of_.summarize_chain([("2026-12-01", today, None), ("2026-12-18", later, later)],
+                                   100.0, OF_NOW)
+        only = of_.summarize_chain([("2026-12-18", later, later)], 100.0, OF_NOW)
+        self.assertEqual((both["contracts"], both["zdte_contracts"]), (9000, 7000))
+        self.assertGreater(both["premium"], only["premium"])
+        for k in ("delta_sh", "call_delta_sh", "put_delta_sh", "delta_covered"):
+            self.assertEqual(both[k], only[k])
+        self.assertAlmostEqual(both["top"]["delta"], 1.0, places=3)       # 单个合约照印
+        # 覆盖率的分母也不含当天到期: 2000/2000, 不是 2000/9000
+        c = of_.compare(both, _of_hist(12), self.S)
+        self.assertIsNotNone(c["ratios"]["delta_sh"])
+
+    def test_old_delta_rows_are_not_mixed_with_new_ones(self):
+        old = _of_hist(20, delta_sh=5e6).drop(columns="zdte_contracts")
+        c = of_.compare(_of_summary(contracts=3000), old, self.S)
+        self.assertEqual((c["ratios"]["delta_sh"], c["delta_n"]), (None, 0))
+        self.assertAlmostEqual(c["ratios"]["contracts"], 3.0)             # 张数基线照用
+        text = "\n".join(of_.block([{"symbol": "XYZ", "optflow": {
+            "summary": _of_summary(), "cmp": c}}], self.S))
+        self.assertIn("重新积累中 (0/10)", text)
+        h = pd.concat([old, _of_hist(10, delta_sh=5e4, start="2026-11-02")], ignore_index=True)
+        c = of_.compare(_of_summary(delta_sh=1e5), h, self.S)
+        self.assertAlmostEqual(c["ratios"]["delta_sh"], 2.0)              # 只和新口径的比
+        self.assertEqual(c["delta_n"], 10)
+        rep = of_.replay(old, self.S)                                     # 复盘: 老行照旧和老行比
+        self.assertAlmostEqual(rep.iloc[-1]["rd"], 1.0)
+
+    def test_source_switch_keeps_baseline_but_not_oi_change(self):
+        old = _of_hist(21, oi=10_000)
+        for h in (old.drop(columns="oi_src"), old.assign(oi_src=float("nan"))):
+            c = of_.compare(_of_summary(contracts=3000, oi=12_000), h, self.S)
+            self.assertIsNone(c["oi_chg_pct"])                  # Yahoo 的 OI 不和 OCC 的比
+            self.assertAlmostEqual(c["ratios"]["contracts"], 3.0)
+        # 真实的旧 CSV (没有 oi_src 列) 接着写, 第二天起恢复比较
+        r = [{"symbol": "XYZ", "optflow": {"summary": _of_summary(oi=12_000)}}]
+        df = of_.append_history(old.drop(columns="oi_src"), r, "2026-12-01")
+        back = pd.read_csv(io.StringIO(df.to_csv(index=False)))
+        self.assertEqual(back["oi_src"].notna().sum(), 1)
+        c = of_.compare(_of_summary(oi=12_600), of_.history_rows(back, "XYZ", "2026-12-02"), self.S)
+        self.assertAlmostEqual(c["oi_chg_pct"], 5.0)
+        self.assertEqual(c["n"], 22)
+        nxt = of_.replay(back, self.S)["oi_next"]
+        self.assertTrue(nxt.isna().all())                       # 复盘也不跨来源比
 
     def test_history_rows_filters_symbol_method_and_today(self):
         h = pd.concat([_of_hist(5), _of_hist(5, symbol="ABC"),
@@ -10558,6 +10611,9 @@ class TestOptflowRender(unittest.TestCase):
         text = "\n".join(of_.block(rs, self.S))
         self.assertIn("## 期权异动", text)
         self.assertIn("| XYZ | 3.0K (3.0x) |", text)
+        self.assertNotIn("OI 较上次", text)
+        table = [x for x in text.splitlines() if x.startswith("|")]
+        self.assertEqual({x.count("|") for x in table}, {8})        # 表头和每行列数一致
         self.assertIn("①张高额平", text)
         self.assertIn("基线积累中 2/10", text)
         self.assertNotIn("| DEF |", text)
@@ -10620,11 +10676,28 @@ class TestOptflowScannerWiring(unittest.TestCase):
             def chain(self_, exp):
                 df = _chain_df([(100, 1.0, 10, 100, 0.3)])
                 return type("Ch", (), {"calls": df, "puts": df})()
+
+            def occ_oi(self_):
+                raise OSError("x")
         sm = sc.optflow_summary(FakeCC(), 100.0,
                                 _of_settings(optflow_max_expiries=2), 0.3)
         self.assertEqual(sm["expiries"], 2)
         self.assertEqual(sm["truncated"], 1)
         self.assertEqual(sm["contracts"], 40)
+        self.assertIsNone(sm["oi"])                     # OCC 取不到: 只少 OI, 成交照算
+        self.assertEqual(sm["oi_error"], "OSError: x")
+
+    def test_occ_table_fetched_once_per_symbol_even_on_failure(self):
+        for reply in ({"A": 1}, OSError("x")):
+            with mock.patch.object(sc.yf, "Ticker"), \
+                    mock.patch.object(sc, "fetch_occ_oi", side_effect=[reply]) as f:
+                cc = sc.ChainCache("XYZ")
+                for _ in range(2):
+                    if isinstance(reply, dict):
+                        self.assertEqual(cc.occ_oi(), reply)
+                    else:
+                        self.assertRaises(OSError, cc.occ_oi)
+            f.assert_called_once_with("XYZ")
 
     def test_render_close_has_column_and_block(self):
         text = sc.render_close([], dict(TestRenderOpenZoneAlert.REGIME), pd.DataFrame(),
@@ -10655,7 +10728,8 @@ class TestOptflowReview(unittest.TestCase):
                 oi *= 1.5
             rows.append({"date": d, "symbol": sym, "method": of_.METHOD,
                          "contracts": 1000 * k, "premium": 1e5 * k,
-                         "delta_sh": 5e4 * k, "oi": oi, "delta_covered": 1000 * k})
+                         "delta_sh": 5e4 * k, "oi": oi, "delta_covered": 1000 * k,
+                         "oi_src": of_.OI_SRC})
         return pd.DataFrame(rows), days
 
     def test_replay_is_causal_and_tags_spikes(self):
@@ -11271,7 +11345,6 @@ class TestOptflowSameDayVolume(unittest.TestCase):
         self.assertEqual(sm["contracts"], 1000)
         self.assertEqual(sm["stale_contracts"], 13027)
         self.assertEqual(sm["deep_itm_call_premium"], 0)
-        self.assertEqual(sm["oi"], 500)                     # OI 仍按全部合约汇总
         self.assertEqual(sm["top"]["strike"], 100)
 
     def test_trade_day_is_latest_in_chain_for_off_hours_runs(self):
@@ -12437,12 +12510,53 @@ class TestTradeFlow(unittest.TestCase):
         self.assertEqual(tf_.moomoo_code("^SPX"), ("US_INDEX", "US..SPX"))
         self.assertEqual(tf_.moomoo_code("BRK-B"), ("US_SECURITY", "US.BRK.B"))
 
-    def test_aggressor_needs_label_and_price_to_agree(self):
-        self.assertEqual(tf_.aggressor("BUY", 12.72, 12.66, 12.73), 1)
-        self.assertEqual(tf_.aggressor("SELL", 9.36, 9.36, 9.42), -1)
-        self.assertEqual(tf_.aggressor("SELL", 7.96, 7.88, 8.05), 0)     # 中间价, 标签不可信
-        self.assertEqual(tf_.aggressor("BUY", 9.36, 9.36, 9.42), 0)      # 标签和价格相反
-        self.assertEqual(tf_.aggressor("BUY", 1.0, 0, 1.0), 0)           # 没有买价
+    def test_aggressor_follows_moomoo_and_judges_by_price(self):
+        for args, want in (
+                (("BUY", 12.72, 12.66, 12.73), (1, "")),
+                (("SELL", 9.36, 9.36, 9.42), (-1, "")),
+                (("SELL", 7.96, 7.88, 8.05), (-1, "mid")),
+                (("BUY", 9.36, 9.36, 9.42), (1, "against")),
+                (("BUY", 1.0, 0, 1.0), (1, "no_quote")),
+                (("NEUTRAL", 9.42, 9.36, 9.42), (0, ""))):      # 它说中性, 我们不替它选
+            self.assertEqual(tf_.aggressor(*args), want, args)
+
+    def test_low_confidence_legs_are_shown_as_labelled(self):
+        # 2026-12-31 16:01 SPY 20,002 组: 685P、758C 成交在中间价, moomoo 标了买 / 卖
+        evs = [("US.SPY270331P578000", "SELL", 20002, 2.25, 2.23, 2.29),
+               ("US.SPY270331P685000", "BUY", 20002, 10.61, 10.52, 10.68),
+               ("US.SPY270331C758000", "SELL", 20002, 7.96, 7.88, 8.05)]
+        p = self.one(evs)
+        text = "\n".join(tf_.lines([p], self.DAY))
+        self.assertIn("""
+- **SPY: 可能是 put 价差 + 卖 call (领口)** · 净付约 **$0.8M** · 20,002 组 · 2027-03-31 到期 · 10:47
+  - **卖** **578P** @2.25
+  - **买** **685P** @10.61 · 把握低
+  - **卖** **758C** @7.96 · 把握低
+""", text)
+        self.assertIn("把握低 = ", text)
+        self.assertNotIn("存疑 = ", text)               # 没出现的词不解释
+        page = sc.md_to_email_html(text)
+        self.assertNotIn("**", page)
+        self.assertEqual(page.count(">· "), 3)          # 每条腿各占一行
+        self.assertEqual(tf_.facts([p])[0]["legs"][1]["side"], "主动买 (把握低)")
+        i = tf_.LOG_COLS.index("doubt")
+        self.assertEqual([x[i] for x in tf_.log_rows([p], self.DAY, "pending")],
+                         [None, "mid", "mid"])
+        # 价格和标签相反
+        bad = self.one([("US.SPY270331P685000", "BUY", 20002, 10.52, 10.52, 10.68)])
+        self.assertIn("@10.52 · 存疑", "\n".join(tf_.lines([bad], self.DAY)))
+        # 同样的组做两次, 有一次没把握 = 合起来没把握
+        sure = ("US.SPY270331P685000", "BUY", 20002, 10.68, 10.52, 10.68)
+        both = self.one([(*sure, "10:00:00"), (*evs[1], "11:00:00")])
+        self.assertEqual((both["times"], both["legs"][0]["doubt"]), (2, "mid"))
+        # 一次中间价、一次和标签相反 = 存疑, 和先后无关
+        bad_leg = ("US.SPY270331P685000", "BUY", 20002, 10.52, 10.52, 10.68)
+        for a, b in ((evs[1], bad_leg), (bad_leg, evs[1])):
+            both = self.one([(*a, "10:00:00"), (*b, "11:00:00")])
+            self.assertEqual(both["legs"][0]["doubt"], "against")
+        # 张数不成比例的, 方向没把握就不硬配
+        odd = self.rows([evs[1], ("US.SPY270331P578000", "SELL", 12000, 2.23, 2.23, 2.29)])
+        self.assertEqual(len(tf_.packages(odd)), 2)
 
     def test_parse_keeps_only_that_day(self):
         ev = [_ev(*self.ROLL[0]), _ev(*self.ROLL[0], day="2026-12-29"), {"option": "x"}]
@@ -12456,8 +12570,8 @@ class TestTradeFlow(unittest.TestCase):
         self.assertEqual({x["contract"]: x["effect"] for x in p["legs"]}, {a: "开仓", b: "平仓"})
         self.assertAlmostEqual(p["net"] / 1e6, 40.16, places=1)
         text = "\n".join(tf_.lines([p], self.DAY))
-        self.assertIn("**SPY** 10:47 移仓, 119,520 组", text)
-        self.assertIn("净付 $40.2M", text)
+        self.assertIn("**SPY: 移仓** · 净付 **$40.2M** · 119,520 组 · 10:47", text)
+        self.assertIn("**卖** 2027-03-19 **700P** @9.36 · 平仓", text)   # 到期不同, 各写各的
         # 两条腿都是买: 平空头 + 新买, 不是移仓
         both = [self.ROLL[0], ("US.SPY270319P700000", "BUY", 119520, 9.42, 9.36, 9.42)]
         p = self.one(both, {a: 10764, b: 155736}, {a: 130320, b: 37473})
@@ -12495,8 +12609,8 @@ class TestTradeFlow(unittest.TestCase):
         p = self.one(evs)
         self.assertEqual(tf_.structure(p), "日历 / 对角价差, 也可能是移仓 (张数不等)")
         text = "\n".join(tf_.lines([p], self.DAY))
-        self.assertIn("卖 2027-03-19 670P 155,300 张 @30.56 + 买 2027-06-17 620P 212,000 张", text)
-        self.assertNotIn(" 组: ", text)
+        self.assertIn("**卖** 2027-03-19 **670P** 155,300 张 @30.56", text)
+        self.assertNotIn(" 组 · ", text)
         a, b = "QQQ270319P00670000", "QQQ270617P00620000"
         p = self.one(evs, {a: 173251, b: 16541}, {a: 20000, b: 228000})
         self.assertEqual(tf_.structure(p), "移仓 (张数不等)")
@@ -12511,7 +12625,7 @@ class TestTradeFlow(unittest.TestCase):
             ("US.SPXW270521P7050000", "SELL", 3700, 199.38, 199.3, 200.7),
             ("US.SPX270521P7050000", "BUY", 3700, 199.83, 199, 200.1)], "^SPX"))
         self.assertEqual(tf_.structure(p), "SPX / SPXW 互换 (只差上午还是下午结算)")
-        self.assertIn("卖 SPXW 2027-05-21 7050P", "\n".join(tf_.lines([p], self.DAY)))
+        self.assertIn("**卖** SPXW **7050P**", "\n".join(tf_.lines([p], self.DAY)))
 
     def test_other_trades_in_the_same_second_are_shown(self):
         p = max(tf_.packages(self.rows([
@@ -12521,7 +12635,7 @@ class TestTradeFlow(unittest.TestCase):
             ("US.SPX270115C7600000", "BUY", 500, 1.6, 1.4, 1.65)], "^SPX")),
             key=lambda x: x["gross"])
         text = "\n".join(tf_.lines([p], self.DAY))
-        self.assertIn("同一秒还有: 买 SPX 2027-01-15 7500C 3,405 张 @6.90", text)
+        self.assertIn("同一秒还有: **买** SPX 2027-01-15 **7500C** 3,405 张 @6.90", text)
         self.assertNotIn("7600C", text)                  # 太小的不列
         self.assertEqual(len(tf_.facts([p])[0]["same_second_other_trades"]), 1)
 
@@ -12544,12 +12658,14 @@ class TestTradeFlow(unittest.TestCase):
         evs = [(*e, t) for t in ("10:00:00", "11:00:00") for e in self.ROLL]
         p = self.one(evs)
         self.assertEqual((p["units"], p["times"]), (239040, 2))
-        self.assertIn("当天做了 2 次", "\n".join(tf_.lines([p], self.DAY)))
+        self.assertIn("10:00 起共 2 次", "\n".join(tf_.lines([p], self.DAY)))
 
     def test_select(self):
         small = ("US.SPY270129P655000", "BUY", 3000, 5.1, 5.0, 5.1)
         deep = ("US.SPY270129P900000", "BUY", 9000, 170, 160, 170)
-        blind = ("US.SPY270129P655000", "SELL", 30000, 5.05, 5.0, 5.1)
+        blind = ("US.SPY270129P655000", "NEUTRAL", 30000, 5.05, 5.0, 5.1)
+        mid = ("US.SPY270129P655000", "SELL", 30000, 5.05, 5.0, 5.1)
+        self.assertEqual(len(tf_.select(tf_.packages(self.rows([mid])), self.S)), 1)  # 把握低也列
         self.assertEqual(tf_.select(tf_.packages(self.rows([blind])), self.S), [])
         self.assertEqual(tf_.select(tf_.packages(self.rows([small])), self.S), [])
         self.assertEqual(tf_.select(tf_.packages(self.rows([deep])), self.S), [])
@@ -12561,6 +12677,8 @@ class TestTradeFlow(unittest.TestCase):
         self.assertEqual(tf_.flow_label(r, c, 120739), "偏主动买")
         self.assertEqual(tf_.flow_label(r, c, 400000), "")          # 大单只占一小半, 不代表全天
         self.assertEqual(tf_.flow_label(r, "SPY270319P00700000", 119520), "偏主动卖")
+        mid = self.rows([("US.SPY270617P670000", "BUY", 9000, 12.69, 12.66, 12.73)])
+        self.assertEqual(tf_.flow_label(mid, c, 9000), "偏主动买 (把握低)")
 
     def test_notes_are_checked(self):
         pk = [self.one(self.ROLL)] * 5
@@ -12587,7 +12705,7 @@ class TestTradeFlow(unittest.TestCase):
         self.assertIn("只供参考", text)
 
     def test_facts_have_no_holdings_and_mark_unknown(self):
-        p = self.one([("US.SPY270617P670000", "SELL", 10000, 12.70, 12.66, 12.73)])
+        p = self.one([("US.SPY270617P670000", "NEUTRAL", 10000, 12.70, 12.66, 12.73)])
         f, = tf_.facts([p])
         self.assertEqual(f["legs"][0]["side"], "不明")
         self.assertIsNone(f["net_premium_usd"])
@@ -12623,8 +12741,8 @@ class TestTradeFlow(unittest.TestCase):
         res = self.run_flow({**self.KEYS, "SCAN_BIGTRADE_LLM_API_KEY": "x"}, get, post)
         self.assertEqual(list(res["confirmed"]["flow"]), ["偏主动买"])
         text = "\n".join(res["flow_prev"])
-        self.assertIn("670P @12.72 (开仓)", text)
-        self.assertIn("700P @9.36 +", text)             # 没给成交前的 OI: 不判断开平
+        self.assertIn("**670P** @12.72 · 开仓", text)
+        self.assertIn("**700P** @9.36\n", text)             # 没给成交前的 OI: 不判断开平
         self.assertIn("把保护往后移", text)
         self.assertIn("也可能是移仓", text)
         full = {"why_no_confirm": None, "stale": [], "failed": [], "confirmed_combos": [], **res}
@@ -12696,6 +12814,7 @@ class TestBigTradesWiring(unittest.TestCase):
         self.patches = [
             mock_attr(sc, "BIGTRADE_SNAPS", data / "optchain"),
             mock_attr(sc, "BIGTRADE_LOG", data / "bigtrades.csv"),
+            mock_attr(sc, "BIGTRADE_KEPT", data / "oi_kept.csv"),
             mock_attr(sc, "BIGTRADE_FLOW_LOG", data / "bigtrade_flow.csv"),
             mock_attr(sc, "fetch_bigtrade_extras", lambda syms, s, workers=4: ({}, {}))]
         for p in self.patches:
@@ -12799,6 +12918,39 @@ class TestBigTradesWiring(unittest.TestCase):
         self.assertEqual(len(main), 2)
         self.assertEqual(main.query("kind == 'confirmed'")["flow"].tolist(), ["偏主动买"])
 
+    def test_kept_ignores_expired_and_nets_open_and_close(self):
+        alive = _bt_snap([(110, "C", 1000, 1.0, 100), (90, "P", 1000, 1.0, 900)])
+        dead = _bt_snap([(100, "C", 50000, 1.0, 80000)], exp=BT_D0)          # 昨天到期
+        idle = _bt_snap([(120, "C", 0, 1.0, 10)])                            # 快照时没成交
+        now = _bt_snap([(110, "C", 0, 1.0, 700), (90, "P", 0, 1.0, 800), (120, "C", 0, 1.0, 9000)], BT_D1)
+        k = bt_.kept(pd.concat([alive, dead, idle]), now)
+        self.assertEqual(k, {"volume": 2000.0, "net": 500.0, "call": 600.0, "put": -100.0})
+        self.assertIsNone(bt_.kept(dead, now))                               # 没有活着的成交
+        text = "\n".join(bt_._kept_lines({"prev_day": BT_D0, "kept": {"^XYZ": k}}))
+        self.assertIn("| XYZ | 25% | 2.0K | +500 | +600 | -100 |", text)
+        self.assertNotIn("其余", text)
+        many = {f"S{i}": {**k, "net": 100.0 * i} for i in range(7)}
+        text = "\n".join(bt_._kept_lines({"prev_day": BT_D0, "kept": many}))
+        self.assertIn("其余: S1 5% · S0 0%", text)
+
+    def test_kept_is_logged_once_per_symbol_and_day(self):
+        self._run(BT_D0)
+        text, _ = self._open(35100, manual=True)
+        self.assertIn(f"留仓率 — {BT_D0}", text)
+        self.assertFalse(sc.BIGTRADE_KEPT.exists())                          # 手工跑不记
+        self._open(35100)
+        self._run(BT_D1, snap=_bt_snap([(110, "C", 0, 1.0, 20000)] + _bt_noise(BT_D1), BT_D1))
+        log = pd.read_csv(sc.BIGTRADE_KEPT)
+        self.assertEqual(log[["date", "symbol"]].values.tolist(), [[BT_D0, "XYZ"]])
+        self.assertGreater(log["net"][0], 34000)                             # 留的是开盘那次
+        self.assertEqual(list(log.columns), bt_.KEPT_COLS)
+
+    def test_open_checks_big_trade_symbols_first_then_the_rest(self):
+        self._run(BT_D0, snap=pd.concat([
+            _bt_snap(_bt_noise(BT_D0), sym="ABC"),
+            _bt_snap([(110, "C", 40000, 1.0, 100)] + _bt_noise(BT_D0))]))
+        self.assertEqual(self._open(35100)[1], ["XYZ", "ABC"])
+
     def test_old_snapshots_are_pruned(self):
         for i in range(1, 8):
             self._run(f"2026-12-{i:02d}")
@@ -12854,7 +13006,7 @@ class TestBigTradesWiring(unittest.TestCase):
                 return io.BytesIO(r.encode())
             return urlopen
         ok = TestBigTrades.OCC
-        with mock_attr(sc.time, "sleep", lambda _s: None):
+        with mock_attr(sc.time, "sleep", lambda _s: None), mock_attr(sc, "_OCC_FAILS", [0]):
             with mock_attr(sc.urllib.request, "urlopen", fake([OSError("x"), ok])):
                 self.assertEqual(sc.fetch_occ_oi("BRK-B")["BRKB270205P00079500"], 26338)
             self.assertTrue(calls[0].endswith("symbolType=U&symbol=BRKB"))
@@ -12862,9 +13014,16 @@ class TestBigTradesWiring(unittest.TestCase):
             with mock_attr(sc.urllib.request, "urlopen", fake([OSError("x"), OSError("y")])), \
                     self.assertRaises(OSError):
                 sc.fetch_occ_oi("TLT")
+            self.assertEqual(sc._OCC_FAILS, [1])
             with mock_attr(sc.urllib.request, "urlopen", fake(["No data exists", ok])), \
                     self.assertRaises(ValueError):
                 sc.fetch_occ_oi("TLT")
+            self.assertEqual(sc._OCC_FAILS, [0])            # 网站有回应就不算连不上
+            calls.clear()
+            with mock_attr(sc.urllib.request, "urlopen", fake([OSError("x")] * 6)):
+                for _ in range(sc.OCC_GIVE_UP + 2):
+                    self.assertRaises(OSError, sc.fetch_occ_oi, "TLT")
+            self.assertEqual(len(calls), 6)                 # 网站挂了: 第 4 个起不再请求
 
     def test_open_zeroed_or_filtered_or_gap(self):
         self._run(BT_D0)

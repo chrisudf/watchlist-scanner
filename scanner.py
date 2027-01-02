@@ -89,6 +89,7 @@ STATE_FILE = DATA / "state.json"
 IV_HISTORY = DATA / "iv_history.csv"
 OPTFLOW_HISTORY = DATA / "optflow_history.csv"   # 期权异动的自建基线 (optflow.py)
 BIGTRADE_SNAPS = DATA / "optchain"               # 逐合约快照, 每个尾盘一份 (bigtrades.py)
+BIGTRADE_KEPT = DATA / "oi_kept.csv"             # 每个标的每天的留仓率
 BIGTRADE_LOG = DATA / "bigtrades.csv"            # 列出过的期权大单流水
 BIGTRADE_FLOW_LOG = DATA / "bigtrade_flow.csv"   # 大单的方向 / 配对 / 开平仓流水 (tradeflow.py)
 BIGTRADE_NOTES = DATA / "bigtrade_notes.json"    # 大单的 AI 解读, 同一组不问第二次
@@ -1698,6 +1699,7 @@ class ChainCache:
         self.tk = yf.Ticker(symbol)
         self._chains: dict[str, object] = {}
         self._expiries: list[str] | None = None
+        self._occ: dict[str, int] | Exception | None = None
 
     def expiries(self) -> list[tuple[str, int]]:
         if self._expiries is None:
@@ -1722,19 +1724,38 @@ class ChainCache:
             self._chains[exp] = self.tk.option_chain(exp)
         return self._chains[exp]
 
+    def occ_oi(self) -> dict[str, int]:
+        """OCC 的 OI 全表, 期权异动和期权大单共用一次请求。失败也记住: 超时要等一分钟,
+        不为同一个标的等两遍。"""
+        if self._occ is None:
+            try:
+                self._occ = fetch_occ_oi(self.symbol)
+            except Exception as e:
+                self._occ = e
+        if isinstance(self._occ, Exception):
+            raise self._occ
+        return self._occ
+
 
 def optflow_summary(cc: ChainCache, spot: float, s: dict,
                     iv30: float | None = None) -> dict:
-    """所有到期日 (含 0DTE, 上限 optflow_max_expiries) 的当天成交汇总。"""
+    """所有到期日 (含 0DTE, 上限 optflow_max_expiries) 的当天成交汇总。
+    OCC 取不到只少 OI 那两列 (原因记在 oi_error), 成交照算。"""
     exps = cc.all_expiries()
     take = exps[:int(s["optflow_max_expiries"])]
     frames = []
     for exp in take:
         ch = cc.chain(exp)
         frames.append((exp, ch.calls, ch.puts))
+    occ = err = None
+    try:
+        occ = cc.occ_oi()
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
     out = optflow.summarize_chain(frames, spot, datetime.now(ET),
-                                  s["optflow_cheap_px"], fallback_iv=iv30)
+                                  s["optflow_cheap_px"], fallback_iv=iv30, occ=occ)
     out["truncated"] = len(exps) - len(take)
+    out["oi_error"] = err
     return out
 
 
@@ -1758,19 +1779,30 @@ def load_optflow_history() -> pd.DataFrame:
     return pd.DataFrame(columns=optflow.HISTORY_COLS)
 
 
+_OCC_FAILS = [0]        # 连续几个标的连不上 OCC; 每次扫描是新进程, 从 0 开始
+OCC_GIVE_UP = 3
+
+
 def fetch_occ_oi(symbol: str, timeout: int = 30, tries: int = 2) -> dict[str, int]:
     """{合约代码: OI}, 截至上一个交易日收盘。一个标的一次请求 (SPX 约 1.4MB, 其余 <0.5MB)。
 
-    Series Search 是 OCC 列在 Batch Processing 页上、给脚本用的报表; 数据限非商业用途。"""
+    Series Search 是 OCC 列在 Batch Processing 页上、给脚本用的报表; 数据限非商业用途。
+    网站整个挂掉时 (2027-01-01 实测: 超时和 520) 每个标的要等满一分钟, 二十几个标的会把
+    尾盘报告拖晚好几分钟: 连续 OCC_GIVE_UP 个标的失败后, 这次扫描剩下的直接算取不到。"""
+    if _OCC_FAILS[0] >= OCC_GIVE_UP:
+        raise OSError("OCC 连不上, 这次不再试")
     url = ("https://marketdata.theocc.com/series-search?symbolType=U&symbol="
            + bigtrades.occ_symbol(symbol))
     req = urllib.request.Request(url, headers={"User-Agent": "watchlist-scanner"})
     for i in range(tries):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as f:
-                return bigtrades.parse_occ(f.read().decode("latin-1"))
+                text = f.read().decode("latin-1")
+            _OCC_FAILS[0] = 0
+            return bigtrades.parse_occ(text)
         except OSError:                     # 网络错误重试一次; 没有数据 (ValueError) 不重试
             if i + 1 == tries:
+                _OCC_FAILS[0] += 1
                 raise
             time.sleep(2)
 
@@ -1791,7 +1823,7 @@ def bigtrade_snapshot(cc: ChainCache, spot: float | None, s: dict) -> pd.DataFra
         raise ValueError("没有标的现价")
     return bigtrades.snapshot(cc.symbol, frames, float(spot),
                               datetime.now(ET).date().isoformat(), ET,
-                              fetch_occ_oi(cc.symbol))
+                              cc.occ_oi())
 
 
 def _bigtrade_pool(symbols, job, workers: int) -> tuple[dict, dict[str, str]]:
@@ -1848,6 +1880,12 @@ def save_bigtrades(snaps: dict, res: dict, d: str, keep: int = 5) -> None:
             log["flow"] = log.groupby(keys)["flow"].transform("first")
             log = log.drop_duplicates(keys, keep="first")
         _replace_csv(log, BIGTRADE_LOG)
+    kept = bigtrades.kept_rows(res)
+    if len(kept):
+        if BIGTRADE_KEPT.exists():              # 开盘先记, 尾盘只补开盘时没算成的
+            kept = pd.concat([pd.read_csv(BIGTRADE_KEPT), kept], ignore_index=True)
+            kept = kept.drop_duplicates(["date", "symbol"], keep="first")
+        _replace_csv(kept, BIGTRADE_KEPT)
     if res.get("flow_log"):
         new = pd.DataFrame(res["flow_log"], columns=tradeflow.LOG_COLS)
         if BIGTRADE_FLOW_LOG.exists():
@@ -2040,7 +2078,8 @@ def bigtrade_open_section(s: dict, d: str, manual: bool, only=None,
         targets = []
         want = bigtrades.prev_trading_day(date.fromisoformat(d), NYSE_HOLIDAYS).isoformat()
         if str(prev["date"].iloc[0]) == want:       # 漏扫过就不用拉了, 反正不能比
-            targets = [x for x in bigtrades.confirm_targets(prev, s)
+            targets = [x for x in dict.fromkeys(bigtrades.confirm_targets(prev, s)
+                                                + list(prev["symbol"].unique()))
                        if only is None or x in only]
             if not targets:
                 return []
@@ -6221,6 +6260,10 @@ def main() -> int:
                 if r.get("optflow_error")]
         if errs:
             print("  optflow 取不到: " + ", ".join(errs))
+        errs = [f"{r['symbol']}({r['optflow_summary']['oi_error']})" for r in results
+                if (r.get("optflow_summary") or {}).get("oi_error")]
+        if errs:
+            print("  optflow 的 OI 取不到: " + ", ".join(errs))
     bigtrade_lines = None
     if mode == "close" and fetch_options and settings["bigtrade_enabled"]:
         bigtrade_lines = bigtrade_section(results, settings, d, manual, args.workers)
